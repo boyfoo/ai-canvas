@@ -77,7 +77,7 @@ export async function resolveCanvasColorGradeReference(image: ReferenceImage): P
         if (provider) {
             const digest = await crypto.subtle.digest("SHA-256", await render.blob.arrayBuffer());
             const identity = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-            const stored = await storeProviderFile(render.blob, { filename, key: `colorgrade:${identity}`, provider });
+            const stored = await storeProviderFile(render.blob, { kind: "image", filename, key: `colorgrade:${identity}`, provider });
             return { ...image, ...stored, dataUrl: "", type: render.blob.type || "image/png" };
         }
         const resource = await uploadResourceFile(render.blob, "image", {

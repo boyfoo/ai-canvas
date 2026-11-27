@@ -405,7 +405,7 @@ function EditorAssetIngestSession() {
                         id = pendingProviderAssetIds.current.get(importKey) || createClientId();
                         pendingProviderAssetIds.current.set(importKey, id);
                         const blob = file.type === mimeType ? file : file.slice(0, file.size, mimeType);
-                        const stored = await storeProviderFile(blob, { filename: file.name, key: id, provider });
+                        const stored = await storeProviderFile(blob, { kind, filename: file.name, key: id, provider });
                         assertImportOwner();
                         const now = new Date().toISOString();
                         const asset = parseAssetRecord({

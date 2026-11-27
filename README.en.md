@@ -17,7 +17,7 @@ bun run build
 
 Open `http://127.0.0.1:3000/canvas`. The basic canvas runs without a backend: projects, media and model settings are persisted in browser IndexedDB. `dist/` is a static site; production needs an SPA fallback. `bun run start` previews those static files.
 
-Enable the workspace storage provider in Settings to store new assets, media processing outputs, and generation results in one S3-compatible bucket. The browser signs writes directly, and the configured HTTPS read address serves the files. See [storage setup](README.md#全局存储提供者).
+In Settings, choose Alibaba Cloud OSS or S3-compatible object storage for new assets, media processing outputs, and generation results. The browser signs writes directly. The configured HTTPS read address serves the files. See [storage setup](README.md#全局存储提供者).
 
 Smoke testing uses Node.js 20+ and installed Google Chrome: build first, then run `bun run test:browser`. It serves only static build files and verifies canvas creation, editing, persistence after reload and direct requests to a separate CORS model fixture, with no real model calls or workspace API fixtures.
 

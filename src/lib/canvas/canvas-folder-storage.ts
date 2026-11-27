@@ -465,7 +465,7 @@ export async function persistCanvasFolderCover(id: string, coverDataUrl: string)
             const response = await fetch(coverDataUrl);
             if (!response.ok) throw new Error("无法读取文件夹封面");
             const blob = await response.blob();
-            const stored = await storeProviderFile(blob, { key: `canvas-folder-cover:sha256:${await contentDigest(blob)}`, filename: "folder-cover.jpg", provider });
+            const stored = await storeProviderFile(blob, { kind: "image", key: `canvas-folder-cover:sha256:${await contentDigest(blob)}`, filename: "folder-cover.jpg", provider });
             useCanvasStore.getState().setFolderCover(id, stored.url);
         } else {
             useCanvasStore.getState().setFolderCover(id, coverDataUrl);

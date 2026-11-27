@@ -60,7 +60,7 @@ export async function storeGenerationArtifactWithProvider(options: {
     const { source, mediaType, effectKey, scope, provider, signal } = options;
     const blob = await readGenerationArtifactBlob(source.url, mediaType, source.mimeType, source.storageKey, signal);
     return {
-        ...await storeProviderFile(blob, { key: generationArtifactStorageKey(effectKey, mediaType, scope), provider, signal }),
+        ...await storeProviderFile(blob, { kind: mediaType, key: generationArtifactStorageKey(effectKey, mediaType, scope), provider, signal }),
         bytes: blob.size,
         mimeType: blob.type || source.mimeType,
     };

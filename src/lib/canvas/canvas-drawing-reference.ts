@@ -28,7 +28,7 @@ export async function resolveCanvasDrawingReference(projectId: string, image: Re
     try {
         const filename = `drawing-${source.drawingId}-r${source.revision}.png`;
         if (provider) {
-            const stored = await storeProviderFile(render.blob, { filename, key: `drawing:${projectId}:${source.drawingId}:${source.revision}`, provider });
+            const stored = await storeProviderFile(render.blob, { kind: "image", filename, key: `drawing:${projectId}:${source.drawingId}:${source.revision}`, provider });
             const saved = await saveCanvasDrawingRenderPublication(projectId, source.drawingId, source.revision, stored);
             if (!saved) throw new Error("绘图在上传期间发生了修改，请重新生成");
             return { ...image, ...stored, dataUrl: "", type: render.mimeType };

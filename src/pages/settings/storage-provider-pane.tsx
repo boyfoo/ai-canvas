@@ -1,17 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Alert, App, Button, Input, Switch } from "antd";
+import { Alert, App, Button, Input, Select, Switch } from "antd";
 import { getActiveUserScope } from "@/lib/user-scope";
 import {
-    checkStorageProvider, emptyStorageProviderConfig, readStorageProviderConfig, saveStorageProviderConfig,
+    checkStorageProvider,
+    emptyAliyunOSSStorageProviderConfig,
+    emptyStorageProviderConfig,
+    readStorageProviderConfig,
+    saveStorageProviderConfig,
     type StorageProviderConfig,
 } from "@/services/storage-provider";
-
-const fields = [
-    ["write_endpoint", "存储桶写入地址", "https://account.r2.cloudflarestorage.com/bucket"],
-    ["public_base_url", "文件读取地址", "https://media.example.com"],
-    ["region", "区域", "例如 auto 或 us-east-1"],
-    ["access_key_id", "Access Key ID", ""],
-] as const;
 
 export function StorageProviderPane() {
     const { message } = App.useApp();
@@ -20,7 +17,7 @@ export function StorageProviderPane() {
         try {
             return { config: readStorageProviderConfig(), error: false };
         } catch {
-            return { config: emptyStorageProviderConfig, error: true };
+            return { config: emptyAliyunOSSStorageProviderConfig, error: true };
         }
     });
     const [config, setConfig] = useState(initial.config);
@@ -31,9 +28,16 @@ export function StorageProviderPane() {
     const checkController = useRef<AbortController | null>(null);
     useEffect(() => () => checkController.current?.abort(), []);
 
-    function patch(update: Partial<StorageProviderConfig>) {
+    function updateConfig(value: StorageProviderConfig) {
         setResult(undefined);
-        setConfig((value) => ({ ...value, ...update }));
+        setVerified(undefined);
+        setConfig(value);
+    }
+
+    function changeProvider(type: StorageProviderConfig["type"]) {
+        if (type === config.type) return;
+        const emptyConfig = type === "aliyun_oss" ? emptyAliyunOSSStorageProviderConfig : emptyStorageProviderConfig;
+        updateConfig({ ...emptyConfig, enabled: config.enabled });
     }
 
     function saveConfig() {
@@ -86,21 +90,77 @@ export function StorageProviderPane() {
         <form className="settings-section storage-settings-block space-y-4" aria-label="存储提供者" onSubmit={save}>
             <div className="settings-pane-header"><h2>存储提供者</h2></div>
             <label className="flex items-center justify-between gap-4 text-sm">
-                <span>启用 S3 兼容对象存储</span>
-                <Switch checked={config.enabled} disabled={disabled} onChange={(enabled) => patch({ enabled })} />
+                <span>启用存储提供者</span>
+                <Switch aria-label="启用存储提供者" checked={config.enabled} disabled={disabled} onChange={(enabled) => updateConfig({ ...config, enabled })} />
             </label>
-            <p className="text-sm leading-6 text-foreground/60">启用后，工作区新增素材、媒体处理产物和生成结果统一写入此存储。读取地址须允许浏览器和生成服务访问，持有链接的人可以读取文件。访问密钥保存在当前浏览器。</p>
+            <p className="text-sm leading-6 text-foreground/60">启用后，工作区新增素材、媒体处理产物和生成结果统一写入此存储。须填写本应用和生成服务均可访问的读取地址，持有链接的人可以读取文件。访问密钥保存在当前浏览器。</p>
             <div className="grid min-w-0 gap-4 md:grid-cols-2">
-                {fields.map(([key, label, placeholder]) => (
-                    <label key={key} className="block min-w-0 space-y-2 text-sm">
-                        <span>{label}</span>
-                        <Input value={config[key]} placeholder={placeholder} disabled={disabled} autoComplete="off" onChange={(event) => patch({ [key]: event.target.value })} />
+                <label htmlFor="storage-provider-type" className="block min-w-0 space-y-2 text-sm">
+                    <span>存储厂商</span>
+                    <Select<StorageProviderConfig["type"]>
+                        id="storage-provider-type"
+                        className="w-full"
+                        value={config.type}
+                        disabled={disabled}
+                        options={[
+                            { value: "aliyun_oss", label: "阿里云 OSS" },
+                            { value: "s3", label: "S3 兼容对象存储" },
+                        ]}
+                        onChange={changeProvider}
+                    />
+                </label>
+                {config.type === "aliyun_oss" ? (
+                    <div className="min-w-0 space-y-2 text-sm">
+                        <label className="block space-y-2">
+                            <span>存储桶名称</span>
+                            <Input aria-describedby="storage-provider-oss-bucket-help" value={config.bucket} placeholder="例如 my-canvas-assets" disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, bucket: event.target.value })} />
+                        </label>
+                        <p id="storage-provider-oss-bucket-help" className="text-foreground/60">默认写入地址由存储桶名称和地域生成。</p>
+                    </div>
+                ) : (
+                    <label className="block min-w-0 space-y-2 text-sm">
+                        <span>存储桶写入地址</span>
+                        <Input value={config.write_endpoint} placeholder="https://account.r2.cloudflarestorage.com/bucket" disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, write_endpoint: event.target.value })} />
                     </label>
-                ))}
+                )}
+                <label className="block min-w-0 space-y-2 text-sm">
+                    <span>{config.type === "aliyun_oss" ? "地域" : "区域"}</span>
+                    <Input value={config.region} placeholder={config.type === "aliyun_oss" ? "例如 cn-hangzhou" : "例如 auto 或 us-east-1"} disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, region: event.target.value })} />
+                </label>
+                {config.type === "aliyun_oss" && (
+                    <div className="min-w-0 space-y-2 text-sm">
+                        <label className="block space-y-2">
+                            <span>存储桶绑定的写入域名（选填）</span>
+                            <Input
+                                aria-describedby="storage-provider-oss-endpoint-help"
+                                value={config.write_endpoint}
+                                placeholder="https://oss-upload.example.com"
+                                disabled={disabled}
+                                autoComplete="off"
+                                onChange={(event) => updateConfig({ ...config, write_endpoint: event.target.value })}
+                            />
+                        </label>
+                        <p id="storage-provider-oss-endpoint-help" className="text-foreground/60">默认域名限制写入时，请在 OSS 控制台为存储桶绑定自定义域名，并填写支持写入的 HTTPS 域名根地址。</p>
+                    </div>
+                )}
+                <label className="block min-w-0 space-y-2 text-sm">
+                    <span>文件读取地址</span>
+                    <Input aria-required={config.enabled} value={config.public_base_url} placeholder="https://media.example.com" disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, public_base_url: event.target.value })} />
+                </label>
+                <label className="block min-w-0 space-y-2 text-sm">
+                    <span>Access Key ID</span>
+                    <Input value={config.access_key_id} disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, access_key_id: event.target.value })} />
+                </label>
                 <label className="block min-w-0 space-y-2 text-sm">
                     <span>Secret Access Key</span>
-                    <Input.Password aria-label="Secret Access Key" value={config.secret_access_key} autoComplete="new-password" disabled={disabled} onChange={(event) => patch({ secret_access_key: event.target.value })} />
+                    <Input.Password aria-label="Secret Access Key" value={config.secret_access_key} autoComplete="new-password" disabled={disabled} onChange={(event) => updateConfig({ ...config, secret_access_key: event.target.value })} />
                 </label>
+                {config.type === "aliyun_oss" && (
+                    <label className="block min-w-0 space-y-2 text-sm">
+                        <span>Security Token（可选）</span>
+                        <Input.Password aria-label="Security Token（可选）" value={config.security_token} placeholder="使用 STS 临时凭证时填写" autoComplete="new-password" disabled={disabled} onChange={(event) => updateConfig({ ...config, security_token: event.target.value })} />
+                    </label>
+                )}
             </div>
             {initial.error && <Alert showIcon type="error" title="无法读取当前工作区的存储配置" />}
             {result && <Alert showIcon type={result.ok ? "success" : "error"} title={result.message} />}

@@ -28,7 +28,7 @@ export async function storeWorkspaceToolMedia(input: Blob | string, kind: "image
 
     const stored = typeof input === "string"
         ? { storageKey: input, url: storageProviderURL(input) }
-        : await storeProviderFile(input, { provider, key: meta.idempotencyKey, filename: meta.fileName });
+        : await storeProviderFile(input, { kind, provider, key: meta.idempotencyKey, filename: meta.fileName });
     if (!stored.url) throw new Error("无法读取存储提供者的素材地址");
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(stored.url));
     const idempotencyKey = `provider-resource:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;

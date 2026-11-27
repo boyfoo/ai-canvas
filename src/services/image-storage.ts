@@ -67,7 +67,7 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
     try {
         const meta = await readImageMeta(previewUrl, options.signal);
         if (provider) {
-            const stored = await storeProviderFile(blob, { key: storageKey, filename, onProgress, provider, signal: options.signal });
+            const stored = await storeProviderFile(blob, { kind: "image", key: storageKey, filename, onProgress, provider, signal: options.signal });
             URL.revokeObjectURL(previewUrl);
             return { ...stored, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
         }

@@ -94,7 +94,8 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
 
         options.signal?.throwIfAborted();
         if (provider) {
-            const stored = await storeProviderFile(blob, { key: storageKey, filename, onProgress, provider, signal: options.signal });
+            const kind = prefix === "video" || prefix === "audio" ? prefix : undefined;
+            const stored = await storeProviderFile(blob, { kind, key: storageKey, filename, onProgress, provider, signal: options.signal });
             return { ...stored, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta, preview: poster };
         }
 

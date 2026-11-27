@@ -197,7 +197,7 @@ async function uploadEagleAsset(asset: Asset, baseUrl: string, folderId?: string
     let url = storageProviderURL(asset.data.storageKey);
     if (!url && provider) {
         url = (await storeProviderFile(await readEagleAssetBlob(asset, signal), {
-            provider, key: asset.data.storageKey || `eagle-export:${asset.id}`, filename: eagleAssetName(asset), signal,
+            provider, kind: asset.kind, key: asset.data.storageKey || `eagle-export:${asset.id}`, filename: eagleAssetName(asset), signal,
         })).url;
     }
     const result = await addEagleItem(baseUrl, {

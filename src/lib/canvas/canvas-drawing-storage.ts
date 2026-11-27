@@ -543,14 +543,14 @@ export async function saveCanvasDrawing(
         if (preview === null) previewStorageKey = undefined;
         if (preview) {
             previewStorageKey = provider
-                ? (await storeProviderFile(preview, { key: `canvas-drawing-preview:sha256:${await contentDigest(preview)}`, filename: `${drawingId}-preview.png`, provider })).storageKey
+                ? (await storeProviderFile(preview, { kind: "image", key: `canvas-drawing-preview:sha256:${await contentDigest(preview)}`, filename: `${drawingId}-preview.png`, provider })).storageKey
                 : undefined;
         }
         let stagedRender = render;
         if (provider && render && !storageProviderURL(render.storageKey)) {
             const stored = preview === render.blob && previewStorageKey
                 ? { storageKey: previewStorageKey, url: storageProviderURL(previewStorageKey) }
-                : await storeProviderFile(render.blob, { key: `canvas-drawing-render:sha256:${await contentDigest(render.blob)}`, filename: `${drawingId}-render.png`, provider });
+                : await storeProviderFile(render.blob, { kind: "image", key: `canvas-drawing-render:sha256:${await contentDigest(render.blob)}`, filename: `${drawingId}-render.png`, provider });
             stagedRender = { ...render, ...stored };
         }
         const updatedAt = new Date().toISOString();

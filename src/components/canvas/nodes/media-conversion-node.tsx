@@ -198,7 +198,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
             const key = localConversionStorageKey(node.id, currentFingerprint, state.operation);
             const provider = getActiveStorageProvider();
             const { storageKey, url } = provider
-                ? await storeProviderFile(result.blob, { key, filename: `${state.operation}.png`, signal: controller.signal, provider })
+                ? await storeProviderFile(result.blob, { kind: "image", key, filename: `${state.operation}.png`, signal: controller.signal, provider })
                 : { storageKey: key, url: await setImageBlob(key, result.blob) };
             const completedAt = new Date().toISOString();
             const detectedPeople = state.operation === "pose" && "personCount" in result && typeof result.personCount === "number" ? result.personCount : undefined;

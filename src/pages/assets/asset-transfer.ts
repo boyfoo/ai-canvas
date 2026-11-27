@@ -91,17 +91,24 @@ export async function readAssetPackage(file: File, onProgress?: (completed: numb
     onProgress?.(completed, data.files.length);
     const provider = getActiveStorageProvider();
     const scope = getActiveUserScope();
+    const assetsByStorageKey = new Map(data.assets.flatMap((asset) =>
+        asset.kind === "text" || asset.kind === "entity" || !asset.data.storageKey ? [] : [[asset.data.storageKey, asset] as const],
+    ));
     const restoredFiles = new Map<string, { storageKey: string; url: string }>();
     await Promise.all(
         data.files.map(async (item) => {
             const blob = zip.get(item.path);
             if (!blob) return;
-            const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
+            const asset = assetsByStorageKey.get(item.storageKey);
+            const kind = asset?.kind === "model" ? "file" : asset?.kind;
+            const manifestMime = item.mimeType && item.mimeType !== "application/octet-stream" ? item.mimeType : undefined;
+            const typedBlob = blob.type ? blob : blob.slice(0, blob.size, manifestMime || asset?.data.mimeType || item.mimeType);
             if (provider || isStorageProviderKey(item.storageKey)) {
-                const image = typedBlob.type.startsWith("image/");
+                const image = kind ? kind === "image" : typedBlob.type.startsWith("image/");
                 if (provider) {
                     const key = `${image ? "image" : "file"}:${scope}:${createClientId()}`;
-                    restoredFiles.set(item.storageKey, await storeProviderFile(typedBlob, { key, provider }));
+                    const filename = asset?.kind === "model" ? asset.data.fileName : item.path.split("/").pop();
+                    restoredFiles.set(item.storageKey, await storeProviderFile(typedBlob, { key, kind, filename, provider }));
                 } else {
                     const uploaded = image ? await uploadImage(typedBlob) : await uploadMediaFile(typedBlob);
                     if (uploaded.pendingRemoteUpload) throw new Error(uploaded.remoteUploadError || "文件尚未写入工作区");

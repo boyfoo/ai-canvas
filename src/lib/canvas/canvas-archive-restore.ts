@@ -27,7 +27,7 @@ import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import type { CanvasDrawingExport, CanvasExportAsset } from "@/types/canvas-export";
+import type { CanvasDrawingExport, CanvasProjectExportItem } from "@/types/canvas-export";
 import type { TimelineProject } from "@/types/timeline";
 
 export type RestoredMediaRef = {
@@ -122,7 +122,7 @@ function mediaAssetIds(nodes: CanvasNodeData[], timeline: TimelineProject | unde
     return ids.sort();
 }
 
-function isMediaNode(type: CanvasNodeData["type"]) {
+function isMediaNode(type: CanvasNodeData["type"]): type is CanvasNodeType.Image | CanvasNodeType.Video | CanvasNodeType.Audio {
     return type === CanvasNodeType.Image || type === CanvasNodeType.Video || type === CanvasNodeType.Audio;
 }
 
@@ -179,7 +179,7 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
         uploadMedia: async (blob, kind, meta) => {
             if (provider) {
                 const key = await archiveMediaIdempotencyKey(blob);
-                return storeProviderFile(blob, { key, filename: meta.fileName, provider });
+                return storeProviderFile(blob, { key, kind: kind === "file" ? undefined : kind, filename: meta.fileName, provider });
             }
             if (!usesCanonicalBackend) {
                 const storageKey = `${kind}:${getActiveUserScope()}:${createClientId()}`;
@@ -266,7 +266,7 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
                 phase: localPersistence ? "saving" : "uploading",
                 message: localPersistence ? "正在保存本地媒体" : "正在上传媒体",
             });
-            const storageKeyMap = await restoreArchiveMedia(item.files, archive.files, restoreHost, resourceIds, (completed) => {
+            const storageKeyMap = await restoreArchiveMedia(item, archive.files, restoreHost, resourceIds, (completed) => {
                 onProgress(restoredMedia + completed, totalMedia);
                 reportProgress(archiveProjectId, {
                     projectId: archiveProjectId,
@@ -352,12 +352,22 @@ async function verifyRestoredDrawings(projectId: string, documents: CanvasDrawin
 }
 
 async function restoreArchiveMedia(
-    files: CanvasExportAsset[],
+    { files, project }: CanvasProjectExportItem,
     zip: Map<string, Blob>,
     host: CanvasArchiveRestoreHost,
     resourceIds: string[],
     onProgress?: (completed: number) => void,
 ) {
+    const mediaByStorageKey = new Map<string, { kind: "image" | "video" | "audio"; mimeType?: string }>();
+    for (const clip of project.timeline?.clips || []) {
+        const media = clip.directMedia;
+        if (media?.storageKey && media.kind !== "text") mediaByStorageKey.set(media.storageKey, { kind: media.kind, mimeType: media.mimeType });
+    }
+    for (const node of project.nodes || []) {
+        const { storageKey, mimeType, videoPreview } = node.metadata || {};
+        if (isMediaNode(node.type) && storageKey) mediaByStorageKey.set(storageKey, { kind: node.type, mimeType });
+        if (videoPreview?.storageKey) mediaByStorageKey.set(videoPreview.storageKey, { kind: "image", mimeType: videoPreview.mimeType });
+    }
     const storageKeyMap = new Map<string, RestoredMediaRef>();
     const concurrency = 4;
     let fileIndex = 0;
@@ -372,9 +382,11 @@ async function restoreArchiveMedia(
             try {
                 const blob = zip.get(fileItem.path) || zip.get(confinedArchivePath(fileItem.path));
                 if (!blob) throw new Error(`压缩包缺少媒体文件：${fileItem.path}`);
-                const mime = fileItem.mimeType || blob.type || "application/octet-stream";
-                const typedBlob = blob.type ? blob : blob.slice(0, blob.size, mime);
-                const mapped = await host.uploadMedia(typedBlob, mediaKind(fileItem.storageKey, mime), {
+                const media = mediaByStorageKey.get(fileItem.storageKey);
+                const manifestMime = fileItem.mimeType && fileItem.mimeType !== "application/octet-stream" ? fileItem.mimeType : undefined;
+                const mime = manifestMime || media?.mimeType || blob.type || "application/octet-stream";
+                const typedBlob = blob.type && blob.type !== "application/octet-stream" ? blob : blob.slice(0, blob.size, mime);
+                const mapped = await host.uploadMedia(typedBlob, media?.kind ?? mediaKind(fileItem.storageKey, mime), {
                     storageKey: fileItem.storageKey,
                     mimeType: mime,
                     fileName: fileItem.path.split("/").pop(),

@@ -31,7 +31,7 @@ bun run dev
 
 新增一级服务商「火山方舟(视频版)」，与 OpenAI、Google Gemini、原「火山方舟」并列。选择后填写 API Key，点击「选择预置模型」勾选 Seedance 视频模型；也可填写 Model ID / Endpoint ID 并明确选择模型系列。预置列表只提供配置选项，实际可用性由账号开通情况决定。该提供商不请求 `/models`，原有提供商继续使用原来的模型读取流程。视频创建、查询、取消及画布结果保存由浏览器执行，不需要业务后端中转。其他服务商的完整生成链路仍按原实现执行。
 
-在「设置 → 存储设置」启用 S3 兼容对象存储后，工作区新增的文件、媒体处理产物和生成结果统一写入已配置的存储。生成模型按接口要求引用文件地址或读取文件内容编码。现有媒体记录仍可从原位置读取，方舟新生成视频和尾帧保存成功后使用对象存储地址。配置与厂商接入说明见下文。
+在「设置 → 存储设置」选择并启用阿里云 OSS 或 S3 兼容对象存储后，工作区新增的文件、媒体处理产物和生成结果统一写入选定的存储。生成模型按接口要求引用文件地址或读取文件内容编码。现有媒体记录仍可从原位置读取，方舟新生成视频和尾帧保存成功后使用对象存储地址。
 
 任务记录使用 `app_state` 中 `infinite-canvas:provider-tasks:user:<scope>:browser-task-*` 保存，不保存每任务密钥；刷新后按上游任务 ID 继续查询。提交结果不确定时不会自动重发，可在任务详情关联方舟控制台中的原任务 ID。关闭页面会暂停浏览器轮询，恢复页面后继续观察。生成及文件上传分别受服务商 CORS、账号权限和计费规则约束。
 
@@ -56,10 +56,12 @@ bun run start
 
 ## 全局存储提供者
 
-- 写入地址填写包含存储桶的 S3 HTTPS 地址，例如 `https://<account_id>.r2.cloudflarestorage.com/<bucket>`。R2 的区域为 `auto`。读取地址填写指向同一存储桶、独立于应用域名的稳定 HTTPS 地址。
-- 写入端允许从画布所在来源发出 `PUT`、`DELETE`，以及 `authorization`、`content-type`、`x-amz-date`、`x-amz-content-sha256` 请求头。读取端允许画布跨域 `GET`，模型服务通过同一地址读取。访问密钥限定到指定存储桶的对象写入与验证文件清理权限，保存在当前浏览器。持有读取链接的人可以读取相应文件。参见 [Cloudflare R2 跨域配置](https://developers.cloudflare.com/r2/buckets/cors/) 和 [S3 请求签名](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html)。
+- 阿里云 OSS 填写 Bucket、地域 ID（例如 `cn-hangzhou`）、AccessKey ID 和 AccessKey Secret。使用 STS 临时凭证时同时填写 Security Token，过期后在设置中更新。默认向 Bucket 公网端点发起 OSS V4 签名请求。中国大陆部分新 OSS 用户需填写已绑定到 Bucket 的 HTTPS 写入域名根地址，并为该域名配置 HTTPS。[阿里云 OSS 域名绑定](https://www.alibabacloud.com/help/en/oss/user-guide/access-buckets-via-custom-domain-names) · [OSS V4 URL 签名](https://www.alibabacloud.com/help/en/oss/developer-reference/add-signatures-to-urls)
+- S3 兼容对象存储填写包含存储桶的 HTTPS 写入地址，例如 `https://<account_id>.r2.cloudflarestorage.com/<bucket>`。R2 的区域为 `auto`。S3 写入端还需允许 `authorization`、`x-amz-date` 和 `x-amz-content-sha256` 请求头。[Cloudflare R2 跨域配置](https://developers.cloudflare.com/r2/buckets/cors/) · [S3 请求签名](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html)
+- 读取地址填写指向同一存储桶、独立于应用域名的稳定 HTTPS 地址。写入端须允许画布来源的 `PUT`、`DELETE` 和 `Content-Type`，读取端须允许跨域 `GET`，并允许模型服务读取。访问密钥限定到指定存储桶的对象写入与验证文件清理权限，保存在当前浏览器。持有读取链接的人可以读取相应文件。[阿里云 OSS 跨域配置](https://www.alibabacloud.com/help/en/oss/user-guide/configure-cross-origin-resource-sharing)
 - 启用或修改启用中的配置时，先写入小文件、检查读取并删除验证文件，通过后才保存。启用后发生写入失败时，相应上传或结果保存会报告错误，可以重试。素材移除只清理应用内的引用，存储桶中的对象按存储侧策略管理。
-- 新厂商实现 `src/services/storage-provider.ts` 的 `StorageProvider` 接口，由该模块创建适配器。`upload` 接收工作区分配的对象键、文件、取消信号及可选进度回调，成功后返回稳定的 HTTPS 地址。`remove` 删除指定对象。当前 S3 适配器位于 `src/services/s3-storage-provider.ts`。
+- 新写入的媒体按桶根目录的前缀归类。图片写入 `img/`，视频写入 `video/`，音频写入 `audio/`。其他文件使用 `canvas/files/`。文件名使用浏览器本地时间、三位随机数和已知的文件后缀，例如 `img/20261127143005237.png`。同源页面共享已占用的名字，带业务键的上传重试复用已经分配的对象路径。已有对象继续使用原地址。
+- 新厂商实现 `src/services/storage-provider.ts` 的 `StorageProvider` 接口，由该模块创建适配器。`upload` 接收工作区分配的对象键、文件、取消信号及可选进度回调，成功后返回稳定的 HTTPS 地址。`remove` 删除指定对象。阿里云 OSS 与 S3 适配器分别位于 `src/services/aliyun-oss-storage-provider.ts` 与 `src/services/s3-storage-provider.ts`。
 
 ## 二次开发入口
 

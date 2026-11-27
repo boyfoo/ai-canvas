@@ -401,7 +401,7 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
     if (!resourceId && /^https?:\/\//i.test(media.url)) return backendMediaReference(media, { url: media.url });
     const blob = await readGenerationReferenceBlob(media, kind, signal);
     if (provider) {
-        const { url } = await storeProviderFile(blob, { provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: media.name, signal });
+        const { url } = await storeProviderFile(blob, { kind, provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: media.name, signal });
         return backendMediaReference(media, { url, type: blob.type || media.type });
     }
     try {
@@ -422,7 +422,7 @@ async function prepareBackendImageReference(image: ReferenceImage, provider: Sto
     if (!resourceId && /^https?:\/\//i.test(source)) return backendImageReference(image, { url: source });
     const blob = await readGenerationReferenceBlob(image, "image", signal);
     if (provider) {
-        const { url } = await storeProviderFile(blob, { provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: image.name, signal });
+        const { url } = await storeProviderFile(blob, { kind: "image", provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: image.name, signal });
         return backendImageReference(image, { url, type: blob.type || image.type });
     }
     try {

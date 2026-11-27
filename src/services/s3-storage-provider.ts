@@ -1,8 +1,8 @@
 import axios from "axios";
 import { AwsClient } from "aws4fetch";
-import type { StorageProvider, StorageProviderConfig, StorageProviderRequest } from "@/services/storage-provider";
+import type { S3StorageProviderConfig, StorageProvider, StorageProviderRequest } from "@/services/storage-provider";
 
-export function createS3StorageProvider(config: StorageProviderConfig): StorageProvider {
+export function createS3StorageProvider(config: S3StorageProviderConfig): StorageProvider {
     const client = new AwsClient({
         accessKeyId: config.access_key_id,
         secretAccessKey: config.secret_access_key,

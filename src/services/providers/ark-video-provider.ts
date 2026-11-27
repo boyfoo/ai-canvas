@@ -65,7 +65,7 @@ async function referenceSource(media: { name: string; url?: string; dataUrl?: st
     if (maxBytes > 0 && blob.size > maxBytes) throw new Error(`参考素材「${media.name}」超过当前模型的文件大小限制`);
     if (provider) {
         const key = media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined);
-        return (await storeProviderFile(blob, { provider, key, filename: media.name, signal })).url;
+        return (await storeProviderFile(blob, { kind, provider, key, filename: media.name, signal })).url;
     }
     return dataUrl(blob, signal);
 }
