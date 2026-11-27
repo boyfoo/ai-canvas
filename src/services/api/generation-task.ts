@@ -7,8 +7,8 @@ import { modelProviderDefinition } from "@/lib/model-service-presets";
 import { createBrowserGenerationTask, usesBrowserVideoProvider } from "@/services/browser-generation-tasks";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
 import { readGenerationReferenceBlob } from "@/services/generation-reference-source";
-import { getActiveStorageProvider, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
-import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
+import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey } from "@/services/api/resources";
 import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
 import { submitGenerationCommand } from "./generation-submission";
 import { configuredImageQualityWhenOmitted, modelCapabilityConfigFor, VIDEO_CAPABILITIES_UNAVAILABLE } from "@/lib/model-capabilities";
@@ -278,11 +278,10 @@ async function prepareGenerationReferences({
     if (portraitError) throw new Error(portraitError);
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
     const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
-    const provider = getActiveStorageProvider();
-    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, provider, preferArkAssetUrl, signal)));
-    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", provider, signal)));
-    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", provider, signal)));
-    const preparedMask = mask ? await prepareBackendImageReference(mask, provider, false, signal) : undefined;
+    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, preferArkAssetUrl, signal)));
+    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", signal)));
+    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", signal)));
+    const preparedMask = mask ? await prepareBackendImageReference(mask, false, signal) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
 
@@ -306,6 +305,7 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
     const operationId = options.clientOperationId || dependencies.createId();
     const { signal, projectId } = options;
     throwIfAborted(signal);
+    if (options.mode !== "text") storageProviderForUpload();
     let task: GenerationTask;
     try {
         task = await submitGenerationCommand(backendGenerationTaskInput({ ...options, clientOperationId: operationId }, prepared), operationId,
@@ -313,8 +313,8 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
             dependencies.findTask && projectId ? () => dependencies.findTask!(operationId, projectId) : undefined,
             () => !signal?.aborted);
     } catch (error) {
-        if (error instanceof ApiError && error.reason === "reference_media_requires_url" && !getActiveStorageProvider()) {
-            throw new Error("当前生成接口需要公网素材地址。请在「存储设置」启用存储提供者，或从画布导入公网链接。", { cause: error });
+        if (error instanceof ApiError && error.reason === "reference_media_requires_url") {
+            throw new Error("当前生成接口需要可访问的公网素材地址，请检查素材和存储设置。", { cause: error });
         }
         throw error;
     }
@@ -392,43 +392,37 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     return { ...metadata, providerOptions: { [protocol]: values } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", provider: StorageProvider | null, signal?: AbortSignal) {
+async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", signal?: AbortSignal) {
     media = await resolveReferenceMediaDuration(media);
     const storedURL = storageProviderURL(media.storageKey);
     if (storedURL) return backendMediaReference(media, { url: storedURL });
     const resourceId = ownedResourceIdFromMediaRef(media.storageKey, media.url);
-    if (!provider && resourceId) return backendMediaReference(media, { storageKey: resourceStorageKey(resourceId) });
     if (!resourceId && /^https?:\/\//i.test(media.url)) return backendMediaReference(media, { url: media.url });
-    const blob = await readGenerationReferenceBlob(media, kind, signal);
-    if (provider) {
+    try {
+        const provider = storageProviderForUpload();
+        const blob = await readGenerationReferenceBlob(media, kind, signal);
         const { url } = await storeProviderFile(blob, { kind, provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: media.name, signal });
         return backendMediaReference(media, { url, type: blob.type || media.type });
-    }
-    try {
-        const resource = await uploadResourceFile(blob, kind, { fileName: media.name, width: "width" in media ? media.width : undefined, height: "height" in media ? media.height : undefined, durationMs: media.durationMs });
-        return backendMediaReference(media, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || media.type || blob.type });
     } catch (error) {
+        signal?.throwIfAborted();
         throw new Error(error instanceof Error ? `参考媒体上传失败：${error.message}` : "参考媒体上传失败");
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, provider: StorageProvider | null, preferArkAssetUrl: boolean, signal?: AbortSignal) {
+async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl: boolean, signal?: AbortSignal) {
     if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
     const storedURL = storageProviderURL(image.storageKey);
     if (storedURL) return backendImageReference(image, { url: storedURL });
     const source = image.url || image.dataUrl;
     const resourceId = ownedResourceIdFromMediaRef(image.storageKey, source);
-    if (!provider && resourceId) return backendImageReference(image, { storageKey: resourceStorageKey(resourceId) });
     if (!resourceId && /^https?:\/\//i.test(source)) return backendImageReference(image, { url: source });
-    const blob = await readGenerationReferenceBlob(image, "image", signal);
-    if (provider) {
+    try {
+        const provider = storageProviderForUpload();
+        const blob = await readGenerationReferenceBlob(image, "image", signal);
         const { url } = await storeProviderFile(blob, { kind: "image", provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: image.name, signal });
         return backendImageReference(image, { url, type: blob.type || image.type });
-    }
-    try {
-        const resource = await uploadResourceFile(blob, "image", { fileName: image.name });
-        return backendImageReference(image, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || image.type || blob.type });
     } catch (error) {
+        signal?.throwIfAborted();
         throw new Error(error instanceof Error ? `参考图片上传失败：${error.message}` : "参考图片上传失败");
     }
 }

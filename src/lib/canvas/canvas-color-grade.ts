@@ -1,5 +1,4 @@
-import { resourceFileUrl, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
-import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
+import { storageProviderForUpload, storeProviderFile } from "@/services/storage-provider";
 import type { ReferenceImage } from "@/types/image";
 
 /** 调色参数，单位与 CSS filter 一致（百分比 / 度） */
@@ -24,14 +23,6 @@ export function colorGradeCssFilter(grade: CanvasColorGrade) {
     return `brightness(${grade.brightness}%) contrast(${grade.contrast}%) saturate(${grade.saturate}%) hue-rotate(${grade.hueRotate}deg)`;
 }
 
-// 同一张图 + 同一组参数在一次会话内只上传一次。
-// 不做跨会话缓存：那需要往节点 metadata 回写，而构建参考图的路径拿不到写入通道。
-const publishedCache = new Map<string, { url: string; storageKey: string; type: string }>();
-
-function cacheKey(url: string, grade: CanvasColorGrade) {
-    return `${url}|${grade.brightness}|${grade.contrast}|${grade.saturate}|${grade.hueRotate}`;
-}
-
 async function renderGradedBlob(url: string, grade: CanvasColorGrade) {
     const image = new Image();
     image.crossOrigin = "anonymous";
@@ -54,7 +45,7 @@ async function renderGradedBlob(url: string, grade: CanvasColorGrade) {
 
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Error("调色结果导出失败");
-    return { blob, width: canvas.width, height: canvas.height };
+    return blob;
 }
 
 /**
@@ -67,29 +58,14 @@ export async function resolveCanvasColorGradeReference(image: ReferenceImage): P
     const source = image.source;
     if (!source || source.kind !== "colorgrade") return image;
 
-    const provider = getActiveStorageProvider();
-    const cached = provider ? undefined : publishedCache.get(cacheKey(source.url, source.grade));
-    if (cached) return { ...image, dataUrl: "", url: cached.url, storageKey: cached.storageKey, type: cached.type };
-
+    const provider = storageProviderForUpload();
     try {
-        const render = await renderGradedBlob(source.url, source.grade);
+        const blob = await renderGradedBlob(source.url, source.grade);
         const filename = `colorgrade-${image.id}.png`;
-        if (provider) {
-            const digest = await crypto.subtle.digest("SHA-256", await render.blob.arrayBuffer());
-            const identity = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-            const stored = await storeProviderFile(render.blob, { kind: "image", filename, key: `colorgrade:${identity}`, provider });
-            return { ...image, ...stored, dataUrl: "", type: render.blob.type || "image/png" };
-        }
-        const resource = await uploadResourceFile(render.blob, "image", {
-            width: render.width,
-            height: render.height,
-            fileName: filename,
-        });
-        const storageKey = resourceStorageKey(resource.id);
-        const url = resource.publicUrl || resourceFileUrl(resource.id);
-        const type = resource.mimeType || "image/png";
-        publishedCache.set(cacheKey(source.url, source.grade), { url, storageKey, type });
-        return { ...image, dataUrl: "", url, storageKey, type };
+        const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+        const identity = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const stored = await storeProviderFile(blob, { kind: "image", filename, key: `colorgrade:${identity}`, provider });
+        return { ...image, ...stored, dataUrl: "", type: blob.type || "image/png" };
     } catch (error) {
         throw new Error(error instanceof Error ? `调色参考图生成失败：${error.message}` : "调色参考图生成失败");
     }

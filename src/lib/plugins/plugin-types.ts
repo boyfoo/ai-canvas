@@ -292,12 +292,6 @@ export type ExternalAssetItem = {
     metadata?: Record<string, unknown>;
 };
 
-export type ExternalAssetPickerReference = {
-    sourceId: string;
-    sourceName: string;
-    item: ExternalAssetItem;
-};
-
 export type AssetSourceProvider = {
     listFolders?: (signal?: AbortSignal) => Promise<ExternalAssetFolder[]>;
     list?: (query: AssetSourceQuery) => Promise<ExternalAssetItem[]>;

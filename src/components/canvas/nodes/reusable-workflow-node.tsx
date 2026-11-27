@@ -6,8 +6,7 @@ import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { isWorkflowOperation } from "@/lib/canvas/workflow-editor";
 import { canExportWorkflowResult, workflowInstanceLocked, type WorkflowInstanceAction } from "@/lib/canvas/reusable-workflow-instance";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { uploadMediaFile } from "@/services/file-storage";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
 import type { WorkflowValue } from "@/services/api/canvas-workflows";
 import type { CanvasNodeData } from "@/types/canvas";
@@ -61,11 +60,9 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         setBusy(true);
         onUploadBusy(node.id, true);
         try {
-            const result = await uploadMediaFile(file, slot.mediaType);
+            const { resource } = await storeWorkspaceToolMedia(file, slot.mediaType, { fileName: file.name });
             if (!active.current) return;
-            const resourceId = resourceIdFromStorageKey(result.storageKey);
-            if (!resourceId || result.pendingRemoteUpload) throw new Error("素材尚未保存完成，请稍后重试");
-            await onValue(node.id, { resourceId });
+            await onValue(node.id, { resourceId: resource.id });
         } catch (cause) { if (active.current) onError(cause instanceof Error ? cause.message : "上传失败"); }
         finally { onUploadBusy(node.id, false); if (active.current) setBusy(false); }
     };

@@ -7,8 +7,7 @@ import { CANVAS_IMAGE_ASSET_DND_TYPE } from "@/components/canvas/canvas-asset-tr
 import type { InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { CANVAS_PROJECT_CHAPTER_DND_TYPE, type CanvasProjectChapterPayload } from "@/components/canvas/canvas-project-sidebar";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
-import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { isLocalRuntimeMode } from "@/lib/runtime-mode";
+import { readImageMeta } from "@/lib/image-utils";
 import { audioMetadata, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-generation-task-sync";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { connectDirectorReferenceNodes } from "@/lib/canvas/director/director-reference-assets";
@@ -17,14 +16,13 @@ import { isAudioFile } from "@/lib/canvas/canvas-project-generation";
 import { fitNodeSize, VIDEO_NODE_MAX_SIZE } from "@/lib/canvas/canvas-node-size";
 import { CANVAS_UPLOAD_ACCEPT, createFileUploadPlaceholder, uploadNodeType, uploadPercent } from "@/lib/canvas/canvas-file-upload";
 import { canvasNodesMissingResourceAssetBinding } from "@/lib/canvas/canvas-node-asset";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
 import { isReferenceHTTPSLink } from "@/lib/reference-media-url";
-import { apiBaseURL, http } from "@/services/api/request";
+import { apiBaseURL } from "@/services/api/request";
 import { uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage, type MediaUploadOptions } from "@/services/image-storage";
 import { getProjectUnit } from "@/services/api/projects";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
-import { getActiveStorageProvider, isStorageProviderKey } from "@/services/storage-provider";
+import { getActiveStorageProvider, isStorageProviderKey, storageProviderForUpload, storageProviderURL } from "@/services/storage-provider";
 import { useAssetStore, type ImageAsset } from "@/stores/use-asset-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position } from "@/types/canvas";
 import type { TimelineDirectMedia } from "@/types/timeline";
@@ -224,6 +222,7 @@ export function useCanvasUpload({
         activeUploadsRef.current.add(id);
         const progress = startUploadStatus(replaceId ? "替换文件" : "上传文件", "读取文件信息", domainProjectId ? 4 : 3);
         try {
+            const uploadOptions = { provider: storageProviderForUpload(), signal: guard.signal };
             const placeholder = await createFileUploadPlaceholder(id, file, position);
             if (!guard.alive()) return null;
             const uploadPlaceholder = placeholder.type === CanvasNodeType.Image || placeholder.type === CanvasNodeType.Video || placeholder.type === CanvasNodeType.Audio
@@ -245,10 +244,7 @@ export function useCanvasUpload({
                 setNodes((current) => current.map((item) => item.id === id ? { ...item, metadata: { ...item.metadata, fileUploadProgress: percent } } : item));
                 progress.update(percent === 100 ? "文件已传输，正在保存与处理" : `已上传 ${percent}%`, 2);
             };
-            const localRuntime = isLocalRuntimeMode();
-            const provider = getActiveStorageProvider();
-            const uploadOptions = { provider, signal: guard.signal };
-            progress.update(provider ? "上传到存储提供者" : localRuntime ? "保存文件到本地资源目录" : "上传文件并同步资源", 2);
+            progress.update("上传到存储提供者", 2);
             let metadata: CanvasNodeData["metadata"];
             if (placeholder.type === CanvasNodeType.Image) {
                 metadata = imageMetadata(await uploadImage(file, onProgress, uploadOptions));
@@ -299,15 +295,7 @@ export function useCanvasUpload({
             if (domainProjectId) progress.update("写入项目资产", 4);
             const persisted = await persistMediaNode(node, guard.signal);
             if (!guard.alive()) return null;
-            const browserFallback = Boolean(metadata.storageKey && !resourceIdFromStorageKey(metadata.storageKey));
-            // Keep the mode decision from the start of this upload. Runtime
-            // hydration can finish while the file is being processed; reading
-            // the global mode again here could produce contradictory local and
-            // remote messages for one upload.
-            const localOnly = browserFallback && localRuntime;
-            const remotePending = browserFallback && !localRuntime;
-            progress.done(localOnly ? "已保存在本机" : remotePending ? "已保存在本机，等待远端同步" : persisted ? "文件已添加到画布" : "文件已添加，项目资产待重试");
-            if (remotePending) message.warning("已保存在本机缓存，资源服务暂不可用；等待远端同步");
+            progress.done(persisted ? "文件已添加到画布" : "文件已添加，项目资产待重试");
             return id;
         } catch (error) {
             if (shouldSuppressOwnedCanvasCallback(error, {
@@ -344,31 +332,16 @@ export function useCanvasUpload({
                 message.error("素材图片不可用");
                 return;
             }
-            // Legacy browser assets can still contain data URLs. They are fine
-            // for previewing, but the desktop canvas contract rejects inline
-            // media so documents stay small and resource cleanup can track
-            // references. Promote the bytes before inserting the node.
-            if (content.startsWith("data:image/") || !resourceIdFromStorageKey(storageKey || "")) {
-                const uploaded = await uploadImage(content);
+            let file = asset.data;
+            if (!storageProviderURL(storageKey)) {
+                const uploaded = await uploadImage(content, undefined, { signal: guard.signal });
                 if (!guard.alive()) return;
                 content = uploaded.url;
                 storageKey = uploaded.storageKey;
+                file = { dataUrl: content, storageKey, width: uploaded.width, height: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
+                useAssetStore.getState().updateAsset(asset.id, { coverUrl: asset.coverUrl === asset.data.dataUrl ? content : asset.coverUrl, data: file });
             }
-            // Canvas persistence intentionally requires an Asset -> Resource
-            // pair. Keep that invariant by migrating the legacy library record
-            // before the node that references it can be auto-saved.
-            if (resourceIdFromStorageKey(storageKey)) {
-                await http.put(`/assets/${encodeURIComponent(asset.id)}`, {
-                    asset: {
-                        ...asset,
-                        coverUrl: content,
-                        data: { ...asset.data, dataUrl: content, storageKey },
-                        updatedAt: new Date().toISOString(),
-                    },
-                }, { signal: guard.signal });
-                if (!guard.alive()) return;
-            }
-            const size = fitNodeSize(asset.data.width || NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, asset.data.height || NODE_DEFAULT_SIZE[CanvasNodeType.Image].height);
+            const size = fitNodeSize(file.width || NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, file.height || NODE_DEFAULT_SIZE[CanvasNodeType.Image].height);
             const center = position || getCanvasCenter();
             const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const node: CanvasNodeData = {
@@ -382,10 +355,10 @@ export function useCanvasUpload({
                     content,
                     storageKey,
                     status: NODE_STATUS_SUCCESS,
-                    naturalWidth: asset.data.width,
-                    naturalHeight: asset.data.height,
-                    bytes: asset.data.bytes || getDataUrlByteSize(content.startsWith("data:") ? content : ""),
-                    mimeType: asset.data.mimeType || "image/png",
+                    naturalWidth: file.width,
+                    naturalHeight: file.height,
+                    bytes: file.bytes,
+                    mimeType: file.mimeType || "image/png",
                     prompt: typeof asset.metadata?.prompt === "string" ? asset.metadata.prompt : asset.title,
                     assetId: asset.id,
                     assetTags: asset.tags || [],
@@ -544,12 +517,8 @@ export function useCanvasUpload({
         const existing=target?.nodeId ? nodesRef.current.find(node=>node.id===target.nodeId) : undefined;
         if(existing && existing.type!==type) throw new Error("素材类型须与当前节点一致");
         const guard=createOwnedCanvasUploadGuard({lifetime,canvasId,getLiveCanvasId:()=>canvasIdRef.current,mounted:()=>mountedRef.current});
-        let metadata: CanvasNodeData["metadata"] = { content: url, storageKey: undefined, assetId: undefined };
         const filename = new URL(url).pathname.split("/").pop() || "在线素材";
-        const provider = getActiveStorageProvider();
-        if (provider) {
-            metadata = await storeOnlineCanvasMedia(url, filename, kind, { provider, signal: guard.signal });
-        }
+        const metadata = await storeOnlineCanvasMedia(url, filename, kind, { provider: storageProviderForUpload(), signal: guard.signal });
         const node=existing ? {...existing,metadata:{...existing.metadata,...metadata,assetId:undefined}} : createCanvasNode(type,target?.position || getCanvasCenter(),metadata);
         if(!existing) node.title=filename;
         if(!guard.alive()) return false;
@@ -648,9 +617,8 @@ export function useCanvasUpload({
         });
         const progress = startUploadStatus("合成视频片段", "上传合成结果", domainProjectId ? 4 : 3);
         try {
-            const localRuntime = isLocalRuntimeMode();
-            progress.update(localRuntime ? "保存合成结果到本地资源目录" : "上传到服务器并同步资源", 2);
-            const video = await uploadMediaFile(blob, "video");
+            progress.update("上传合成结果到存储提供者", 2);
+            const video = await uploadMediaFile(blob, "video", undefined, { signal: guard.signal });
             if (!guard.alive()) return null;
             progress.update("更新画布节点", 3);
             const size = fitNodeSize(video.width || 1280, video.height || 720, VIDEO_NODE_MAX_SIZE.width, VIDEO_NODE_MAX_SIZE.height);
@@ -923,8 +891,9 @@ export function useCanvasUpload({
             const node = { ...createCanvasNode(CanvasNodeType.Text, center, { content: payload.content, status: NODE_STATUS_SUCCESS, assetId: payload.assetId }), title: payload.content.slice(0, 32) || "Assistant Text" };
             return node;
         }
-        const provider = options?.provider === undefined ? getActiveStorageProvider() : options.provider;
-        if (provider && payload.assetId?.startsWith("external:")) {
+        const durableUrl = storageProviderURL(payload.storageKey);
+        if (!durableUrl) {
+            const provider = storageProviderForUpload(options?.provider);
             const url = payload.url || (payload.kind === "image" ? payload.dataUrl : "");
             if (!url) throw new Error("外部素材没有可读取的文件地址");
             const sourceUrl = new URL(url, window.location.href);
@@ -938,54 +907,35 @@ export function useCanvasUpload({
             const maxSize = type === CanvasNodeType.Video ? VIDEO_NODE_MAX_SIZE : undefined;
             const size = type === CanvasNodeType.Audio ? defaults : fitNodeSize(metadata.naturalWidth || defaults.width, metadata.naturalHeight || defaults.height, maxSize?.width, maxSize?.height);
             const node = createCanvasNode(type, center, mediaResultMetadata("library", metadata));
+            if (payload.assetId && !payload.assetId.startsWith("external:")) {
+                const asset = useAssetStore.getState().assets.find((item) => item.id === payload.assetId);
+                if (asset?.kind === "image" && payload.kind === "image" && metadata.content && metadata.storageKey) {
+                    useAssetStore.getState().updateAsset(asset.id, { data: { ...asset.data, dataUrl: metadata.content, storageKey: metadata.storageKey } });
+                }
+                if ((asset?.kind === "video" || asset?.kind === "audio") && payload.kind === asset.kind && metadata.content && metadata.storageKey) {
+                    useAssetStore.getState().updateAsset(asset.id, { data: { ...asset.data, url: metadata.content, storageKey: metadata.storageKey } });
+                }
+                if (asset) node.metadata = { ...node.metadata, assetId: asset.id };
+            }
             return { ...node, ...size, title: payload.title, position: { x: center.x - size.width / 2, y: center.y - size.height / 2 } };
         }
         if (payload.kind === "audio") {
             const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Audio];
             const id = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            return { id, type: CanvasNodeType.Audio, title: payload.title, position: { x: center.x - spec.width / 2, y: center.y - spec.height / 2 }, width: spec.width, height: spec.height, metadata: mediaResultMetadata("library", { content: payload.url, storageKey: payload.storageKey, durationMs: payload.durationMs, bytes: payload.bytes, mimeType: payload.mimeType || "audio/mpeg", assetId: payload.assetId, status: NODE_STATUS_SUCCESS }) } satisfies CanvasNodeData;
+            return { id, type: CanvasNodeType.Audio, title: payload.title, position: { x: center.x - spec.width / 2, y: center.y - spec.height / 2 }, width: spec.width, height: spec.height, metadata: mediaResultMetadata("library", { content: durableUrl, storageKey: payload.storageKey, durationMs: payload.durationMs, bytes: payload.bytes, mimeType: payload.mimeType || "audio/mpeg", assetId: payload.assetId, status: NODE_STATUS_SUCCESS }) } satisfies CanvasNodeData;
         }
         if (payload.kind === "video") {
             const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
             const size = fitNodeSize(payload.width || spec.width, payload.height || spec.height, VIDEO_NODE_MAX_SIZE.width, VIDEO_NODE_MAX_SIZE.height);
             const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            return { id, type: CanvasNodeType.Video, title: payload.title, position: { x: center.x - size.width / 2, y: center.y - size.height / 2 }, width: size.width, height: size.height, metadata: mediaResultMetadata("library", { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height, durationMs: payload.durationMs, hasAudio: payload.hasAudio, bytes: payload.bytes, mimeType: payload.mimeType || "video/mp4", assetId: payload.assetId }) } satisfies CanvasNodeData;
+            return { id, type: CanvasNodeType.Video, title: payload.title, position: { x: center.x - size.width / 2, y: center.y - size.height / 2 }, width: size.width, height: size.height, metadata: mediaResultMetadata("library", { content: durableUrl, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height, durationMs: payload.durationMs, hasAudio: payload.hasAudio, bytes: payload.bytes, mimeType: payload.mimeType || "video/mp4", assetId: payload.assetId }) } satisfies CanvasNodeData;
         }
-        const uploadedFreshResource = !payload.url && !payload.storageKey;
-        const storedImage = payload.url
-            ? { url: payload.url, storageKey: undefined, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
-            : payload.storageKey
-                ? { url: payload.dataUrl, storageKey: payload.storageKey, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
-                : await uploadImage(payload.dataUrl);
-        const meta = !payload.storageKey && (!payload.width || !payload.height) ? await readImageMeta(storedImage.url) : storedImage;
-        let resolvedAssetId = payload.assetId;
-        if (uploadedFreshResource && resourceIdFromStorageKey(storedImage.storageKey)) {
-            const existingAsset = resolvedAssetId
-                ? useAssetStore.getState().assets.find((item): item is ImageAsset => item.kind === "image" && item.id === resolvedAssetId)
-                : undefined;
-            if (existingAsset && resolvedAssetId) {
-                await http.put(`/assets/${encodeURIComponent(resolvedAssetId)}`, {
-                    asset: {
-                        ...existingAsset,
-                        coverUrl: storedImage.url,
-                        data: { ...existingAsset.data, dataUrl: storedImage.url, storageKey: storedImage.storageKey },
-                        updatedAt: new Date().toISOString(),
-                    },
-                });
-                useAssetStore.getState().updateAsset(resolvedAssetId, {
-                    coverUrl: storedImage.url,
-                    data: { ...existingAsset.data, dataUrl: storedImage.url, storageKey: storedImage.storageKey },
-                });
-            } else {
-                resolvedAssetId = undefined;
-            }
-        }
+        const mimeType = payload.mimeType || "image/png";
+        const meta = payload.width && payload.height ? { width: payload.width, height: payload.height } : await readImageMeta(durableUrl, options?.signal);
         const size = fitNodeSize(meta.width, meta.height);
-        const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const metadata = storedImage.storageKey
-            ? imageMetadata({ ...storedImage, storageKey: storedImage.storageKey, width: meta.width, height: meta.height })
-            : { content: storedImage.url, status: NODE_STATUS_SUCCESS, naturalWidth: meta.width, naturalHeight: meta.height, bytes: storedImage.bytes, mimeType: storedImage.mimeType };
-        return { id, type: CanvasNodeType.Image, title: payload.title.slice(0, 32) || "Generated Image", position: { x: center.x - size.width / 2, y: center.y - size.height / 2 }, width: size.width, height: size.height, metadata: mediaResultMetadata("library", { ...metadata, prompt: payload.title, assetId: resolvedAssetId }) } satisfies CanvasNodeData;
+        const metadata = { content: durableUrl, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: meta.width, naturalHeight: meta.height, bytes: payload.bytes || 0, mimeType, prompt: payload.title, assetId: payload.assetId };
+        const node = createCanvasNode(CanvasNodeType.Image, center, mediaResultMetadata("library", metadata));
+        return { ...node, ...size, title: payload.title.slice(0, 32) || "Generated Image", position: { x: center.x - size.width / 2, y: center.y - size.height / 2 } };
     }, []);
 
     const createAssetPayloadNodes = useCallback(async (payloads: InsertAssetPayload[], origin: Position, signal?: AbortSignal) => {

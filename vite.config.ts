@@ -44,7 +44,7 @@ function licenseNoticesPlugin(): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-    const env = loadEnv(mode, webDir, "VITE_");
+    const env = loadEnv(mode, webDir, ["VITE_", "CANVAS_SYNC_PORT"]);
     const apiProxyTarget = env.VITE_API_PROXY_TARGET?.trim();
     return {
     plugins: [react(), licenseNoticesPlugin()],
@@ -56,13 +56,23 @@ export default defineConfig(({ mode }) => {
     },
     server: {
         watch: { ignored: ["**/.local/**"] },
-        proxy: apiProxyTarget ? {
-            "/api": {
+        proxy: {
+            ...(apiProxyTarget ? { "/api": {
                 target: apiProxyTarget,
                 changeOrigin: true,
                 xfwd: true,
+            } } : {}),
+            "/canvas-sync": {
+                target: `http://127.0.0.1:${env.CANVAS_SYNC_PORT || "4319"}`,
+                configure(proxy) {
+                    proxy.on("error", (_error, _request, response) => {
+                        if (!("writeHead" in response) || response.headersSent || response.writableEnded) return;
+                        response.writeHead(502, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+                        response.end(JSON.stringify({ message: "画布后端无法连接，请查看 bun run dev 的启动日志。" }));
+                    });
+                },
             },
-        } : undefined,
+        },
     },
     resolve: {
         alias: {

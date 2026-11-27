@@ -1,5 +1,6 @@
 import { rebindInconsistentCanvasAssets, type CanvasAssetRebindResult } from "@/services/canvas-asset-repair";
-import { createLocalCanvasProject, deleteLocalCanvasProjects, openLocalCanvasProject, loadLocalCanvasProject, persistCanvasDocument, restoreLocalCanvasProjectFromHistory } from "@/services/local-workspace-repository";
+import { getActiveUserScope } from "@/lib/user-scope";
+import { openLocalCanvasProject, loadLocalCanvasProject, hasUnconfirmedCanvasEdits, persistCanvasDocument, restoreLocalCanvasProjectFromHistory, saveLocalCanvasProject } from "@/services/local-workspace-repository";
 import { flushAssetStorePersistence, useAssetStore, type Asset } from "@/stores/use-asset-store";
 import {
     loadWorkspaceAssetLibraryPage,
@@ -8,20 +9,11 @@ import {
 } from "@/services/workspace-asset-read";
 import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 
-export { isLocalWorkspaceMode } from "@/services/workspace-mode";
-
 let operationTail: Promise<void> = Promise.resolve();
 const canvasRefreshListeners = new Set<(project: CanvasProject, previous: CanvasProject | undefined) => void>();
 
-/**
- * Backward-compatible local persistence facade.
- *
- * Call sites keep their historical function names while the implementation
- * contains no account, cloud snapshot, upload queue, conflict baseline or
- * retry machinery. New code should use the workspace repositories directly.
- */
 export function hasRemoteUserDataSyncSession() {
-    return false;
+    return getActiveUserScope().startsWith("cloud:");
 }
 
 export function withRemoteUserDataSyncExclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -39,7 +31,7 @@ export async function loadCanvasProjectForEditing(
         options.onLoad?.(restored);
         return restored;
     }
-    const project = await loadLocalCanvasProject(id);
+    const project = await loadLocalCanvasProject(id, { latest: options.latest });
     if (project) options.onLoad?.(project);
     return project || undefined;
 }
@@ -55,11 +47,6 @@ export function notifyCanvasRefresh(project: CanvasProject, previous: CanvasProj
     for (const listener of [...canvasRefreshListeners]) listener(project, previous);
 }
 
-/**
- * Persist an editor snapshot to the co-packaged Go repository. Callers that
- * mutate the canvas outside the autosave flow (for example node deletion) must
- * use this bridge so the next remote refresh cannot resurrect a stale snapshot.
- */
 export async function syncLocalCanvasSnapshot(id: string, patch: Partial<Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId" | "appearance" | "backgroundMode" | "showImageInfo" | "viewport">>) {
     const current = openLocalCanvasProject(id);
     if (!current) throw new Error("本地画布不存在");
@@ -81,19 +68,6 @@ export function loadAssetsForUse(ids: Iterable<string>) {
     return loadWorkspaceAssetsForUse(ids);
 }
 
-export function localSavedRemotePendingMessage(localAction: string, error: unknown) {
-    const detail = error instanceof Error && error.message.trim() ? error.message.trim() : "未知错误";
-    return `${localAction}失败：${detail}`;
-}
-
-export async function createCanvasProjectWithRemoteSync(
-    title: string,
-    projectId?: string,
-    initialContent?: Partial<Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId">>,
-): Promise<{ id: string; syncError?: unknown }> {
-    return { ...await createLocalCanvasProject(title, projectId, initialContent), syncError: undefined };
-}
-
 export async function deleteAssetWithRemoteSync(id: string) {
     const assetId = id.trim();
     if (!assetId) throw new Error("素材 ID 不能为空");
@@ -101,21 +75,20 @@ export async function deleteAssetWithRemoteSync(id: string) {
     await flushAssetStorePersistence();
 }
 
-export function deleteCanvasProjectsWithRemoteSync(ids: string[]) {
-    return deleteLocalCanvasProjects(ids);
-}
-
-/** Legacy save name retained while callers migrate to workspace repositories. */
-export async function saveRemoteUserDataNow(_input?: string | readonly string[] | { force?: boolean }) {
+export async function saveRemoteUserDataNow(input?: string | readonly string[] | { force?: boolean }) {
     await Promise.all([flushCanvasStorePersistence(), flushAssetStorePersistence()]);
+    if (!hasRemoteUserDataSyncSession()) return;
+    const ids = typeof input === "string" ? [input] : Array.isArray(input) ? input as readonly string[]
+        : useCanvasStore.getState().projects.map(({ id }) => id).filter(hasUnconfirmedCanvasEdits);
+    await Promise.all(ids.map((id) => saveLocalCanvasProject(id)));
 }
 
 export function scheduleRemoteUserDataSync() {
-    void saveRemoteUserDataNow().catch((error) => console.error("本地工作区保存失败", error));
+    void saveRemoteUserDataNow().catch((error) => console.error("工作区保存失败", error));
 }
 
 export async function forceOverwriteRemoteCanvasSync(): Promise<CanvasAssetRebindResult> {
     const result = rebindInconsistentCanvasAssets(useAssetStore.getState().assets);
-    await Promise.all([flushCanvasStorePersistence(), flushAssetStorePersistence()]);
+    await saveRemoteUserDataNow();
     return result;
 }

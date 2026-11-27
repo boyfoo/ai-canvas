@@ -1,22 +1,47 @@
-import { Button } from "antd";
+import { App, Button } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { RotateCcw, Trash2, X } from "lucide-react";
 
 import { ProjectPreview } from "@/components/canvas/canvas-project-card";
 import { cn } from "@/lib/utils";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
-import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { cloudRequest, cloudUtcTimestamp, type CloudCanvasRow } from "@/services/canvas-cloud-client";
+import { hydrateLocalCanvasProjects } from "@/services/local-workspace-repository";
 import { useCanvasHistoryStore } from "@/stores/canvas/use-canvas-history-store";
+import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+    const { message } = App.useApp();
     const closeButtonRef = useRef<HTMLButtonElement>(null);
-    const restoreProject = useCanvasStore((state) => state.restoreProject);
-    const deletedProjects = useCanvasHistoryStore((state) => state.deletedProjects);
+    const localDeletedProjects = useCanvasHistoryStore((state) => state.deletedProjects);
+    const [remoteDeleted, setRemoteDeleted] = useState<(CloudCanvasRow & { deleted_at: string })[]>([]);
+    const [loading, setLoading] = useState(false);
+    const [busy, setBusy] = useState(false);
     const removeDeletedItem = useCanvasHistoryStore((state) => state.removeDeletedHistoryItem);
     const [selectedDeleted, setSelectedDeleted] = useState<string[]>([]);
     const [deleteConfirmationOpen, setDeleteConfirmationOpen] = useState(false);
-    const localOnly = isLocalWorkspaceMode();
+    const deletedProjects = useMemo(() => {
+        const local = new Map<string, CanvasProject | undefined>(localDeletedProjects.map((item) => [item.id, item.project]));
+        return remoteDeleted.map((item) => ({
+            id: item.id,
+            title: item.canvas_title ? `${item.project_title} / ${item.canvas_title}` : item.project_title,
+            deletedAt: cloudUtcTimestamp(item.deleted_at),
+            updatedAt: cloudUtcTimestamp(item.updated_at),
+            project: local.get(item.id),
+        }));
+    }, [localDeletedProjects, remoteDeleted]);
+
+    useEffect(() => {
+        if (!open) return;
+        const controller = new AbortController();
+        setLoading(true);
+        setRemoteDeleted([]);
+        void cloudRequest<(CloudCanvasRow & { deleted_at: string })[]>("/deleted-canvases", { signal: controller.signal })
+            .then((items) => { if (!controller.signal.aborted) setRemoteDeleted(items); })
+            .catch((error: unknown) => { if (!controller.signal.aborted) void message.error(error instanceof Error ? error.message : "读取回收站失败"); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [message, open]);
 
     const allDeletedProjectIds = useMemo(() => deletedProjects.map((project) => project.id), [deletedProjects]);
     const allDeletedSelected = allDeletedProjectIds.length > 0 && allDeletedProjectIds.every((id) => selectedDeleted.includes(id));
@@ -49,18 +74,28 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
     if (!open || typeof document === "undefined") return null;
 
     const restoreSelectedProjects = async () => {
-        for (const id of selectedDeleted) {
-            const item = deletedProjects.find((entry) => entry.id === id);
-            if (localOnly && item?.project) restoreProject(item.project);
-            removeDeletedItem(id);
-        }
-        await flushCanvasStorePersistence();
-        setSelectedDeleted([]);
+        if (!await changeCloudRecycleBin("undelete", selectedDeleted)) return;
+        try { await hydrateLocalCanvasProjects(); }
+        catch { await message.error("云端画布已恢复，刷新列表后可查看"); }
     };
 
-    const permanentlyDeleteProjects = (ids: string[]) => {
-        ids.forEach(removeDeletedItem);
-        setSelectedDeleted((current) => current.filter((id) => !ids.includes(id)));
+    const changeCloudRecycleBin = async (action: "undelete" | "purge", ids: string[]) => {
+        setBusy(true);
+        let changed = false;
+        try {
+            for (const id of ids) {
+                await cloudRequest(`/canvases/${encodeURIComponent(id)}/${action}`, { method: action === "purge" ? "DELETE" : "POST" });
+                changed = true;
+                removeDeletedItem(id);
+                setRemoteDeleted((current) => current.filter((item) => item.id !== id));
+                setSelectedDeleted((current) => current.filter((item) => item !== id));
+            }
+        } catch (error) {
+            await message.error(error instanceof Error ? error.message : "回收站操作失败");
+        } finally {
+            setBusy(false);
+        }
+        return changed;
     };
 
     return createPortal(
@@ -79,7 +114,7 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
                 </header>
 
                 <div className="recycle-bin-viewport">
-                    {deletedProjects.length === 0 ? (
+                    {loading ? <div className="recycle-bin-empty">正在读取回收站</div> : deletedProjects.length === 0 ? (
                         <div className="recycle-bin-empty">回收站是空的</div>
                     ) : (
                         <div className="recycle-bin-grid">
@@ -114,10 +149,10 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
                         {selectedDeleted.length ? <span className="recycle-bin-selected-count">已选择 {selectedDeleted.length} 项</span> : null}
                     </label>
                     <div className="recycle-bin-actions">
-                        <Button danger disabled={!selectedDeleted.length} icon={<Trash2 className="size-4" />} onClick={() => setDeleteConfirmationOpen(true)}>
+                        <Button danger disabled={busy || !selectedDeleted.length} icon={<Trash2 className="size-4" />} onClick={() => setDeleteConfirmationOpen(true)}>
                             彻底删除
                         </Button>
-                        <Button disabled={!selectedDeleted.length} icon={<RotateCcw className="size-4" />} onClick={() => void restoreSelectedProjects()} aria-label="恢复到项目列表">
+                        <Button disabled={busy || !selectedDeleted.length} icon={<RotateCcw className="size-4" />} onClick={() => void restoreSelectedProjects()} aria-label="恢复到项目列表">
                             恢复
                         </Button>
                     </div>
@@ -139,7 +174,7 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
                                     danger
                                     type="primary"
                                     onClick={() => {
-                                        permanentlyDeleteProjects(selectedDeleted);
+                                        void changeCloudRecycleBin("purge", selectedDeleted);
                                         setDeleteConfirmationOpen(false);
                                     }}
                                 >

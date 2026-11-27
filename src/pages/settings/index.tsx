@@ -1,6 +1,6 @@
-import { App, Button, ConfigProvider, type ThemeConfig } from "antd";
+import { Alert, App, Button, ConfigProvider, type ThemeConfig } from "antd";
 import { ArrowLeft } from "lucide-react";
-import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
@@ -11,6 +11,7 @@ import DiagnosticsPanel from "./diagnostics-panel";
 import { DepthComponentsPanel } from "@/components/depth-components-panel";
 import { StorageProviderPane } from "./storage-provider-pane";
 import { PageHeader } from "@/components/layout/workspace-page";
+import { flushModelConfig, getModelConfigPersistenceState, requireModelConfigSaved, subscribeModelConfigPersistence } from "@/services/model-config-repository";
 
 type ConfigSectionKey = "channels" | "models" | "storage" | "diagnostics";
 
@@ -29,7 +30,7 @@ export function isConfigSection(value: string | null): value is ConfigSectionKey
 }
 
 export default function SettingsPage() {
-    const { message } = App.useApp();
+    const { message, modal } = App.useApp();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const requestedSection = searchParams.get("section");
@@ -40,6 +41,7 @@ export default function SettingsPage() {
     const config = useConfigStore((state) => state.config);
     const effectiveConfig = useEffectiveConfig();
     const updateConfig = useConfigStore((state) => state.updateConfig);
+    const modelPersistence = useSyncExternalStore(subscribeModelConfigPersistence, getModelConfigPersistenceState, getModelConfigPersistenceState);
     const shouldPromptContinue = searchParams.get("continue") === "1";
     const userChannels = config.channels.filter((channel) => channel.scope !== "system");
     useLayoutEffect(() => {
@@ -62,7 +64,7 @@ export default function SettingsPage() {
         setSearchParams(next, { replace: true });
     };
 
-    const finishConfig = () => {
+    const finishConfig = async () => {
         if (connectionEditing) { message.warning("请先保存或取消当前连接的更改"); return; }
         const invalidChannel = customChannelsEnabled ? userChannels.find((channel) => channelValidationError(channel)) : undefined;
         if (invalidChannel) {
@@ -76,8 +78,24 @@ export default function SettingsPage() {
             message.error(customChannelsEnabled ? (shouldPromptContinue ? "请先完成至少一个连接的 Base URL、API Key 和模型配置" : "当前没有可用连接，请先完成连接信息和模型配置") : "当前没有可用的系统模型，请联系管理员配置系统连接");
             return;
         }
+        try {
+            await requireModelConfigSaved();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "模型配置未能保存");
+            return;
+        }
         message.success("配置已保存，正在返回创作页面");
         navigate(-1);
+    };
+
+    const reloadModelConfig = () => {
+        modal.confirm({
+            title: "重新加载模型配置？",
+            content: "本页未保存的模型更改将丢失，接下来会读取最新配置。",
+            okText: "重新加载",
+            cancelText: "取消",
+            onOk: () => window.location.reload(),
+        });
     };
 
     const panes: Record<Exclude<ConfigSectionKey, "diagnostics">, ReactNode> = {
@@ -126,7 +144,7 @@ export default function SettingsPage() {
                     <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                         {shouldPromptContinue ? <>
                         <Button disabled={connectionEditing} icon={<ArrowLeft className="size-4" />} onClick={() => navigate(-1)}>返回创作</Button>
-                        <Button disabled={connectionEditing} type="primary" onClick={finishConfig}>完成并返回</Button>
+                        <Button disabled={connectionEditing} loading={modelPersistence.status === "saving"} type="primary" onClick={() => void finishConfig()}>完成并返回</Button>
                         </> : null}
                     </div>
                 </div> : null}
@@ -134,6 +152,17 @@ export default function SettingsPage() {
                 <section className="settings-content flex min-h-0 min-w-0 flex-1 flex-col">
                     <div className="app-workspace-scroll app-section-page-content min-h-0 flex-1 overflow-y-auto overscroll-contain">
                         <div className="settings-pane-root mx-auto w-full max-w-none">
+                            {activeTab !== "storage" && (modelPersistence.status === "error" || modelPersistence.status === "conflict") && (
+                                <Alert
+                                    className="mb-4"
+                                    type={modelPersistence.status === "conflict" ? "warning" : "error"}
+                                    showIcon
+                                    title={modelPersistence.error}
+                                    action={modelPersistence.status === "conflict"
+                                        ? <Button size="small" onClick={reloadModelConfig}>重新加载</Button>
+                                        : <Button size="small" onClick={() => void flushModelConfig()}>重试保存</Button>}
+                                />
+                            )}
                             {panes[activeTab === "diagnostics" ? "channels" : activeTab]}
                         </div>
                     </div>

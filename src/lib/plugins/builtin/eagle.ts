@@ -3,8 +3,8 @@ import { nanoid } from "nanoid";
 import { addEagleItem, createEagleFolder, downloadEagleItem, eagleItemFileUrl, eagleItemThumbnailUrl, getEagleLibrary, listEagleItems, type EagleFolder, type EagleItem } from "@/services/api/eagle";
 import { isResourceUrl } from "@/services/api/resources";
 import { getMediaBlob, uploadMediaFile } from "@/services/file-storage";
-import { getImageBlob, imageToDataUrl, uploadImage } from "@/services/image-storage";
-import { getActiveStorageProvider, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
+import { getImageBlob, uploadImage } from "@/services/image-storage";
+import { storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 import type { Asset } from "@/stores/use-asset-store";
 import { registerPlugin } from "../plugin-registry";
 import type { AssetSourceProvider, ExternalAssetItem, PluginHostContext, RegisteredPlugin } from "../plugin-types";
@@ -56,17 +56,13 @@ Eagle 插件把桌面 Eagle 资料库接入站点素材面板。浏览器不会�
 
 ## 写回 Eagle
 
-启用工作区存储提供者后，写回 Eagle 时先保存文件，再由 Eagle 读取该地址。已有存储提供者地址可直接复用。工作区采用浏览器存储时，插件使用 data URL。单个手动上传文件不超过 96 MB，且 MIME 必须以 \`image/\`、\`video/\` 或 \`audio/\` 开头。
-
-启用“自动上传生成结果”后，生成资产可以写入配置的目标文件夹。自动写回失败必须显示为写回失败，不应把“站点已保存”误报为“Eagle 已保存”。
+手动写回 Eagle 时先将文件保存到工作区的对象存储，再由 Eagle 读取该地址。已有存储提供者地址可直接复用。单个手动上传文件不超过 96 MB，且 MIME 必须以 \`image/\`、\`video/\` 或 \`audio/\` 开头。
 
 ## 配置字段
 
 | 字段 | 说明 | 默认值 |
 | --- | --- | --- |
 | \`baseUrl\` | Eagle Local API 地址，只允许明确的 HTTP(S) 地址 | \`${EAGLE_DEFAULT_BASE_URL}\` |
-| \`autoUploadGenerated\` | 是否把支持的生成结果自动写回 Eagle | 开启 |
-| \`generatedFolderId\` | 自动写回目标文件夹 ID | 空，使用 Eagle 默认位置 |
 
 ## 安全边界
 
@@ -107,8 +103,6 @@ export const eagleAssetPlugin: RegisteredPlugin = {
         configuration: {
             fields: [
                 { name: "baseUrl", type: "url", label: "Eagle Base URL", required: true, default: EAGLE_DEFAULT_BASE_URL },
-                { name: "autoUploadGenerated", type: "boolean", label: "自动上传生成结果", default: true },
-                { name: "generatedFolderId", type: "string", label: "生成结果文件夹" },
             ],
         },
         runtime: { web: "trusted-backend" },
@@ -193,15 +187,15 @@ type EagleWritableAsset = Extract<Asset, { kind: "image" | "video" | "audio" }>;
 
 async function uploadEagleAsset(asset: Asset, baseUrl: string, folderId?: string, signal?: AbortSignal): Promise<ExternalAssetItem> {
     if (!isEagleWritableAsset(asset)) throw new Error("当前仅支持将图片、视频或音频写回 Eagle");
-    const provider = getActiveStorageProvider();
     let url = storageProviderURL(asset.data.storageKey);
-    if (!url && provider) {
+    if (!url) {
+        const provider = storageProviderForUpload();
         url = (await storeProviderFile(await readEagleAssetBlob(asset, signal), {
             provider, kind: asset.kind, key: asset.data.storageKey || `eagle-export:${asset.id}`, filename: eagleAssetName(asset), signal,
         })).url;
     }
     const result = await addEagleItem(baseUrl, {
-        url: url || await assetToDataUrl(asset, signal),
+        url,
         name: eagleAssetName(asset),
         folderId,
         tags: asset.tags,
@@ -213,13 +207,6 @@ async function uploadEagleAsset(asset: Asset, baseUrl: string, folderId?: string
 
 function isEagleWritableAsset(asset: Asset): asset is EagleWritableAsset {
     return asset.kind === "image" || asset.kind === "video" || asset.kind === "audio";
-}
-
-async function assetToDataUrl(asset: EagleWritableAsset, signal?: AbortSignal) {
-    if (asset.kind === "image") {
-        return imageToDataUrl({ dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, url: asset.data.dataUrl, name: asset.title, mimeType: asset.data.mimeType });
-    }
-    return fileToDataUrl(await readEagleAssetBlob(asset, signal), signal);
 }
 
 async function readEagleAssetBlob(asset: EagleWritableAsset, signal?: AbortSignal) {
@@ -259,8 +246,7 @@ function withMimeType(blob: Blob, mimeType: string) {
 async function uploadEagleFile(file: File, baseUrl: string, folderId?: string, signal?: AbortSignal): Promise<ExternalAssetItem> {
     if (file.size > 96 * 1024 * 1024) throw new Error("单个文件不能超过 96 MB");
     if (!isEagleMediaType(file.type)) throw new Error("Eagle 写入目前支持图片、视频和音频文件");
-    const provider = getActiveStorageProvider();
-    const url = provider ? (await storeProviderFile(file, { provider, filename: file.name, signal })).url : await fileToDataUrl(file, signal);
+    const { url } = await storeProviderFile(file, { filename: file.name, signal });
     const result = await addEagleItem(baseUrl, {
         url,
         name: file.name,
@@ -286,36 +272,6 @@ function isEagleMediaType(mimeType: string) {
     const value = mimeType.toLowerCase();
     return value.startsWith("image/") || value.startsWith("video/") || value.startsWith("audio/");
 }
-function fileToDataUrl(file: Blob, signal?: AbortSignal): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        const cleanup = () => signal?.removeEventListener("abort", abort);
-        const abort = () => {
-            reader.abort();
-            cleanup();
-            reject(new DOMException("请求已取消", "AbortError"));
-        };
-        reader.onload = () => {
-            cleanup();
-            if (typeof reader.result !== "string") {
-                reject(new Error("无法读取待写入的文件"));
-                return;
-            }
-            resolve(reader.result);
-        };
-        reader.onerror = () => {
-            cleanup();
-            reject(new Error("无法读取待写入的文件"));
-        };
-        if (signal?.aborted) {
-            abort();
-            return;
-        }
-        signal?.addEventListener("abort", abort, { once: true });
-        reader.readAsDataURL(file);
-    });
-}
-
 function toExternalItem(item: EagleItem, baseUrl: string, pathMap: Map<string, string[]>) {
     const kind = kindFromExtension(item.extension);
     const folderIds = item.folderIds || [];

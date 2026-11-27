@@ -9,7 +9,6 @@ import { AssetMediaPreview } from "@/components/asset-media-preview";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { AssetLibraryCard, AssetLibraryCardMedia } from "@/components/assets/asset-library-card";
 import { AssetLibraryPickerModal, type AssetLibraryPickerItem } from "@/components/assets/asset-library-picker-modal";
-import { useExternalAssetSources } from "@/hooks/use-external-asset-sources";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { CanvasFolderPreview } from "@/components/canvas/canvas-folder-preview";
 import { CANVAS_FOLDER_THEME_OPTIONS, resolveCanvasFolderTheme } from "@/lib/canvas/canvas-folder-theme";
@@ -41,7 +40,6 @@ import {
     type ProjectAssetFolder,
 } from "@/services/api/projects";
 import { hasRemoteUserDataSyncSession, saveRemoteUserDataNow } from "@/services/local-workspace-sync";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { useAssetStore, type Asset, type AssetCategory, type AssetStatus, type EntityAsset, type ImageAsset } from "@/stores/use-asset-store";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasFolderStyle, type CanvasFolderTheme, type CanvasNodeData } from "@/types/canvas";
@@ -67,7 +65,6 @@ type CharacterForm = { name: string } & Record<(typeof characterFields)[number][
 
 export default function ProjectAssetsView({ detail, refreshProject }: ProjectDetailViewProps) {
     const { message, modal } = App.useApp();
-    const localMode = isLocalWorkspaceMode();
     const personalAssets = useAssetStore((state) => state.assets);
     const addAsset = useAssetStore((state) => state.addAsset);
     const updatePersonalAsset = useAssetStore((state) => state.updateAsset);
@@ -86,7 +83,6 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
     const [addOpen, setAddOpen] = useState(false);
     const [editorAsset, setEditorAsset] = useState<ProjectAsset | "new" | null>(null);
     const [imageAsset, setImageAsset] = useState<ProjectAsset | null>(null);
-    const externalAssetSources = useExternalAssetSources(addOpen || Boolean(imageAsset));
     const [voiceAsset, setVoiceAsset] = useState<ProjectAsset | null>(null);
     const [previewAsset, setPreviewAsset] = useState<ProjectAsset | null>(null);
     const [voiceSample, setVoiceSample] = useState<{ resourceId: string; name: string; url: string } | null>(null);
@@ -165,29 +161,23 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
     const projectAssetIds = new Set(assets.map((asset) => asset.id));
     const availableAssets = personalAssets.filter((asset) => !projectAssetIds.has(asset.id));
     const imageAssets = personalAssets.filter((asset): asset is ImageAsset => asset.kind === "image");
-    const availablePickerItems = useMemo<AssetLibraryPickerItem[]>(() => [
-        ...availableAssets.map((asset) => ({
-            id: asset.id,
-            title: asset.title,
-            category: normalizeAssetCategory(asset.category, defaultAssetCategoryForKind(asset.kind)),
-            kindLabel: mediaLabel(asset.kind),
-            asset,
-            description: asset.note,
-            searchText: (asset.tags || []).join(" "),
-        })),
-        ...externalAssetSources.items,
-    ], [availableAssets, externalAssetSources.items]);
-    const imagePickerItems = useMemo<AssetLibraryPickerItem[]>(() => [
-        ...imageAssets.map((asset) => ({
-            id: asset.id,
-            title: asset.title,
-            category: normalizeAssetCategory(asset.category, defaultAssetCategoryForKind(asset.kind)),
-            kindLabel: "图片",
-            asset,
-            searchText: (asset.tags || []).join(" "),
-        })),
-        ...externalAssetSources.items.filter((item) => item.external?.item.kind === "image"),
-    ], [externalAssetSources.items, imageAssets]);
+    const availablePickerItems = useMemo<AssetLibraryPickerItem[]>(() => availableAssets.map((asset) => ({
+        id: asset.id,
+        title: asset.title,
+        category: normalizeAssetCategory(asset.category, defaultAssetCategoryForKind(asset.kind)),
+        kindLabel: mediaLabel(asset.kind),
+        asset,
+        description: asset.note,
+        searchText: (asset.tags || []).join(" "),
+    })), [availableAssets]);
+    const imagePickerItems = useMemo<AssetLibraryPickerItem[]>(() => imageAssets.map((asset) => ({
+        id: asset.id,
+        title: asset.title,
+        category: normalizeAssetCategory(asset.category, defaultAssetCategoryForKind(asset.kind)),
+        kindLabel: "图片",
+        asset,
+        searchText: (asset.tags || []).join(" "),
+    })), [imageAssets]);
     const characterAssets = assets.filter((asset) => asset.category === "character" && asset.character);
     const currentFolder = assetFolders.find((folder) => folder.id === folderId);
     const childFolders = folderId === ALL_FOLDERS ? [] : assetFolders.filter((folder) => (folder.parentId || "") === folderId);
@@ -234,15 +224,6 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
         mutationFn: async ({ ids, nextFolderId }: { ids: string[]; nextFolderId?: string }) => {
             const result = await linkSelectedProjectAssets(ids, async (id) => {
                 const pickerItem = availablePickerItems.find((item) => item.id === id);
-                if (pickerItem?.external) {
-                    const imported = await externalAssetSources.importExternalAsset(pickerItem.external);
-                    const assetId = addAsset(imported);
-                    return linkProjectAsset(detail.project.id, {
-                        assetId,
-                        category: normalizeAssetCategory(imported.category, defaultAssetCategoryForKind(imported.kind)),
-                        folderId: nextFolderId,
-                    });
-                }
                 const selected = pickerItem?.asset || useAssetStore.getState().assets.find((asset) => asset.id === id);
                 if (!selected) throw new Error("所选素材已不存在，请重新选择");
                 return linkProjectAsset(detail.project.id, {
@@ -341,11 +322,10 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
             if (!imageAsset) throw new Error("未选择角色");
             if (hasRemoteUserDataSyncSession()) await saveRemoteUserDataNow();
             const latest = useAssetStore.getState().assets;
-            const pickerItem = imagePickerItems.find((item) => item.id === selectedAssetId);
-            const selected = latest.find((asset) => asset.id === selectedAssetId) || (pickerItem?.external ? await externalAssetSources.importExternalAsset(pickerItem.external) : undefined);
+            const selected = latest.find((asset) => asset.id === selectedAssetId);
             if (selected?.kind !== "image") throw new Error("请选择一张包含正面、侧面和背面的三视图设定图");
             const resourceId = resourceIdFromStorageKey((selected as ImageAsset).data.storageKey);
-            if (!resourceId) throw new Error(localMode ? "浏览器本地素材尚未写入桌面资源目录，请在 BeefTV APP 中完成绑定" : "所选图片尚未同步到后端资源库");
+            if (!resourceId) throw new Error("无法将所选图片登记到项目工具服务");
             return replaceProjectCharacterRepresentations(detail.project.id, imageAsset.id, [{ role: "turnaround_sheet", resourceId, metadata: { sourceAssetId: selected.id } }, { role: "primary", resourceId, metadata: { source: "turnaround_sheet", sourceAssetId: selected.id } }]);
         },
         onSuccess: (result) => {
@@ -501,12 +481,9 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
 
             <AssetLibraryPickerModal
                 open={addOpen}
-                remoteLibrary
                 mediaKinds={["image", "video", "audio", "text"]}
                 items={availablePickerItems}
-                categoryLabels={{ ...pickerCategoryLabels, ...externalAssetSources.categoryLabels }}
-                folders={externalAssetSources.folders}
-                footerNote={externalAssetSources.error || undefined}
+                categoryLabels={pickerCategoryLabels}
                 multiple
                 title="素材库"
                 confirmLabel={(count) => `加入项目${count ? `（${count}）` : ""}`}
@@ -524,12 +501,9 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
             </Modal>
             <AssetLibraryPickerModal
                 open={Boolean(imageAsset)}
-                remoteLibrary
-                remoteKind="image"
+                mediaKinds={["image"]}
                 items={imagePickerItems}
-                categoryLabels={{ ...pickerCategoryLabels, ...externalAssetSources.categoryLabels }}
-                folders={externalAssetSources.folders}
-                footerNote={externalAssetSources.error || undefined}
+                categoryLabels={pickerCategoryLabels}
                 multiple={false}
                 eyebrow="绑定图片"
                 title={imageAsset?.title || "角色三视图"}
@@ -544,8 +518,7 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
             />
             <AssetLibraryPickerModal
                 open={voicePickerOpen}
-                remoteLibrary
-                remoteKind="audio"
+                mediaKinds={["audio"]}
                 items={audioPickerItems}
                 categoryLabels={{ all: "全部音频", audio: "声音素材" }}
                 initialCategory="audio"
@@ -561,7 +534,7 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
                         if (!isSupportedCharacterVoiceFile(file)) throw new Error(`声音素材支持 ${CHARACTER_VOICE_FORMAT_LABEL}`);
                         const uploaded = await uploadMediaFile(file, "character-voice");
                         const resourceId = resourceIdFromStorageKey(uploaded.storageKey);
-                        if (!resourceId) throw new Error(localMode ? "浏览器本地声音已保存，但角色绑定需要 BeefTV APP 的本地资源目录" : "声音上传未同步到服务端资源库，请检查后端连接");
+                        if (!resourceId) throw new Error("无法将声音登记到项目工具服务");
                         ids.push(addAsset({ kind: "audio", title: characterVoiceTitleFromFileName(file.name), coverUrl: "", tags: ["角色声音"], status: "confirmed", source: "角色卡", data: { url: uploaded.url, storageKey: uploaded.storageKey, durationMs: uploaded.durationMs, bytes: uploaded.bytes, mimeType: uploaded.mimeType || file.type || "application/octet-stream" } }));
                     }
                     return ids;
@@ -570,7 +543,7 @@ export default function ProjectAssetsView({ detail, refreshProject }: ProjectDet
                 onConfirm={(ids) => {
                     const id = ids[0];
                     const resourceId = id ? audioResourceByItemId.get(id) : "";
-                    if (!resourceId) throw new Error(localMode ? "浏览器本地声音已保存，但角色绑定需要 BeefTV APP 的本地资源目录" : "所选声音素材尚未同步到服务端资源库");
+                    if (!resourceId) throw new Error("无法将所选声音登记到项目工具服务");
                     const item = audioPickerItems.find((entry) => entry.id === id);
                     setVoiceSample({ resourceId, name: item?.title || "角色声音", url: resourceFileUrl(resourceId) });
                     setVoicePickerOpen(false);

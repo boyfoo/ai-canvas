@@ -1,7 +1,7 @@
 import { normalizeAssetCategory } from "@/lib/asset-category";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
-import { getActiveStorageProvider } from "@/services/storage-provider";
+import { storageProviderForUpload } from "@/services/storage-provider";
 import { persistWorkspaceAssetChanges } from "@/services/workspace-asset-repository";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { startOperation } from "@/stores/use-operation-progress";
@@ -10,7 +10,7 @@ import { startOperation } from "@/stores/use-operation-progress";
 export async function uploadWorkspaceAssetFiles(files: File[], folderId: string) {
     const media = files.filter((file) => file.type.startsWith("image/") || file.type.startsWith("video/"));
     if (!media.length) throw new Error("请选择图片或视频文件");
-    const provider = getActiveStorageProvider();
+    const provider = storageProviderForUpload();
     let cursor = 0;
     let completed = 0;
     let failed = 0;

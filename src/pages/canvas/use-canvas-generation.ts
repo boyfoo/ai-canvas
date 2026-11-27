@@ -7,12 +7,10 @@ import { generationTaskNodeId } from "@/lib/canvas/canvas-generation-task-sync";
 import { canRecoverTaskOutcome, readTaskOutcome } from "@/lib/task-outcome";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { bindBackendCanvasGenerationResult, CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "@/services/canvas-generation-consumer";
-import { ensureCanvasNodeAsset, retryCanvasAssetSyncAfterRateLimit } from "@/services/project-asset-sync";
-import { findGenerationTaskByOperation, listGenerationTasks, recoverTask, subscribeGenerationTasks, type GenerationTask } from "@/services/api/task-center";
+import { findGenerationTaskByOperation, recoverTask, subscribeGenerationTasks, type GenerationTask } from "@/services/api/task-center";
 import { useTaskDetails } from "@/hooks/use-task-details";
-import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import type { CanvasNodeData } from "@/types/canvas";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { canvasNodeNeedsGenerationRecovery, consumeGenerationRecoveryRestore, isGenerationRecoveryRestored, MISSING_GENERATION_TASK_IDENTITY_DETAILS } from "@/lib/canvas/canvas-project-generation";
 import { generationFailureMetadata } from "@/lib/generation-error";
 import { canvasGenerationTaskNodes, canvasTaskFailureMetadata } from "./canvas-generation-failure";
@@ -28,7 +26,6 @@ type CanvasGenerationRequest = {
 
 type UseCanvasGenerationOptions = {
     projectId: string;
-    domainProjectId?: string;
     projectLoaded: boolean;
     nodes: CanvasNodeData[];
     nodesRef: { current: CanvasNodeData[] };
@@ -178,7 +175,7 @@ export async function recoverCanvasGenerationTaskNode(input: {
     }
 }
 
-export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded, nodes, nodesRef, setNodes }: UseCanvasGenerationOptions) {
+export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef, setNodes }: UseCanvasGenerationOptions) {
     const { message } = App.useApp();
     const queryClient = useQueryClient();
     const generationRequestsRef = useRef(new Map<string, CanvasGenerationRequest>());
@@ -186,7 +183,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     // 正在恢复的节点及其认领：同一节点同一任务同时只交给恢复器一次；新认领或新请求会顶掉旧认领。
     const recoveringNodesRef = useRef(new Map<string, GenerationRecoveryClaim>());
     const lateRecoveryRef = useRef<(() => void) | null>(null);
-    const autoSavedTaskIdsRef = useRef(new Set<string>());
     const consumerControllerRef = useRef(new AbortController());
     const projectIdRef = useRef(projectId);
     projectIdRef.current = projectId;
@@ -197,7 +193,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     const [retrievingTaskId, setRetrievingTaskId] = useState<string | null>(null);
     const retrievalRef = useRef<object | null>(null);
     const taskDetailQuery = useTaskDetails(taskDetail?.id, projectId);
-    const localMode = isLocalWorkspaceMode();
 
     useEffect(() => setTaskDetail(null), [projectId]);
 
@@ -250,15 +245,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             setNodes(current => projectIdRef.current === projectId ? canvasGenerationTaskNodes(current, targetNodeId, task) : current);
         },
         [nodesRef, projectId, setNodes],
-    );
-
-    const saveGeneratedAsset = useCallback(
-        async (node: CanvasNodeData, taskId: string, signal?: AbortSignal) => {
-            const result = await retryCanvasAssetSyncAfterRateLimit(() => ensureCanvasNodeAsset({ canvasId: projectId, domainProjectId, node, source: "canvas-generation", taskId, signal }), { signal });
-            setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, assetId: result.assetId } } : item)));
-            if (domainProjectId) await queryClient.invalidateQueries({ queryKey: ["project", domainProjectId] });
-        },
-        [domainProjectId, projectId, queryClient, setNodes],
     );
 
     const applyGenerationTaskResult = useCallback(
@@ -402,16 +388,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             }
             const recoveryNodes = claims.map((claim) => claim.node);
             const recoveredNodeIds = new Set(recoveryNodes.map((node) => node.id));
-            const needsDiscovery = recoveryNodes.some((node) => !node.metadata?.taskId && !node.metadata?.agentGenerationContinuation?.taskId);
-            const projectTasks = needsDiscovery && !localMode
-                ? (
-                      await listGenerationTasks(100, { projectId: startedProjectId }, undefined, signal).catch((error) => {
-                          if (!isCurrentProject()) throw error;
-                          return [];
-                      })
-                  ).filter((task) => task.projectId === startedProjectId && task.type.startsWith("canvas_"))
-                : [];
-            if (!isCurrentProject()) return;
             await Promise.all(
                 claims.map(async (claim) => {
                     const { node } = claim;
@@ -424,7 +400,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                         return Boolean(current && ownsNode(current));
                     };
                     try {
-                        let discoveredTask = projectTasks.find((task) => generationTaskNodeId(task) === node.id);
+                        let discoveredTask: GenerationTask | undefined;
                         let operationLookupFailed = false;
                         if (!node.metadata?.taskId && node.metadata?.taskClientOperationId) {
                             try {
@@ -572,7 +548,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                     : current,
             );
         },
-        [applyGenerationTaskResult, bindGenerationTask, claimRecoveryNodes, isLiveRequestNode, localMode, nodesRef, observeSubscribedGenerationTask, selectRecoveryNodes, setNodes],
+        [applyGenerationTaskResult, bindGenerationTask, claimRecoveryNodes, isLiveRequestNode, nodesRef, observeSubscribedGenerationTask, selectRecoveryNodes, setNodes],
     );
 
     useEffect(() => {
@@ -638,7 +614,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     // 本地任务同样持久化在任务表中，优先由上面的任务恢复流程按 taskId 对账。
     // 这里只把没有持久任务身份的孤立 loading 快照标记为中断，避免覆盖已完成任务。
     useEffect(() => {
-        if (!projectLoaded || !localMode) return;
+        if (!projectLoaded) return;
         setNodes((current) => {
             let changed = false;
             const next = current.map((node) => {
@@ -660,7 +636,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             });
             return changed ? next : current;
         });
-    }, [localMode, projectLoaded, setNodes]);
+    }, [projectLoaded, setNodes]);
 
     useEffect(
         () => () => {
@@ -671,28 +647,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
         },
         [projectId],
     );
-
-    useEffect(() => {
-        if (!projectLoaded || localMode) return;
-        nodes.forEach((node) => {
-            const taskId = node.metadata?.taskId;
-            if (!taskId || !node.metadata?.content || node.metadata.status !== NODE_STATUS_SUCCESS || (node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio)) return;
-            const saveKey = `${taskId}:${node.id}:${domainProjectId || "personal"}`;
-            if (autoSavedTaskIdsRef.current.has(saveKey)) return;
-            autoSavedTaskIdsRef.current.add(saveKey);
-            void runGenerationConsumer(consumerControllerRef.current.signal, async (signal) => {
-                await saveGeneratedAsset(node, taskId, signal);
-            }).catch((error) => {
-                autoSavedTaskIdsRef.current.delete(saveKey);
-                if (error instanceof Error && error.name === "AbortError") return;
-                message.warning({
-                    key: `canvas-asset-sync:${projectId}`,
-                    content: error instanceof Error ? `生成结果已保留，但项目资产同步失败：${error.message}` : "生成结果已保留，但项目资产同步失败",
-                    duration: 4,
-                });
-            });
-        });
-    }, [domainProjectId, localMode, message, nodes, projectId, projectLoaded, saveGeneratedAsset]);
 
     return {
         applyGenerationTaskResult,

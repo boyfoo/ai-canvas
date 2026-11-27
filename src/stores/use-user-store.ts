@@ -46,11 +46,9 @@ export const defaultFeatureAvailability: FeatureAvailability = {
 type UserStore = {
     hydrated: boolean;
     user: LocalUser | null;
-    storageMode: "local" | "remote";
     runtimeLimits: RuntimeLimits;
     features: FeatureAvailability;
     setUser: (user: LocalUser | null) => void;
-    setStorageMode: (mode: "local" | "remote") => void;
     setRuntimeLimits: (limits?: RuntimeLimits) => void;
     setFeatures: (features?: FeatureAvailability) => void;
     setHydrated: (hydrated: boolean) => void;
@@ -60,13 +58,11 @@ type UserStore = {
 export const useUserStore = create<UserStore>()((set) => ({
     hydrated: false,
     user: null,
-    storageMode: "remote",
     runtimeLimits: { activeTaskLimit: 5, resourceUploadMB: 50, recycleBinRetentionDays: 30 },
     features: defaultFeatureAvailability,
     setUser: (user) => set({ user }),
-    setStorageMode: (storageMode) => set({ storageMode }),
     setRuntimeLimits: (runtimeLimits) => set({ runtimeLimits: runtimeLimits || { activeTaskLimit: 5, resourceUploadMB: 50, recycleBinRetentionDays: 30 } }),
     setFeatures: (features) => set({ features: features ? { ...defaultFeatureAvailability, ...features } : defaultFeatureAvailability }),
     setHydrated: (hydrated) => set({ hydrated }),
-    clearSession: () => set({ user: null, storageMode: "remote", runtimeLimits: { activeTaskLimit: 5, resourceUploadMB: 50, recycleBinRetentionDays: 30 }, features: defaultFeatureAvailability }),
+    clearSession: () => set({ user: null, runtimeLimits: { activeTaskLimit: 5, resourceUploadMB: 50, recycleBinRetentionDays: 30 }, features: defaultFeatureAvailability }),
 }));

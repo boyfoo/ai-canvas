@@ -13,7 +13,6 @@ import { getProject } from "@/services/api/projects";
 import { canReloadCanvasNodeResource, readTaskOutcome } from "@/lib/task-outcome";
 import { queryGenerationTask, recoverTask, type GenerationTask } from "@/services/api/task-center";
 import { loadAssetsForUse } from "@/services/local-workspace-sync";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";

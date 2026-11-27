@@ -13,7 +13,6 @@ import {
     type AiConfig,
     type ModelCapability,
 } from "@/stores/use-config-store";
-import { workspaceCapabilities } from "@/services/workspace-mode";
 
 import { recordModelPickerChange, recordModelPickerOpenChange, recordModelPickerPress, watchModelPickerBlockers, type ModelPickerSnapshot } from "./model-settings-diagnostics";
 
@@ -46,7 +45,6 @@ const rows: Array<CapabilityRow | AssistantRow> = [
 ];
 
 export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config: AiConfig; onChange: (key: DefaultModelKey, model: string) => void; onOpenChannels?: () => void }) {
-    const localMode = workspaceCapabilities().local;
     const rootRef = useRef<HTMLDivElement>(null);
     useEffect(() => (rootRef.current ? watchModelPickerBlockers(rootRef.current) : undefined), []);
     const buildStartedAt = performance.now();
@@ -110,7 +108,7 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
                                     onChange(row.modelKey, model);
                                 }}
                             />
-                            {!options.length && localMode && onOpenChannels ? <Button type="link" size="small" onClick={onOpenChannels}>添加模型连接</Button> : null}
+                            {!options.length && onOpenChannels ? <Button type="link" size="small" onClick={onOpenChannels}>添加模型连接</Button> : null}
                         </div>
                     </section>
                 );

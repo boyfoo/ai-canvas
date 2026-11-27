@@ -1,21 +1,15 @@
-import { Button, Dropdown } from "antd";
-import type { MenuProps } from "antd";
+import { Button } from "antd";
 import { AppModal } from "@/components/ui/product/app-modal";
-import { Check, ChevronDown, FileText, FolderOpen, HardDrive, Image as ImageIcon, LoaderCircle, Music2, Puzzle, Search, Upload, UserRound, Video } from "lucide-react";
+import { Check, FileText, FolderOpen, Image as ImageIcon, LoaderCircle, Music2, Search, Upload, UserRound, Video } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { useUserStore } from "@/stores/use-user-store";
 
 import { AssetMediaPreview } from "@/components/asset-media-preview";
 import { AssetLibraryCard } from "@/components/assets/asset-library-card";
-import { assetPickerQueryKey } from "@/components/assets/asset-view-session";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { PaginationBar } from "@/components/layout/workspace-page";
 import { cn } from "@/lib/utils";
-import type { ExternalAssetPickerReference } from "@/lib/plugins/plugin-types";
 import type { Asset } from "@/stores/use-asset-store";
-import { loadAssetLibraryPage } from "@/services/local-workspace-sync";
-import { isUnsavedWorkspaceAsset, usesWorkspaceAssetLibraryApi, workspaceAssetTraversalTotal } from "@/services/workspace-asset-read";
+import { isUnsavedWorkspaceAsset } from "@/services/workspace-asset-read";
 
 export type AssetPickerMediaKind = "image" | "video" | "audio" | "text";
 
@@ -29,7 +23,7 @@ export type AssetLibraryPickerItem = {
     category: string;
     archived?: boolean;
     kindLabel: string;
-    /** 媒体类型筛选依据；缺省时按本地素材或插件素材的 kind 推断。 */
+    /** 媒体类型筛选依据；缺省时按素材的 kind 推断。 */
     mediaKind?: AssetPickerMediaKind;
     asset?: Asset;
     imageUrl?: string;
@@ -39,26 +33,16 @@ export type AssetLibraryPickerItem = {
     searchText?: string;
     disabledReason?: string;
     folderId?: string;
-    external?: ExternalAssetPickerReference;
-};
-
-export type AssetLibraryPickerFolder = {
-    id: string;
-    parentId?: string;
-    name: string;
 };
 
 type Props = {
-    remoteLibrary?: boolean;
-    remoteKind?: string;
-    /** 左侧「媒体类型」筛选项；只有一种类型或已由 remoteKind 固定时不展示该分组。 */
+    /** 左侧「媒体类型」筛选项，仅在提供多个类型时展示。 */
     mediaKinds?: AssetPickerMediaKind[];
     open: boolean;
     items: AssetLibraryPickerItem[];
     categoryLabels: Record<string, string>;
     initialCategory?: string;
     initialFolderId?: string;
-    folders?: AssetLibraryPickerFolder[];
     initialSelectedIds?: Iterable<string>;
     multiple?: boolean;
     title?: string;
@@ -70,16 +54,10 @@ type Props = {
     loading?: boolean;
     pagination?: { current: number; pageSize: number; total: number; onChange: (page: number, pageSize: number) => void };
     folderActionLabel?: string;
-    folderActionSource?: "local" | "all";
     upload?: {
         accept: string;
         description: string;
         onUpload: (files: FileList) => Promise<string[]>;
-        external?: {
-            accept: string;
-            description: string;
-            onUpload: (files: FileList, folderId: string | undefined) => Promise<AssetLibraryPickerItem[]>;
-        };
     };
     onClose: () => void;
     onConfirm: (ids: string[]) => Promise<void> | void;
@@ -87,15 +65,12 @@ type Props = {
 };
 
 export function AssetLibraryPickerModal({
-    remoteLibrary = false,
-    remoteKind,
     mediaKinds = DEFAULT_MEDIA_KINDS,
     open,
     items,
     categoryLabels,
     initialCategory = "all",
     initialFolderId = "all",
-    folders = [],
     initialSelectedIds,
     multiple = true,
     title = "素材库",
@@ -107,7 +82,6 @@ export function AssetLibraryPickerModal({
     loading = false,
     pagination,
     folderActionLabel = "将文件夹放到画布",
-    folderActionSource = "all",
     upload,
     onClose,
     onConfirm,
@@ -115,116 +89,46 @@ export function AssetLibraryPickerModal({
 }: Props) {
     const [category, setCategory] = useState(initialCategory);
     const [mediaKind, setMediaKind] = useState<AssetPickerMediaKind | "all">("all");
-    const [folderId, setFolderId] = useState(initialFolderId);
-    const [source, setSource] = useState<"local" | "plugin">("local");
-    const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
+    const folderId = initialFolderId;
     const [keyword, setKeyword] = useState("");
     const [selected, setSelected] = useState<Set<string>>(new Set());
-    const [uploadedItems, setUploadedItems] = useState<AssetLibraryPickerItem[]>([]);
     const [working, setWorking] = useState(false);
     const [uploadingCount, setUploadingCount] = useState(0);
     const [error, setError] = useState("");
-    const userId = useUserStore((state) => state.user?.id);
-    const sessionHydrated = useUserStore((state) => state.hydrated);
-    const [remotePage, setRemotePage] = useState(1);
-    const [remotePageSize, setRemotePageSize] = useState(40);
-    const [remoteKeyword, setRemoteKeyword] = useState("");
-    const remoteEnabled = remoteLibrary && usesWorkspaceAssetLibraryApi() && Boolean(userId) && source === "local";
-    useEffect(() => {
-        const timer = window.setTimeout(() => setRemoteKeyword(keyword.trim()), 250);
-        return () => window.clearTimeout(timer);
-    }, [keyword]);
-    useEffect(() => setRemotePage(1), [category, mediaKind, remoteKeyword, open]);
-    // remoteKind 是调用方写死的能力约束；媒体类型筛选只在没有该约束时参与服务端查询。
-    const remoteQueryKind = remoteKind || (mediaKind === "all" ? undefined : mediaKind);
-    const remoteQuery = useQuery({
-        queryKey: assetPickerQueryKey(remotePage, remotePageSize, category, remoteKeyword, remoteQueryKind),
-        queryFn: ({ signal }) => loadAssetLibraryPage({
-            page: remotePage,
-            pageSize: remotePageSize,
-            kind: remoteQueryKind,
-            category: category === "all" || category === remoteQueryKind ? undefined : category,
-            status: "active",
-            query: remoteKeyword,
-            signal,
-        }),
-        enabled: remoteEnabled && open && sessionHydrated,
-    });
-    const remoteItems = useMemo<AssetLibraryPickerItem[]>(() => (remoteQuery.data?.assets || []).filter((asset) => asset.kind !== "entity" && asset.kind !== "model").map((asset) => {
-        const parent = items.find((item) => item.id === asset.id);
-        return {
-            ...parent,
-            id: asset.id,
-            title: asset.title,
-            category: asset.category || "other",
-            archived: asset.status === "archived",
-            asset,
-            kindLabel: asset.kind === "image" ? "图片" : asset.kind === "video" ? "视频" : asset.kind === "audio" ? "音频" : "文本",
-            mediaKind: pickerAssetMediaKind(asset),
-            searchText: (asset.tags ?? []).join(" "),
-            disabledReason: workspaceAssetPickerDisabledReason(asset, items, mediaKinds, remoteKind),
-        };
-    }), [items, mediaKinds, remoteKind, remoteQuery.data]);
     const uploadInputRef = useRef<HTMLInputElement>(null);
     const initialSelectedIdsRef = useRef(initialSelectedIds);
     const itemsRef = useRef(items);
     initialSelectedIdsRef.current = initialSelectedIds;
-    const allItems = useMemo(() => {
-        const known = new Set(items.map((item) => item.id));
-        return [...items, ...uploadedItems.filter((item) => !known.has(item.id))];
-    }, [items, uploadedItems]);
-    itemsRef.current = allItems;
-    const localItems = useMemo(() => allItems.filter((item) => !item.external), [allItems]);
-    const remoteTotal = remoteQuery.data?.total ?? 0;
-    const remoteReady = remoteEnabled && remoteQuery.isSuccess;
-    const useRemoteItems = Boolean(remoteReady);
-    const traversalTotal = remoteReady && remoteQuery.data ? workspaceAssetTraversalTotal(remoteQuery.data) : (pagination?.total ?? 0);
-    const effectivePagination = useRemoteItems ? { current: remotePage, pageSize: remotePageSize, total: traversalTotal, onChange: (page: number, pageSize: number) => { setRemotePage(page); setRemotePageSize(pageSize); } } : pagination;
-    useEffect(() => {
-        if (!remoteEnabled) return;
-        const maxPage = Math.max(1, Math.ceil(traversalTotal / remotePageSize));
-        setRemotePage((value) => Math.min(value, maxPage));
-    }, [remoteEnabled, remotePageSize, traversalTotal]);
-    const pluginItems = useMemo(() => allItems.filter((item) => Boolean(item.external)), [allItems]);
-    const hasPluginSource = useMemo(() => Object.keys(categoryLabels).some((value) => value.startsWith("external:")) || pluginItems.some((item) => item.category.startsWith("external:")), [categoryLabels, pluginItems]);
-    // 媒体类型在分类之前收窄数据源，让左侧分类计数、网格和分页始终描述同一批素材。
-    const sourceItems = useMemo(() => {
-        const base = source === "plugin" ? pluginItems : useRemoteItems ? remoteItems : localItems;
-        if (mediaKind === "all") return base;
-        return base.filter((item) => pickerItemMediaKind(item) === mediaKind);
-    }, [localItems, mediaKind, pluginItems, useRemoteItems, remoteItems, source]);
-    const activeSourceItems = useMemo(() => sourceItems.filter((item) => !item.archived), [sourceItems]);
-    const mediaKindOptions = useMemo(() => (remoteKind ? [] : Array.from(new Set(mediaKinds))), [mediaKinds, remoteKind]);
-    const sourceFolders = source === "plugin" ? folders : [];
-    const showCategories = source === "local" || !sourceFolders.length;
-    const normalCategories = useMemo(() => useRemoteItems ? Object.keys(categoryLabels).filter((value) => value !== "archived" && !value.startsWith("external:")) : ["all", ...Array.from(new Set(activeSourceItems.map((item) => item.category || "other"))).filter((value) => value !== "all")], [activeSourceItems, categoryLabels, useRemoteItems]);
+    itemsRef.current = items;
+    // 先应用媒体类型，再计算分类计数和结果。
+    const mediaItems = useMemo(() => mediaKind === "all" ? items : items.filter((item) => pickerItemMediaKind(item) === mediaKind), [items, mediaKind]);
+    const activeItems = useMemo(() => mediaItems.filter((item) => !item.archived), [mediaItems]);
+    const mediaKindOptions = useMemo(() => Array.from(new Set(mediaKinds)), [mediaKinds]);
+    const normalCategories = useMemo(() => ["all", ...Array.from(new Set(activeItems.map((item) => item.category || "other"))).filter((value) => value !== "all")], [activeItems]);
 
     const visibleItems = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return sourceItems.filter((item) => {
+        return mediaItems.filter((item) => {
             if (item.archived || (category !== "all" && item.category !== category)) return false;
             if (folderId !== "all" && (item.folderId || "") !== folderId) return false;
-            return useRemoteItems || !query || [item.title, item.searchText || "", item.description || ""].join(" ").toLowerCase().includes(query);
+            return !query || [item.title, item.searchText || "", item.description || ""].join(" ").toLowerCase().includes(query);
         });
-    }, [category, folderId, keyword, sourceItems, useRemoteItems]);
+    }, [category, folderId, keyword, mediaItems]);
     const selectedIds = useMemo(
         () =>
             Array.from(selected).filter((id) => {
-                const item = resolvePickerCatalogItem(id, allItems, useRemoteItems ? remoteItems : []);
+                const item = items.find((item) => item.id === id);
                 return item ? !item.disabledReason : false;
             }),
-        [allItems, remoteItems, selected, useRemoteItems],
+        [items, selected],
     );
 
     useEffect(() => {
         if (!open) return;
 
-        setFolderId(initialFolderId);
         setCategory(initialCategory);
         setMediaKind("all");
-        setSource("local");
         setKeyword("");
-        setUploadedItems([]);
         const selectableIds = new Set(itemsRef.current.filter((item) => !item.disabledReason).map((item) => item.id));
         setSelected(new Set(Array.from(initialSelectedIdsRef.current || []).filter((id) => selectableIds.has(id))));
         setWorking(false);
@@ -238,22 +142,9 @@ export function AssetLibraryPickerModal({
     }, [normalCategories, category]);
 
     useEffect(() => {
-        if (hasPluginSource || source === "local") return;
-        setSource("local");
-    }, [hasPluginSource, source]);
-
-    useEffect(() => {
         if (mediaKind === "all" || mediaKindOptions.includes(mediaKind)) return;
         setMediaKind("all");
     }, [mediaKind, mediaKindOptions]);
-
-    const selectSource = (nextSource: "local" | "plugin") => {
-        if (nextSource === "plugin" && !hasPluginSource) return;
-        setSource(nextSource);
-        setCategory("all");
-        setFolderId("all");
-        setError("");
-    };
 
     const toggle = (item: AssetLibraryPickerItem) => {
         if (item.disabledReason || working) return;
@@ -281,20 +172,13 @@ export function AssetLibraryPickerModal({
     };
 
     const handleUpload = async (files: FileList | null) => {
-        if (!files?.length || working || (source === "local" && !upload) || (source === "plugin" && !upload?.external)) return;
+        if (!files?.length || working || !upload) return;
         setWorking(true);
         setError("");
         setUploadingCount(files.length);
         try {
-            if (source === "plugin") {
-                const items = await upload!.external!.onUpload(files, folderId === "all" ? undefined : folderId);
-                setUploadedItems((current) => [...current, ...items]);
-                const ids = items.map((item) => item.id);
-                if (ids.length) setSelected((current) => new Set(multiple ? [...current, ...ids] : ids.slice(-1)));
-            } else {
-                const ids = await upload!.onUpload(files);
-                if (ids.length) setSelected((current) => new Set(multiple ? [...current, ...ids] : ids.slice(-1)));
-            }
+            const ids = await upload.onUpload(files);
+            if (ids.length) setSelected((current) => new Set(multiple ? [...current, ...ids] : ids.slice(-1)));
         } catch (reason) {
             setError(reason instanceof Error ? reason.message : "素材上传失败，请重试");
         } finally {
@@ -317,35 +201,7 @@ export function AssetLibraryPickerModal({
         }
     };
 
-    const countFor = (value: string) => (value === "all" ? activeSourceItems.length : activeSourceItems.filter((item) => item.category === value).length);
-    const sourceLabel = source === "plugin" ? "插件来源" : "本地素材";
-    const sourceMenuItems: MenuProps["items"] = [
-        {
-            key: "local",
-            icon: <HardDrive aria-hidden="true" />,
-            label: (
-                <span className="asset-picker-source-menu-label">
-                    <span>本地素材</span>
-                    <em>{useRemoteItems ? remoteTotal : localItems.filter((item) => !item.archived).length}</em>
-                </span>
-            ),
-        },
-        ...(hasPluginSource
-            ? [
-                  {
-                      key: "plugin",
-                      icon: <Puzzle aria-hidden="true" />,
-                      label: (
-                          <span className="asset-picker-source-menu-label">
-                              <span>插件来源</span>
-                              <em>{pluginItems.length}</em>
-                          </span>
-                      ),
-                  },
-              ]
-            : []),
-    ];
-    const activeUpload = source === "plugin" ? upload?.external : upload;
+    const countFor = (value: string) => (value === "all" ? activeItems.length : activeItems.filter((item) => item.category === value).length);
     const uploading = uploadingCount > 0;
 
     return (
@@ -369,24 +225,7 @@ export function AssetLibraryPickerModal({
                     <div className="asset-picker-heading">
                         <div className="asset-picker-heading-copy">
                             <span>{eyebrow}</span>
-                            <Dropdown
-                                trigger={["click"]}
-                                placement="bottomLeft"
-                                rootClassName="asset-picker-source-dropdown"
-                                onOpenChange={setSourceMenuOpen}
-                                menu={{
-                                    selectedKeys: [source],
-                                    items: sourceMenuItems,
-                                    onClick: ({ key }) => {
-                                        if (key === "local" || key === "plugin") selectSource(key);
-                                    },
-                                }}
-                            >
-                                <button type="button" className="asset-picker-title-trigger" aria-haspopup="menu" aria-expanded={sourceMenuOpen} aria-label={"素材库来源：" + sourceLabel}>
-                                    <strong>{title}</strong>
-                                    <ChevronDown aria-hidden="true" />
-                                </button>
-                            </Dropdown>
+                            <strong>{title}</strong>
                         </div>
                     </div>
                     <label className="asset-picker-search">
@@ -394,7 +233,7 @@ export function AssetLibraryPickerModal({
                         <input value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="搜索素材名称或标签" aria-label="搜索素材" />
                     </label>
                     <span className="asset-picker-count">
-                        已选 {selectedIds.length} · {effectivePagination ? effectivePagination.total : visibleItems.length} 个素材
+                        已选 {selectedIds.length} · {pagination ? pagination.total : visibleItems.length} 个素材
                     </span>
                 </header>
                 <div className="asset-picker-body">
@@ -409,37 +248,17 @@ export function AssetLibraryPickerModal({
                                 ))}
                             </>
                         ) : null}
-                        {sourceFolders.length ? (
-                            <>
-                                <span className="asset-picker-nav-label">文件夹</span>
-                                <button type="button" className={cn("assets-filter-item", folderId === "all" && "is-active")} aria-pressed={folderId === "all"} onClick={() => setFolderId("all")}>
-                                    <span className="assets-filter-item-label">全部文件夹</span>
-                                    <span className="assets-filter-count">{sourceItems.length}</span>
-                                </button>
-                                {renderPickerFolders(sourceFolders, activeSourceItems, folderId, setFolderId)}
-                            </>
-                        ) : null}
-                        {showCategories ? (
-                            <>
-                                <span className="asset-picker-nav-label">分类</span>
-                                {normalCategories.map((value) => (
-                                    <button key={value} type="button" className={cn("assets-filter-item", category === value && "is-active")} aria-pressed={category === value} onClick={() => setCategory(value)}>
-                                        <span className="assets-filter-item-label">{categoryLabels[value] || (value === "all" ? "全部素材" : "其他")}</span>
-                                        <span className="assets-filter-count">{countFor(value)}</span>
-                                    </button>
-                                ))}
-                            </>
-                        ) : null}
+                        <span className="asset-picker-nav-label">分类</span>
+                        {normalCategories.map((value) => (
+                            <button key={value} type="button" className={cn("assets-filter-item", category === value && "is-active")} aria-pressed={category === value} onClick={() => setCategory(value)}>
+                                <span className="assets-filter-item-label">{categoryLabels[value] || (value === "all" ? "全部素材" : "其他")}</span>
+                                <span className="assets-filter-count">{countFor(value)}</span>
+                            </button>
+                        ))}
                     </nav>
                     <div className="asset-picker-grid-wrap">
                         <div className="asset-picker-grid">
-                            {remoteEnabled && remoteQuery.isError ? (
-                                <div className="asset-picker-empty" role="alert">
-                                    <strong>素材读取失败</strong>
-                                    <span>请稍后重试。</span>
-                                    <Button onClick={() => void remoteQuery.refetch()}>重试</Button>
-                                </div>
-                            ) : loading || (remoteEnabled && !remoteQuery.isSuccess) ? (
+                            {loading ? (
                                 <div className="asset-picker-empty">
                                     <LoaderCircle className="animate-spin" />
                                     <strong>正在读取素材</strong>
@@ -451,22 +270,22 @@ export function AssetLibraryPickerModal({
                                 <div className="asset-picker-empty">
                                     <FolderOpen />
                                     <strong>{emptyTitle}</strong>
-                                    <span>{activeUpload ? "换个分类，或从底部上传一份新素材。" : emptyDescription}</span>
+                                    <span>{upload ? "换个分类，或从底部上传一份新素材。" : emptyDescription}</span>
                                 </div>
                             )}
                         </div>
-                        {effectivePagination ? <PaginationBar alwaysShow current={effectivePagination.current} pageSize={effectivePagination.pageSize} total={effectivePagination.total} itemLabel="项" pageSizeOptions={[20, 40, 80]} onChange={effectivePagination.onChange} /> : null}
+                        {pagination ? <PaginationBar alwaysShow current={pagination.current} pageSize={pagination.pageSize} total={pagination.total} itemLabel="项" pageSizeOptions={[20, 40, 80]} onChange={pagination.onChange} /> : null}
                     </div>
                 </div>
-                <footer className={cn("asset-picker-footer", !activeUpload && "is-compact")}>
-                    {activeUpload ? (
+                <footer className={cn("asset-picker-footer", !upload && "is-compact")}>
+                    {upload ? (
                         <>
-                            <input ref={uploadInputRef} type="file" hidden accept={activeUpload.accept} multiple={multiple} onChange={(event) => void handleUpload(event.target.files)} />
+                            <input ref={uploadInputRef} type="file" hidden accept={upload.accept} multiple={multiple} onChange={(event) => void handleUpload(event.target.files)} />
                             <button type="button" className="asset-picker-upload" onClick={() => uploadInputRef.current?.click()} disabled={working} aria-busy={uploading}>
                                 {uploading ? <LoaderCircle className="animate-spin" /> : <Upload />}
                                 <span>
                                     <strong>{uploading ? `正在上传 ${uploadingCount} 个素材` : "上传新素材"}</strong>
-                                    <small>{uploading ? "保存完成后会自动选中" : activeUpload.description}</small>
+                                    <small>{uploading ? "保存完成后会自动选中" : upload.description}</small>
                                 </span>
                             </button>
                         </>
@@ -482,7 +301,7 @@ export function AssetLibraryPickerModal({
                     ) : null}
                     <div className="asset-picker-actions">
                         <>
-                            {onFolderAction && folderId !== "all" && (folderActionSource !== "local" || source === "local") ? (
+                            {onFolderAction && folderId !== "all" ? (
                                 <Button type="text" icon={<FolderOpen />} disabled={working} onClick={() => void runFolderAction()}>
                                     {folderActionLabel}
                                 </Button>
@@ -504,32 +323,8 @@ export function AssetLibraryPickerModal({
 // 角色卡、3D 模型等非媒体条目没有媒体类型，媒体筛选生效时不参与匹配。
 export function pickerItemMediaKind(item: AssetLibraryPickerItem): AssetPickerMediaKind | undefined {
     if (item.mediaKind) return item.mediaKind;
-    const kind = item.external?.item.kind || item.asset?.kind;
+    const kind = item.asset?.kind;
     return kind === "image" || kind === "video" || kind === "audio" || kind === "text" ? kind : undefined;
-}
-
-function pickerAssetMediaKind(asset: Asset): AssetPickerMediaKind | undefined {
-    return asset.kind === "image" || asset.kind === "video" || asset.kind === "audio" || asset.kind === "text" ? asset.kind : undefined;
-}
-
-/** Empty parent items must not disable a SQLite asset that matches the picker media constraint. */
-export function workspaceAssetPickerDisabledReason(
-    asset: Asset,
-    items: AssetLibraryPickerItem[],
-    mediaKinds: AssetPickerMediaKind[] = DEFAULT_MEDIA_KINDS,
-    remoteKind?: string,
-) {
-    const parent = items.find((item) => item.id === asset.id);
-    if (parent) return parent.disabledReason;
-    const mediaKind = pickerAssetMediaKind(asset);
-    if (remoteKind && mediaKind !== remoteKind) return "此素材不适用于当前操作";
-    if (mediaKind && mediaKinds.length > 0 && !mediaKinds.includes(mediaKind)) return "此素材不适用于当前操作";
-    if (!mediaKind && (Boolean(remoteKind) || mediaKinds.length > 0)) return "此素材不适用于当前操作";
-    return undefined;
-}
-
-function resolvePickerCatalogItem(id: string, localItems: AssetLibraryPickerItem[], remoteItems: AssetLibraryPickerItem[]) {
-    return remoteItems.find((item) => item.id === id) || localItems.find((item) => item.id === id);
 }
 
 function PickerCard({ item, selected, onToggle }: { item: AssetLibraryPickerItem; selected: boolean; onToggle: () => void }) {
@@ -568,32 +363,6 @@ function PickerCard({ item, selected, onToggle }: { item: AssetLibraryPickerItem
             </button>
         </AssetLibraryCard>
     );
-}
-
-function renderPickerFolders(folders: AssetLibraryPickerFolder[], items: AssetLibraryPickerItem[], selectedId: string, onSelect: (folderId: string) => void, parentId = "", depth = 0, visited: ReadonlySet<string> = new Set()): ReactNode {
-    if (depth >= 8) return null;
-    return folders
-        .filter((folder) => (folder.parentId || "") === parentId && !visited.has(folder.id))
-        .map((folder) => {
-            const nextVisited = new Set(visited).add(folder.id);
-            return (
-                <span key={folder.id} className="contents">
-                    <button
-                        type="button"
-                        className={cn("assets-filter-item", selectedId === folder.id && "is-active")}
-                        aria-pressed={selectedId === folder.id}
-                        onClick={() => onSelect(folder.id)}
-                        style={{ paddingLeft: `calc(var(--space-3) + ${depth} * var(--space-3))` }}
-                    >
-                        <span className="assets-filter-item-label" title={folder.name}>
-                            {folder.name}
-                        </span>
-                        <span className="assets-filter-count">{items.filter((item) => item.folderId === folder.id).length}</span>
-                    </button>
-                    {renderPickerFolders(folders, items, selectedId, onSelect, folder.id, depth + 1, nextVisited)}
-                </span>
-            );
-        });
 }
 
 function kindIcon(label: string): ReactNode {

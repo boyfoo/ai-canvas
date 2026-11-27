@@ -7,12 +7,11 @@ import {
     DRAWING_PREVIEWS_STORE_NAME,
     localForageInstance,
 } from "@/lib/localforage-storage";
-import { deleteCanvasDrawing, getCanvasDrawing, putCanvasDrawing, type CanvasDrawingRecord } from "@/services/api/workspace-data";
-import { ApiError, http } from "@/services/api/request";
-import { resourceFileUrl, resourceStorageKey } from "@/services/api/resources";
+import { ApiError } from "@/services/api/request";
+import { cloudRequest, cloudUtcTimestamp } from "@/services/canvas-cloud-client";
 import { imageToDataUrl } from "@/services/image-storage";
 import { getActiveStorageProvider, getStorageProviderBlob, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
-import { storeWorkspaceToolMedia, usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { saveLocalCanvasProject } from "@/services/local-workspace-repository";
 
 export type CanvasDrawingSnapshot = {
     version: 2;
@@ -22,10 +21,9 @@ export type CanvasDrawingSnapshot = {
     updatedAt: string;
     shapeCount: number;
     pageCount: number;
-    previewResourceId?: string;
     previewStorageKey?: string;
-    renderResourceId?: string;
-    origin?: "canonical" | "draft" | "browser";
+    cloudRender?: Omit<CanvasDrawingRenderDraft, "blob">;
+    origin?: "canonical" | "draft" | "cache";
     canonicalMissing?: boolean;
     draftGeneration?: number;
 };
@@ -58,15 +56,12 @@ type DrawingDraftState = {
     document: CanvasDrawingSnapshot;
     generation: number;
     canonicalMissing?: boolean;
-    conflict?: boolean;
-    blockedReimport?: boolean;
 };
 
 type DrawingCacheEnvelope = {
     version: 3;
     committed?: CanvasDrawingSnapshot;
     draft?: DrawingDraftState;
-    removedGeneration?: number;
     generationHighWater?: number;
     blobGenerations?: number[];
 };
@@ -77,17 +72,16 @@ type DrawingKeyStore<T> = {
     removeItem(key: string): Promise<void>;
 };
 
-const defaultDrawingStore = localForageInstance(DRAWING_DOCUMENTS_STORE_NAME) as DrawingKeyStore<DrawingCacheEnvelope | CanvasDrawingSnapshot>;
+const defaultDrawingStore = localForageInstance(DRAWING_DOCUMENTS_STORE_NAME) as DrawingKeyStore<DrawingCacheEnvelope>;
 const defaultDrawingPreviewStore = localForageInstance(DRAWING_PREVIEWS_STORE_NAME) as DrawingKeyStore<Blob>;
 const defaultDrawingRenderStore = localForageInstance(DRAWING_GENERATION_RENDERS_STORE_NAME) as DrawingKeyStore<CanvasDrawingRender>;
 
-let drawingStore: DrawingKeyStore<DrawingCacheEnvelope | CanvasDrawingSnapshot> = defaultDrawingStore;
+let drawingStore: DrawingKeyStore<DrawingCacheEnvelope> = defaultDrawingStore;
 let drawingPreviewStore: DrawingKeyStore<Blob> = defaultDrawingPreviewStore;
 let drawingRenderStore: DrawingKeyStore<CanvasDrawingRender> = defaultDrawingRenderStore;
 const drawingCommitChains = new Map<string, Promise<unknown>>();
 const envelopeLocks = new Map<string, Promise<unknown>>();
 const inFlightBlobGenerations = new Map<string, Set<number>>();
-let digestDelayForTests: (() => Promise<void>) | undefined;
 let stageBarrierForTests: (() => Promise<void>) | undefined;
 
 const INITIAL_DRAWING_RENDER_MAX_DIMENSION = 2048;
@@ -120,9 +114,8 @@ function documentFields(snapshot: CanvasDrawingSnapshot): CanvasDrawingSnapshot 
         updatedAt: snapshot.updatedAt,
         shapeCount: snapshot.shapeCount,
         pageCount: snapshot.pageCount,
-        previewResourceId: snapshot.previewResourceId,
         previewStorageKey: snapshot.previewStorageKey,
-        renderResourceId: snapshot.renderResourceId,
+        cloudRender: snapshot.cloudRender,
     };
 }
 
@@ -130,35 +123,12 @@ function emptyEnvelope(): DrawingCacheEnvelope {
     return { version: 3 };
 }
 
-function parseEnvelope(raw: DrawingCacheEnvelope | CanvasDrawingSnapshot | null): DrawingCacheEnvelope {
-    if (!raw) return emptyEnvelope();
-    if ((raw as DrawingCacheEnvelope).version === 3) {
-        const envelope = raw as DrawingCacheEnvelope;
-        const draft = envelope.draft?.document
-            ? {
-                document: documentFields(normalizeCanvasDrawingSnapshot(envelope.draft.document)!),
-                generation: Number(envelope.draft.generation) || 0,
-                canonicalMissing: envelope.draft.canonicalMissing === true,
-                conflict: envelope.draft.conflict === true,
-                blockedReimport: envelope.draft.blockedReimport === true,
-            }
-            : undefined;
-        return {
-            version: 3,
-            committed: envelope.committed ? documentFields(normalizeCanvasDrawingSnapshot(envelope.committed)!) : undefined,
-            draft,
-            removedGeneration: Number(envelope.removedGeneration) || undefined,
-            generationHighWater: Number(envelope.generationHighWater) || undefined,
-            blobGenerations: unionBlobGenerations(ownedBlobGenerations(envelope), draft ? [draft.generation] : undefined),
-        };
-    }
-    const legacy = normalizeCanvasDrawingSnapshot(raw as CanvasDrawingSnapshot);
-    if (!legacy) return emptyEnvelope();
-    return { version: 3, draft: { document: documentFields(legacy), generation: 1 }, generationHighWater: 1, blobGenerations: [1] };
+function parseEnvelope(raw: DrawingCacheEnvelope | null): DrawingCacheEnvelope {
+    return raw?.version === 3 ? raw : emptyEnvelope();
 }
 
 function generationHighWaterOf(envelope: DrawingCacheEnvelope) {
-    return Math.max(envelope.draft?.generation || 0, envelope.removedGeneration || 0, envelope.generationHighWater || 0);
+    return Math.max(envelope.draft?.generation || 0, envelope.generationHighWater || 0);
 }
 
 function generationBlobKey(key: string, generation: number) {
@@ -210,29 +180,6 @@ async function dropGenerationBlobs(key: string, generations: number[]) {
     ]));
 }
 
-async function inheritPublishedBlobsIntoGeneration(key: string, generation: number) {
-    const previewKey = generationBlobKey(key, generation);
-    if (!(await drawingPreviewStore.getItem(previewKey))) {
-        const publishedPreview = await drawingPreviewStore.getItem(key);
-        if (publishedPreview) await drawingPreviewStore.setItem(previewKey, publishedPreview);
-    }
-    const renderKey = generationBlobKey(key, generation);
-    if (!(await drawingRenderStore.getItem(renderKey))) {
-        const publishedRender = await drawingRenderStore.getItem(key);
-        if (publishedRender) await drawingRenderStore.setItem(renderKey, publishedRender);
-    }
-}
-
-async function migrateLegacyPublishedBlobsUnlocked(key: string) {
-    const raw = await drawingStore.getItem(key);
-    if (!raw || (raw as DrawingCacheEnvelope).version === 3) return parseEnvelope(raw);
-    const envelope = parseEnvelope(raw);
-    if (envelope.draft?.generation !== 1) return envelope;
-    await inheritPublishedBlobsIntoGeneration(key, 1);
-    await drawingStore.setItem(key, envelope);
-    return envelope;
-}
-
 async function reclaimGenerationBlobsUnlocked(key: string, envelope: DrawingCacheEnvelope, extraRetain: number[] = []) {
     const keep = retainBlobGenerations(key, envelope, extraRetain);
     const owned = ownedBlobGenerations(envelope) || [];
@@ -272,8 +219,6 @@ function pickDraft(live: DrawingCacheEnvelope, proposed: DrawingCacheEnvelope, a
             return {
                 ...live.draft,
                 canonicalMissing: live.draft.canonicalMissing === true || proposed.draft.canonicalMissing === true,
-                conflict: live.draft.conflict === true || proposed.draft.conflict === true,
-                blockedReimport: live.draft.blockedReimport === true || proposed.draft.blockedReimport === true,
             };
         }
         return proposed.draft;
@@ -283,26 +228,17 @@ function pickDraft(live: DrawingCacheEnvelope, proposed: DrawingCacheEnvelope, a
 }
 
 function mergeEnvelope(live: DrawingCacheEnvelope, proposed: DrawingCacheEnvelope, ackDraftGeneration: number): DrawingCacheEnvelope {
-    const liveRemoved = live.removedGeneration || 0;
-    const proposedRemoved = proposed.removedGeneration || 0;
     const draft = pickDraft(live, proposed, ackDraftGeneration);
     const draftGeneration = draft?.generation || 0;
-    const removedGeneration = Math.max(liveRemoved, proposedRemoved);
-    const highWater = Math.max(generationHighWaterOf(live), generationHighWaterOf(proposed), ackDraftGeneration, draftGeneration, removedGeneration);
+    const highWater = Math.max(generationHighWaterOf(live), generationHighWaterOf(proposed), ackDraftGeneration, draftGeneration);
     const liveRevision = live.committed?.revision ?? -1;
     const proposedRevision = proposed.committed?.revision ?? -1;
     const committed = liveRevision > proposedRevision ? live.committed : proposed.committed;
-    const tombstoneSuperseded = draftGeneration > removedGeneration || ackDraftGeneration > removedGeneration;
-    const activeRemoved = removedGeneration && !tombstoneSuperseded ? removedGeneration : 0;
     const blobGenerations = unionBlobGenerations(live.blobGenerations, proposed.blobGenerations, draft ? [draft.generation] : undefined);
-    if (activeRemoved && !draft) {
-        return { version: 3, removedGeneration: activeRemoved, generationHighWater: highWater, blobGenerations };
-    }
     return {
         version: 3,
         committed,
         draft,
-        removedGeneration: activeRemoved || undefined,
         generationHighWater: highWater,
         blobGenerations,
     };
@@ -324,7 +260,6 @@ function nextDraftGeneration(envelope: DrawingCacheEnvelope) {
 }
 
 function publishSnapshot(envelope: DrawingCacheEnvelope, origin: CanvasDrawingSnapshot["origin"]): CanvasDrawingSnapshot | null {
-    if (envelope.removedGeneration && !envelope.draft) return null;
     if (envelope.draft) {
         const casRevision = envelope.committed?.revision ?? 0;
         return {
@@ -333,8 +268,6 @@ function publishSnapshot(envelope: DrawingCacheEnvelope, origin: CanvasDrawingSn
             origin: origin || "draft",
             canonicalMissing: envelope.draft.canonicalMissing || !envelope.committed,
             draftGeneration: envelope.draft.generation,
-            previewResourceId: envelope.committed?.previewResourceId ?? envelope.draft.document.previewResourceId,
-            renderResourceId: envelope.committed?.renderResourceId ?? envelope.draft.document.renderResourceId,
         };
     }
     if (envelope.committed) return { ...envelope.committed, origin: origin || "canonical" };
@@ -347,45 +280,25 @@ async function writeDraftBlobs(
     preview: Blob | null | undefined,
     render: CanvasDrawingRenderDraft | null | undefined,
     meta: Pick<CanvasDrawingSnapshot, "revision" | "updatedAt">,
-    locked = false,
 ) {
-    const run = async () => {
-        const live = await readEnvelope(key);
-        if ((live.draft?.generation || 0) !== generation && (live.removedGeneration || 0) !== generation) return;
-        if (preview) {
-            await drawingPreviewStore.setItem(generationBlobKey(key, generation), preview);
-            const still = await readEnvelope(key);
-            if ((still.draft?.generation || 0) === generation || (still.removedGeneration || 0) === generation) {
-                await drawingPreviewStore.setItem(key, preview);
-            }
-        } else if (preview === null) {
-            await drawingPreviewStore.removeItem(generationBlobKey(key, generation));
-            const still = await readEnvelope(key);
-            if ((still.draft?.generation || 0) === generation || (still.removedGeneration || 0) === generation) {
-                await drawingPreviewStore.removeItem(key);
-            }
-        }
-        if (render) {
-            const stored = {
-                ...liveRenderPublication(render),
-                version: 1 as const,
-                revision: meta.revision,
-                updatedAt: meta.updatedAt,
-            };
-            await drawingRenderStore.setItem(generationBlobKey(key, generation), stored);
-            const still = await readEnvelope(key);
-            if ((still.draft?.generation || 0) === generation || (still.removedGeneration || 0) === generation) {
-                await drawingRenderStore.setItem(key, stored);
-            }
-        } else if (render === null) {
-            await drawingRenderStore.removeItem(generationBlobKey(key, generation));
-            const still = await readEnvelope(key);
-            if ((still.draft?.generation || 0) === generation || (still.removedGeneration || 0) === generation) {
-                await drawingRenderStore.removeItem(key);
-            }
-        }
-    };
-    return locked ? run() : withEnvelopeLock(key, run);
+    const draftKey = generationBlobKey(key, generation);
+    if (preview) {
+        await Promise.all([drawingPreviewStore.setItem(draftKey, preview), drawingPreviewStore.setItem(key, preview)]);
+    } else if (preview === null) {
+        await Promise.all([drawingPreviewStore.removeItem(draftKey), drawingPreviewStore.removeItem(key)]);
+    }
+    if (render) {
+        const stored: CanvasDrawingRender = {
+            ...render,
+            url: storageProviderURL(render.storageKey),
+            version: 1,
+            revision: meta.revision,
+            updatedAt: meta.updatedAt,
+        };
+        await Promise.all([drawingRenderStore.setItem(draftKey, stored), drawingRenderStore.setItem(key, stored)]);
+    } else if (render === null) {
+        await Promise.all([drawingRenderStore.removeItem(draftKey), drawingRenderStore.removeItem(key)]);
+    }
 }
 
 async function readGenerationPreview(key: string, envelope: DrawingCacheEnvelope) {
@@ -402,121 +315,66 @@ async function readGenerationRender(key: string, envelope: DrawingCacheEnvelope)
     return drawingRenderStore.getItem(key);
 }
 
-function liveRenderPublication(render: CanvasDrawingRenderDraft): CanvasDrawingRenderDraft {
-    const providerUrl = storageProviderURL(render.storageKey);
-    if (providerUrl) return { ...render, url: providerUrl };
-    const resourceId = resourceIdFromRender(render);
-    return {
-        ...render,
-        storageKey: render.storageKey || (resourceId ? resourceStorageKey(resourceId) : render.storageKey),
-        url: resourceId ? resourceFileUrl(resourceId) : staleProcessUrl(render.url) ? undefined : render.url,
-    };
-}
-
-function resourceIdFromRender(render: Pick<CanvasDrawingRenderDraft, "storageKey" | "url">) {
-    const fromKey = render.storageKey?.startsWith("resource:") ? render.storageKey.slice("resource:".length) : "";
-    if (fromKey) return fromKey;
-    const url = render.url || "";
-    const match = url.match(/\/resources\/([^/?#]+)\/file/);
-    if (!match) return "";
-    try {
-        return decodeURIComponent(match[1]);
-    } catch {
-        return "";
-    }
-}
-
-function staleProcessUrl(url?: string) {
-    if (!url) return false;
-    if (url.startsWith("blob:")) return true;
-    try {
-        const parsed = new URL(url, "http://127.0.0.1");
-        return (parsed.protocol === "http:" || parsed.protocol === "https:")
-            && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
-    } catch {
-        return false;
-    }
+function withRenderUrl(render: CanvasDrawingRender): CanvasDrawingRender {
+    return { ...render, url: storageProviderURL(render.storageKey) };
 }
 
 function isNotFoundDrawingError(error: unknown) {
     return error instanceof ApiError && (error.status === 404 || error.code === 404);
 }
 
-function isFailedPrecondition(error: unknown) {
-    return error instanceof ApiError && error.reason === "failed_precondition";
+type CloudDrawingRow = { revision: number; engine: CanvasDrawingEngine; document_json: string; updated_at: string };
+
+function cloudDrawingPath(canvasId: string, drawingId: string): `/${string}` {
+    return `/canvases/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`;
 }
 
-function isDrawingRevisionConflict(error: unknown) {
-    return error instanceof ApiError && (error.status === 409 || error.code === 409) && error.reason !== "failed_precondition";
+async function mapDrawingImages(snapshot: unknown, map: (url: string) => Promise<string>) {
+    if (!snapshot || typeof snapshot !== "object" || !("files" in snapshot) || !snapshot.files || typeof snapshot.files !== "object") return snapshot;
+    const files: Record<string, unknown> = {};
+    for (const [id, item] of Object.entries(snapshot.files)) {
+        files[id] = item && typeof item === "object" && typeof item.dataURL === "string"
+            ? { ...item, dataURL: await map(item.dataURL) }
+            : item;
+    }
+    return { ...snapshot, files };
+}
+
+async function fromCloudDrawing(row: CloudDrawingRow): Promise<CanvasDrawingSnapshot> {
+    const saved = JSON.parse(row.document_json) as CanvasDrawingSnapshot;
+    const snapshot = await mapDrawingImages(saved.snapshot, async (url) => {
+        const source = storageProviderURL(url);
+        if (!source) return url;
+        const data = await imageToDataUrl({ url: source, storageKey: url });
+        if (!data.startsWith("data:")) throw new Error("画板中的图片暂时无法读取");
+        return data;
+    });
+    return documentFields({ ...saved, engine: row.engine, revision: row.revision, updatedAt: cloudUtcTimestamp(row.updated_at), snapshot });
 }
 
 export async function loadCanvasDrawing(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return null;
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    if (usesBrowserLocalResourceStore()) {
-        const envelope = await withEnvelopeLock(key, () => migrateLegacyPublishedBlobsUnlocked(key));
-        return publishSnapshot(envelope, "browser");
-    }
-
-    let remote: { drawing: CanvasDrawingRecord } | undefined;
-    let remoteError: unknown;
-    try {
-        remote = await getCanvasDrawing(projectId, drawingId);
-    } catch (error) {
-        remoteError = error;
-    }
-    const envelope = await readEnvelope(key);
-
-    if (envelope.removedGeneration && !envelope.draft) return null;
-
-    if (remoteError) {
-        if (!isNotFoundDrawingError(remoteError)) throw remoteError;
-        if (envelope.draft || envelope.committed) {
-            const written = await withEnvelopeLock(key, async () => {
-                const live = await migrateLegacyPublishedBlobsUnlocked(key);
-                if (live.removedGeneration && !live.draft) return live;
-                if (!(live.draft || live.committed)) return live;
-                const generation = live.draft?.generation || nextDraftGeneration(live);
-                const createdNewGeneration = !live.draft;
-                const merged = await writeEnvelopeUnlocked(key, {
-                    version: 3,
-                    committed: live.committed,
-                    draft: {
-                        document: documentFields((live.draft?.document || live.committed)!),
-                        generation,
-                        canonicalMissing: true,
-                        conflict: live.draft?.conflict,
-                        blockedReimport: live.draft?.blockedReimport === true,
-                    },
-                    removedGeneration: live.removedGeneration,
-                    generationHighWater: generationHighWaterOf(live),
-                    blobGenerations: unionBlobGenerations(live.blobGenerations, [generation]),
-                }, generation);
-                if (createdNewGeneration && merged.draft) {
-                    await inheritPublishedBlobsIntoGeneration(key, merged.draft.generation);
-                }
-                return merged;
-            });
-            return publishSnapshot(written, written.draft ? "draft" : "canonical");
+    return withEnvelopeLock(key, async () => {
+        const live = await readEnvelope(key);
+        if (live.draft) return publishSnapshot(live, "draft");
+        try {
+            const remote = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, drawingId));
+            if ((live.committed?.revision || 0) >= remote.revision) return publishSnapshot(live, "canonical");
+            const committed = await fromCloudDrawing(remote);
+            if (live.committed?.previewStorageKey !== committed.previewStorageKey) await drawingPreviewStore.removeItem(key);
+            const envelope = { ...live, committed };
+            await drawingStore.setItem(key, envelope);
+            return publishSnapshot(envelope, "canonical");
+        } catch (error) {
+            if (isNotFoundDrawingError(error)) {
+                await Promise.all([drawingStore.removeItem(key), drawingPreviewStore.removeItem(key), drawingRenderStore.removeItem(key)]);
+                return null;
+            }
+            if (live.committed) return publishSnapshot(live, "cache");
+            throw error;
         }
-        return null;
-    }
-
-    const record = remote!.drawing;
-    const written = await withEnvelopeLock(key, async () => {
-        const live = await migrateLegacyPublishedBlobsUnlocked(key);
-        if ((live.committed?.revision || 0) > record.revision) return live;
-        return writeEnvelopeUnlocked(key, {
-            version: 3,
-            committed: snapshotFromRecord(record),
-            draft: live.draft,
-            removedGeneration: live.removedGeneration,
-            generationHighWater: generationHighWaterOf(live),
-            blobGenerations: live.blobGenerations,
-        }, live.draft?.generation || 0);
     });
-    if (!written.draft) await cacheDrawingResources(key, record);
-    return publishSnapshot(written, written.draft ? "draft" : "canonical");
 }
 
 export async function saveCanvasDrawing(
@@ -529,43 +387,26 @@ export async function saveCanvasDrawing(
     render?: CanvasDrawingRenderDraft | null,
 ) {
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    const browserLocal = usesBrowserLocalResourceStore();
-    const provider = browserLocal ? getActiveStorageProvider() : null;
     const summary = summarizeCanvasDrawing(engine, snapshot);
     if (stageBarrierForTests) {
         await readEnvelope(key);
         await stageBarrierForTests();
     }
-    const staged = await withEnvelopeLock(key, async () => {
-        const envelope = await migrateLegacyPublishedBlobsUnlocked(key);
+    const generation = await withEnvelopeLock(key, async () => {
+        const envelope = await readEnvelope(key);
         const generation = nextDraftGeneration(envelope);
-        let previewStorageKey = previous?.previewStorageKey ?? envelope.draft?.document.previewStorageKey ?? envelope.committed?.previewStorageKey;
-        if (preview === null) previewStorageKey = undefined;
-        if (preview) {
-            previewStorageKey = provider
-                ? (await storeProviderFile(preview, { kind: "image", key: `canvas-drawing-preview:sha256:${await contentDigest(preview)}`, filename: `${drawingId}-preview.png`, provider })).storageKey
-                : undefined;
-        }
-        let stagedRender = render;
-        if (provider && render && !storageProviderURL(render.storageKey)) {
-            const stored = preview === render.blob && previewStorageKey
-                ? { storageKey: previewStorageKey, url: storageProviderURL(previewStorageKey) }
-                : await storeProviderFile(render.blob, { kind: "image", key: `canvas-drawing-render:sha256:${await contentDigest(render.blob)}`, filename: `${drawingId}-render.png`, provider });
-            stagedRender = { ...render, ...stored };
-        }
         const updatedAt = new Date().toISOString();
         const casRevision = envelope.committed?.revision ?? 0;
+        const storedPreview = (envelope.draft?.document ?? previous ?? envelope.committed)?.previewStorageKey;
         const draftDocument: CanvasDrawingSnapshot = {
             version: 2,
             engine,
             snapshot,
-            revision: browserLocal ? (previous?.revision || envelope.draft?.document.revision || envelope.committed?.revision || 0) + 1 : casRevision,
+            revision: casRevision,
             updatedAt,
             shapeCount: summary.shapeCount,
             pageCount: Math.min(summary.pageCount, 1),
-            previewResourceId: previous?.previewResourceId ?? envelope.committed?.previewResourceId,
-            previewStorageKey,
-            renderResourceId: previous?.renderResourceId ?? envelope.committed?.renderResourceId,
+            previewStorageKey: preview === undefined ? storedPreview : undefined,
         };
         const previousGeneration = envelope.draft?.generation;
         const next: DrawingCacheEnvelope = {
@@ -575,14 +416,11 @@ export async function saveCanvasDrawing(
                 document: draftDocument,
                 generation,
                 canonicalMissing: envelope.draft?.canonicalMissing,
-                conflict: false,
-                blockedReimport: envelope.draft?.blockedReimport === true,
             },
-            removedGeneration: envelope.removedGeneration,
             generationHighWater: Math.max(generationHighWaterOf(envelope), generation),
             blobGenerations: unionBlobGenerations(envelope.blobGenerations, [generation], previousGeneration ? [previousGeneration] : undefined),
         };
-        const written = await writeEnvelopeUnlocked(key, next, generation);
+        await writeEnvelopeUnlocked(key, next, generation);
         if (preview === undefined) {
             const inheritedPreview = previousGeneration
                 ? await drawingPreviewStore.getItem(generationBlobKey(key, previousGeneration))
@@ -595,24 +433,11 @@ export async function saveCanvasDrawing(
                 : await drawingRenderStore.getItem(key);
             if (inheritedRender) await drawingRenderStore.setItem(generationBlobKey(key, generation), inheritedRender);
         }
-        await writeDraftBlobs(key, generation, preview, stagedRender, draftDocument, true);
-        return { generation, written, draftDocument };
+        await writeDraftBlobs(key, generation, preview, render, draftDocument);
+        return generation;
     });
 
-    if (browserLocal) {
-        const written = await withEnvelopeLock(key, async () => {
-            const acked = await writeEnvelopeUnlocked(key, {
-                version: 3,
-                committed: staged.draftDocument,
-                generationHighWater: staged.generation,
-                blobGenerations: staged.written.blobGenerations,
-            }, staged.generation);
-            return reclaimGenerationBlobsUnlocked(key, acked);
-        });
-        return publishSnapshot(written, "browser") ?? { ...staged.draftDocument, origin: "browser" as const };
-    }
-
-    return enqueueDrawingCommit(key, () => commitDrawingDraft(projectId, drawingId, key, staged.generation, preview, render));
+    return enqueueDrawingCommit(key, () => commitDrawingDraft(projectId, drawingId, key, generation, preview, render));
 }
 
 async function commitDrawingDraft(
@@ -632,7 +457,7 @@ async function commitDrawingDraft(
         });
         return publishSnapshot(envelope, envelope.draft ? "draft" : "canonical")!;
     }
-    if (draft.blockedReimport || (draft.canonicalMissing && envelope.committed)) {
+    if (draft.canonicalMissing && envelope.committed) {
         throw new CanvasDrawingCanonicalMissingError();
     }
     try {
@@ -641,14 +466,13 @@ async function commitDrawingDraft(
         const stagedRender = await drawingRenderStore.getItem(generationBlobKey(key, generation));
         const persistPreview = stagedPreview ?? preview;
         const persistRender = stagedRender ?? render;
-        const saved = await persistCanvasDrawingToBackend(projectId, drawingId, draft.document, envelope.committed, persistPreview, persistRender);
+        const saved = await persistCloudDrawing(projectId, drawingId, draft.document, envelope.committed, persistPreview, persistRender);
         const live = await readEnvelope(key);
         if ((live.draft?.generation || 0) !== generation) {
             const acked: DrawingCacheEnvelope = {
                 version: 3,
                 committed: saved,
                 draft: live.draft,
-                removedGeneration: live.removedGeneration,
                 generationHighWater: Math.max(generationHighWaterOf(live), generation),
                 blobGenerations: live.blobGenerations,
             };
@@ -659,13 +483,16 @@ async function commitDrawingDraft(
             version: 3,
             committed: saved,
             draft: undefined,
-            removedGeneration: live.removedGeneration,
             generationHighWater: Math.max(generationHighWaterOf(live), generation),
             blobGenerations: live.blobGenerations,
         };
         const written = await writeEnvelope(key, acked, generation);
-        if (!written.draft && (persistPreview || persistRender)) {
-            await writeDraftBlobs(key, generation, persistPreview, persistRender, saved);
+        if (!written.draft && persistRender && saved.cloudRender) {
+            const committedRender = { ...persistRender, ...saved.cloudRender, version: 1 as const, revision: saved.revision, updatedAt: saved.updatedAt };
+            await withEnvelopeLock(key, async () => {
+                const current = await readEnvelope(key);
+                if (!current.draft && current.committed?.revision === saved.revision) await drawingRenderStore.setItem(key, committedRender);
+            });
         }
         return publishSnapshot(written, written.draft ? "draft" : "canonical")!;
     } catch (error) {
@@ -677,13 +504,11 @@ async function commitDrawingDraft(
                 blobGenerations: live.blobGenerations,
                 draft: {
                     ...live.draft!,
-                    conflict: isDrawingRevisionConflict(error),
-                    canonicalMissing: live.draft!.canonicalMissing || isNotFoundDrawingError(error) || isFailedPrecondition(error),
-                    blockedReimport: live.draft!.blockedReimport || isFailedPrecondition(error),
+                    canonicalMissing: live.draft!.canonicalMissing || isNotFoundDrawingError(error),
                 },
             }, generation);
         }
-        if (isFailedPrecondition(error) || (isNotFoundDrawingError(error) && envelope.committed)) throw new CanvasDrawingCanonicalMissingError();
+        if (isNotFoundDrawingError(error) && envelope.committed) throw new CanvasDrawingCanonicalMissingError();
         throw error;
     } finally {
         unmarkInFlightBlobGeneration(key, generation);
@@ -715,110 +540,74 @@ export async function createCanvasDrawingFromImage(
 export async function loadCanvasDrawingPreview(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return null;
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    const envelope = await withEnvelopeLock(key, () => migrateLegacyPublishedBlobsUnlocked(key));
-    if (envelope.removedGeneration && !envelope.draft) return null;
+    const envelope = await withEnvelopeLock(key, () => readEnvelope(key));
     if (envelope.draft) {
         return readGenerationPreview(key, envelope);
     }
-    if (usesBrowserLocalResourceStore()) {
-        const cached = await drawingPreviewStore.getItem(key);
-        const providerKey = envelope.committed?.previewStorageKey;
-        return cached || (providerKey ? getStorageProviderBlob(providerKey) : null);
-    }
     const saved = await loadCanvasDrawing(projectId, drawingId);
     if (!saved) return null;
-    return drawingPreviewStore.getItem(key);
+    if (saved.origin === "draft") return readGenerationPreview(key, await readEnvelope(key));
+    const existing = await drawingPreviewStore.getItem(key);
+    if (existing || !saved.previewStorageKey) return existing;
+    const blob = await getStorageProviderBlob(saved.previewStorageKey);
+    if (blob) {
+        await withEnvelopeLock(key, async () => {
+            const live = await readEnvelope(key);
+            if (!live.draft && live.committed?.previewStorageKey === saved.previewStorageKey) {
+                await drawingPreviewStore.setItem(key, blob);
+            }
+        });
+    }
+    return blob;
 }
 
 export async function loadCanvasDrawingRender(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return null;
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    const envelope = await withEnvelopeLock(key, () => migrateLegacyPublishedBlobsUnlocked(key));
-    if (envelope.removedGeneration && !envelope.draft) return null;
+    const envelope = await withEnvelopeLock(key, () => readEnvelope(key));
     if (envelope.draft) {
         const cached = await readGenerationRender(key, envelope);
-        return cached ? { ...cached, ...liveRenderPublication(cached) } : null;
-    }
-    if (usesBrowserLocalResourceStore()) {
-        const cached = await drawingRenderStore.getItem(key);
-        return cached ? { ...cached, ...liveRenderPublication(cached) } : null;
+        return cached ? withRenderUrl(cached) : null;
     }
     const saved = await loadCanvasDrawing(projectId, drawingId);
     if (!saved) return null;
-    const next = await drawingRenderStore.getItem(key);
-    return next ? { ...next, ...liveRenderPublication(next) } : null;
-}
-
-export async function saveCanvasDrawingRenderPublication(
-    projectId: string,
-    drawingId: string,
-    revision: number,
-    publication: Pick<CanvasDrawingRenderDraft, "storageKey" | "url">,
-) {
-    const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    const render = await drawingRenderStore.getItem(key);
-    const envelope = await readEnvelope(key);
-    if (!render || render.revision !== revision) return false;
-    if (envelope.draft && envelope.draft.document.revision !== revision && envelope.committed?.revision !== revision) return false;
-    await drawingRenderStore.setItem(key, { ...render, ...liveRenderPublication({ ...render, ...publication }) });
-    return true;
+    if (saved.origin === "draft") {
+        const draftRender = await readGenerationRender(key, await readEnvelope(key));
+        return draftRender ? withRenderUrl(draftRender) : null;
+    }
+    const cached = await drawingRenderStore.getItem(key);
+    if (cached?.revision === saved.revision) return withRenderUrl(cached);
+    const render = saved.cloudRender;
+    if (!render?.storageKey) return null;
+    const blob = await getStorageProviderBlob(render.storageKey);
+    if (!blob) return null;
+    const committedRender = { ...render, blob, version: 1 as const, revision: saved.revision, updatedAt: saved.updatedAt };
+    await withEnvelopeLock(key, async () => {
+        const live = await readEnvelope(key);
+        if (!live.draft && live.committed?.revision === saved.revision) await drawingRenderStore.setItem(key, committedRender);
+    });
+    return committedRender;
 }
 
 export async function removeCanvasDrawing(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return;
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
-    const generation = await withEnvelopeLock(key, async () => {
-        const envelope = await readEnvelope(key);
-        const nextGeneration = nextDraftGeneration(envelope);
-        await writeEnvelopeUnlocked(key, {
-            version: 3,
-            removedGeneration: nextGeneration,
-            generationHighWater: Math.max(generationHighWaterOf(envelope), nextGeneration),
-        }, nextGeneration);
-        return nextGeneration;
-    });
-    if (usesBrowserLocalResourceStore()) {
-        await withEnvelopeLock(key, async () => {
-            const live = await readEnvelope(key);
-            if ((live.draft?.generation || 0) > generation || generationHighWaterOf(live) > generation) {
-                await reclaimGenerationBlobsUnlocked(key, live);
-                return;
-            }
-            await dropGenerationBlobs(key, ownedBlobGenerations(live) || []);
-            await Promise.all([
-                drawingPreviewStore.removeItem(key),
-                drawingRenderStore.removeItem(key),
-            ]);
-            await drawingStore.removeItem(key);
-        });
-        return;
-    }
-    try {
-        await deleteCanvasDrawing(projectId, drawingId);
-    } catch (error) {
-        if (!isNotFoundDrawingError(error)) throw error;
-    }
-    await withEnvelopeLock(key, async () => {
-        const live = await readEnvelope(key);
-        if ((live.draft?.generation || 0) > generation || generationHighWaterOf(live) > generation) {
-            await reclaimGenerationBlobsUnlocked(key, live);
-            return;
+    const generationBeforeDelete = generationHighWaterOf(await readEnvelope(key));
+    await enqueueDrawingCommit(key, () => withEnvelopeLock(key, async () => {
+        try {
+            await cloudRequest(cloudDrawingPath(projectId, drawingId), { method: "DELETE" });
+        } catch (error) {
+            if (!isNotFoundDrawingError(error)) throw error;
         }
+        const live = await readEnvelope(key);
+        if (live.draft && live.draft.generation > generationBeforeDelete) return;
         await dropGenerationBlobs(key, ownedBlobGenerations(live) || []);
-        const tombstone = await writeEnvelopeUnlocked(key, {
-            version: 3,
-            removedGeneration: generation,
-            generationHighWater: Math.max(generationHighWaterOf(live), generation),
-        }, generation);
-        if (tombstone.draft) return;
         await Promise.all([
             drawingPreviewStore.removeItem(key),
             drawingRenderStore.removeItem(key),
+            drawingStore.removeItem(key),
         ]);
-        if (tombstone.blobGenerations?.length) {
-            await drawingStore.setItem(key, { ...tombstone, blobGenerations: undefined });
-        }
-    });
+    }));
 }
 
 export async function cloneCanvasDrawing(projectId: string, sourceDrawingId: string, targetDrawingId: string) {
@@ -850,13 +639,7 @@ export function summarizeCanvasDrawing(engine: CanvasDrawingEngine, snapshot: un
     return { shapeCount: elements.filter((element) => Boolean(element) && typeof element === "object" && !(element as { isDeleted?: boolean }).isDeleted).length, pageCount: 1 };
 }
 
-function normalizeCanvasDrawingSnapshot(saved: CanvasDrawingSnapshot | null) {
-    if (!saved) return null;
-    if (saved.version === 2 && saved.engine === "excalidraw") return saved;
-    throw new Error("绘图文档版本或引擎无效");
-}
-
-async function persistCanvasDrawingToBackend(
+async function persistCloudDrawing(
     projectId: string,
     drawingId: string,
     document: CanvasDrawingSnapshot,
@@ -864,110 +647,36 @@ async function persistCanvasDrawingToBackend(
     preview: Blob | null | undefined,
     render: CanvasDrawingRenderDraft | null | undefined,
 ) {
-    let previewResourceId = committed?.previewResourceId;
-    if (preview) {
-        if (digestDelayForTests) await digestDelayForTests();
-        const digest = await contentDigest(preview);
-        const { resource } = await storeWorkspaceToolMedia(preview, "image", {
-            fileName: `${drawingId}-preview.png`,
-            idempotencyKey: `canvas-drawing-preview:sha256:${digest}`,
-        });
-        previewResourceId = resource.id;
-    } else if (preview === null) {
-        previewResourceId = "";
-    }
-    let renderRecord: { resourceId?: string; pageId?: string; width?: number; height?: number; mimeType?: string; background?: "white"; storageKey?: string } | undefined;
-    if (render) {
-        if (digestDelayForTests) await digestDelayForTests();
-        const digest = await contentDigest(render.blob);
-        const { resource, storageKey } = await storeWorkspaceToolMedia(storageProviderURL(render.storageKey) ? render.storageKey! : render.blob, "image", {
-            fileName: `${drawingId}-render.png`,
-            width: render.width,
-            height: render.height,
-            idempotencyKey: `canvas-drawing-render:sha256:${digest}`,
-        });
-        renderRecord = {
-            resourceId: resource.id,
-            pageId: render.pageId,
-            width: render.width,
-            height: render.height,
-            mimeType: render.mimeType,
-            background: render.background,
-            storageKey,
-        };
-    } else if (render === null) {
-        renderRecord = { resourceId: "" };
-    }
-    const saved = await putCanvasDrawing(projectId, drawingId, {
-        drawingId,
-        engine: document.engine,
-        revision: committed?.revision ?? 0,
-        snapshot: document.snapshot,
-        shapeCount: document.shapeCount,
-        pageCount: Math.min(document.pageCount, 1),
-        previewResourceId,
-        render: renderRecord,
-    });
-    return snapshotFromRecord(saved.drawing, document.snapshot);
-}
-
-async function fetchDrawingResourceBlob(resourceId: string) {
-    try {
-        const response = await http.raw<Blob>({
-            method: "get",
-            url: `/resources/${encodeURIComponent(resourceId)}/file?proxy=1`,
-            responseType: "blob",
-        });
-        return response.data instanceof Blob ? response.data : new Blob([response.data as BlobPart]);
-    } catch (error) {
-        return null;
-    }
-}
-
-async function cacheDrawingResources(key: string, record: CanvasDrawingRecord) {
-    const blocked = async () => {
-        const live = await readEnvelope(key);
-        return Boolean(live.draft || (live.removedGeneration && !live.draft));
+    const provider = getActiveStorageProvider();
+    const uploadDrawingImage = async (blob: Blob, purpose: "preview" | "render" | "image") => {
+        if (!provider) throw new Error("请启用对象存储后重新保存画板图片，本地草稿已保留");
+        return storeProviderFile(blob, { kind: "image", key: `canvas-drawing-${purpose}:sha256:${await contentDigest(blob)}`, provider });
     };
-    if (await blocked()) return;
-    if (record.previewResourceId) {
-        const blob = await fetchDrawingResourceBlob(record.previewResourceId);
-        if (await blocked()) return;
-        if (blob) await drawingPreviewStore.setItem(key, blob);
+    await saveLocalCanvasProject(projectId);
+    let previewStorageKey = document.previewStorageKey;
+    if (preview && !previewStorageKey) previewStorageKey = (await uploadDrawingImage(preview, "preview")).storageKey;
+    let publishedRender = render;
+    if (render && !storageProviderURL(render.storageKey)) {
+        const uploaded = render.blob === preview && previewStorageKey
+            ? { storageKey: previewStorageKey, url: storageProviderURL(previewStorageKey) }
+            : await uploadDrawingImage(render.blob, "render");
+        publishedRender = { ...render, ...uploaded };
     }
-    if (record.render?.resourceId) {
-        const blob = await fetchDrawingResourceBlob(record.render.resourceId);
-        if (await blocked()) return;
-        if (!blob) return;
-        const previous = await drawingRenderStore.getItem(key);
-        await drawingRenderStore.setItem(key, {
-            blob,
-            pageId: record.render.pageId || previous?.pageId || "",
-            width: record.render.width || previous?.width || 0,
-            height: record.render.height || previous?.height || 0,
-            mimeType: record.render.mimeType || previous?.mimeType || blob.type || "image/png",
-            background: "white",
-            storageKey: record.render.storageKey || resourceStorageKey(record.render.resourceId),
-            url: resourceFileUrl(record.render.resourceId),
-            version: 1,
-            revision: record.revision,
-            updatedAt: record.updatedAt,
-        });
-    }
-}
-
-function snapshotFromRecord(record: CanvasDrawingRecord, snapshot: unknown = record.snapshot): CanvasDrawingSnapshot {
-    return documentFields(normalizeCanvasDrawingSnapshot({
-        version: 2,
-        engine: record.engine,
-        snapshot,
-        revision: record.revision,
-        updatedAt: record.updatedAt,
-        shapeCount: record.shapeCount,
-        pageCount: record.pageCount,
-        previewResourceId: record.previewResourceId,
-        renderResourceId: record.render?.resourceId,
-    })!);
+    const snapshot = await mapDrawingImages(document.snapshot, async (url) => {
+        if (!url.startsWith("data:image/")) return url;
+        const blob = await (await fetch(url)).blob();
+        return (await uploadDrawingImage(blob, "image")).storageKey;
+    });
+    const cloudRender = publishedRender ? {
+        pageId: publishedRender.pageId, width: publishedRender.width, height: publishedRender.height, mimeType: publishedRender.mimeType,
+        background: publishedRender.background, storageKey: publishedRender.storageKey, url: publishedRender.url,
+    } : publishedRender === null ? undefined : committed?.cloudRender;
+    const fields = { ...documentFields(document), previewStorageKey, cloudRender };
+    const saved = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, drawingId), {
+        method: "PUT",
+        body: { base_revision: committed?.revision || 0, engine: document.engine, document_json: JSON.stringify({ ...fields, snapshot }) },
+    });
+    return { ...fields, revision: saved.revision, updatedAt: cloudUtcTimestamp(saved.updated_at) };
 }
 
 async function contentDigest(blob: Blob) {
@@ -1024,16 +733,12 @@ export function peekCanvasDrawingCacheForTests(projectId: string, drawingId: str
     return drawingStore.getItem(drawingKey(projectId, drawingId, userScope));
 }
 
-export function setCanvasDrawingDigestDelayForTests(delay?: () => Promise<void>) {
-    digestDelayForTests = delay;
-}
-
 export function setCanvasDrawingStageBarrierForTests(barrier?: () => Promise<void>) {
     stageBarrierForTests = barrier;
 }
 
 export function replaceCanvasDrawingStoresForTests(stores?: {
-    documents?: DrawingKeyStore<DrawingCacheEnvelope | CanvasDrawingSnapshot>;
+    documents?: DrawingKeyStore<DrawingCacheEnvelope>;
     previews?: DrawingKeyStore<Blob>;
     renders?: DrawingKeyStore<CanvasDrawingRender>;
 }) {
@@ -1046,7 +751,6 @@ export function resetCanvasDrawingStorageForTests() {
     drawingCommitChains.clear();
     envelopeLocks.clear();
     inFlightBlobGenerations.clear();
-    digestDelayForTests = undefined;
     stageBarrierForTests = undefined;
     drawingStore = defaultDrawingStore;
     drawingPreviewStore = defaultDrawingPreviewStore;

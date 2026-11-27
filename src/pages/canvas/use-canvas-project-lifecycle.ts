@@ -8,25 +8,22 @@ import { useNavigate } from "react-router";
 
 import { canvasAppearanceForTheme, DEFAULT_CANVAS_BACKGROUND_MODE, normalizeCanvasAppearance, type CanvasAppearance } from "@/lib/canvas/canvas-appearance";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
-import { removeCanvasDrawing } from "@/lib/canvas/canvas-drawing-storage";
 import { normalizeCanvasNodeTimestamps } from "@/lib/canvas/canvas-node-timestamps";
 import { normalizeCanvasMediaNodeSemanticsList } from "@/lib/canvas/canvas-node-semantics";
 import { normalizeWorkflowContainers } from "@/lib/canvas/reusable-workflow-instance";
 import { migrateDirectorCanvas } from "@/lib/canvas/director/director-node-migration";
 import { canvasWorkspaceProjectId, listCanvasWorkspaceProjectCanvases } from "@/lib/canvas/canvas-workspace-project";
 import { carryGenerationRecoveryRestore, hydrateAssistantImages, resetInterruptedGeneration } from "@/lib/canvas/canvas-project-generation";
-import { listAddedSkills, type Skill } from "@/services/api/skills";
-import { forceOverwriteRemoteCanvasSync, hasRemoteUserDataSyncSession, loadCanvasProjectForEditing, saveRemoteUserDataNow, subscribeCanvasRefresh } from "@/services/local-workspace-sync";
+import type { Skill } from "@/services/api/skills";
+import { forceOverwriteRemoteCanvasSync, loadCanvasProjectForEditing, subscribeCanvasRefresh } from "@/services/local-workspace-sync";
 import { createWorkspaceCanvasProject, deleteWorkspaceCanvasProjects } from "@/services/workspace-project-repository";
-import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
-import { hasUnconfirmedCanvasEdits, holdExternalCanvasRevisionForEditor, scheduleLocalCanvasSave, saveLocalCanvasProject } from "@/services/local-workspace-repository";
+import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasDraftBeforeReload, hasUnconfirmedCanvasEdits, holdExternalCanvasRevisionForEditor, scheduleLocalCanvasSave, saveLocalCanvasProject } from "@/services/local-workspace-repository";
 import { isCanvasSubmitControlError } from "@/services/canvas-revision-conflict";
 import { useCanvasHistoryStore } from "@/stores/canvas/use-canvas-history-store";
 import { useCanvasThemeStore } from "@/stores/canvas/use-canvas-theme-store";
 import { projectSyncProgress, useSyncProgressStore } from "@/stores/use-sync-progress-store";
-import { readCanvasSyncDrafts } from "@/services/canvas-sync-drafts";
 import { useUserStore } from "@/stores/use-user-store";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
 import type { CanvasHistorySnapshot } from "./use-canvas-history";
 import { backfillCanvasTaskOutcomes } from "@/services/canvas-task-outcome-backfill";
@@ -34,11 +31,7 @@ import { queryGenerationTask } from "@/services/api/task-center";
 import { persistCanvasNodeFailure } from "@/lib/canvas/canvas-node-failure-state";
 
 const CANVAS_VIEWPORT_SAVE_DELAY_MS = 2000;
-
-function isExpectedLocalOnlySyncError(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error || "");
-    return /尚未建立云端同步会话|未登录|guest/i.test(message);
-}
+const addedSkills: Skill[] = [];
 
 type EditorDocument = Pick<CanvasHistorySnapshot, "nodes" | "connections" | "chatSessions" | "activeChatId">;
 
@@ -180,8 +173,6 @@ type UseCanvasProjectLifecycleOptions = {
     setProjectLoaded: Dispatch<SetStateAction<boolean>>;
     resetHistory: (snapshot: CanvasHistorySnapshot) => void;
     adoptExternalSnapshot: (overrides: Pick<CanvasHistorySnapshot, "nodes" | "connections">) => void;
-    cleanupAssetImages: (options?: unknown) => void;
-    cleanupCanvasFiles: (extra?: unknown) => void;
 };
 
 export function useCanvasProjectLifecycle({
@@ -213,19 +204,15 @@ export function useCanvasProjectLifecycle({
     setProjectLoaded,
     resetHistory,
     adoptExternalSnapshot,
-    cleanupAssetImages,
-    cleanupCanvasFiles,
 }: UseCanvasProjectLifecycleOptions) {
     const { message } = App.useApp();
     const navigate = useNavigate();
     const hydrated = useCanvasStore((state) => state.hydrated);
     const sessionHydrated = useUserStore((state) => state.hydrated);
-    const localMode = isLocalWorkspaceMode();
     const openProject = useCanvasStore((state) => state.openProject);
     const updateProject = useCanvasStore((state) => state.updateProject);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const currentProject = useCanvasStore((state) => state.projects.find((project) => project.id === projectId));
-    const [addedSkills, setAddedSkills] = useState<Skill[]>([]);
     const [loadError, setLoadError] = useState("");
     const [loadAttempt, setLoadAttempt] = useState(0);
     const [initialReadComplete, setInitialReadComplete] = useState(false);
@@ -392,10 +379,7 @@ export function useCanvasProjectLifecycle({
     };
 
     useEffect(() => {
-        // The desktop repository is available independently of browser/session
-        // hydration. Blocking local editing here leaves projectLoaded=false:
-        // nodes appear on screen but every persistence effect is skipped.
-        if (!localMode && (!hydrated || !sessionHydrated)) return;
+        if (!hydrated || !sessionHydrated) return;
         let cancelled = false;
         setInitialReadComplete(false);
         // Keep load intent on the refs until this attempt finishes. React Strict
@@ -530,8 +514,8 @@ export function useCanvasProjectLifecycle({
                     pendingReloadRef.current = null;
                     pendingReload?.reject(error);
                 }
-                const detail = error instanceof Error ? error.message : (localMode ? "读取本地画布失败，请重试" : "读取画布失败，请重试");
-                if (projectSyncProgress(projectId)?.phase !== "conflict") useSyncProgressStore.getState().setProjectProgress(projectId, { phase: "error", message: localMode ? detail : (error instanceof Error ? error.message : "读取云端版本失败") });
+                const detail = error instanceof Error ? error.message : "读取云端画布失败，请重试";
+                if (projectSyncProgress(projectId)?.phase !== "conflict") useSyncProgressStore.getState().setProjectProgress(projectId, { phase: "error", message: detail });
                 if (keepEditor) message.error(detail);
                 else setLoadError(detail);
             });
@@ -539,25 +523,6 @@ export function useCanvasProjectLifecycle({
             cancelled = true;
         };
     }, [hydrated, sessionHydrated, loadAttempt, message, navigate, openProject, projectId, resetHistory, setActiveChatId, setBackgroundMode, setCanvasAppearance, setChatSessions, setConnections, setNodes, adoptNodes, setShowImageInfo, setViewport]);
-
-    useEffect(() => {
-        if (!projectLoaded) return;
-        let cancelled = false;
-        if (localMode) {
-            setAddedSkills([]);
-            return () => { cancelled = true; };
-        }
-        listAddedSkills()
-            .then(({ skills }) => {
-                if (!cancelled) setAddedSkills(skills);
-            })
-            .catch(() => {
-                if (!cancelled) setAddedSkills([]);
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, [localMode, projectLoaded]);
 
     useEffect(() => subscribeCanvasRefresh((project, previous) => {
         if (!projectLoaded || editorProjectIdRef.current !== projectId || project.id !== projectId) return;
@@ -581,7 +546,7 @@ export function useCanvasProjectLifecycle({
             // Task acknowledgements can already be present in the store before
             // this editor observes them. Equal local graphs still need a CAS save
             // when the backend has not confirmed that document yet.
-            if (localMode && hasUnconfirmedCanvasEdits(projectId)) scheduleLocalCanvasSave(projectId);
+            if (hasUnconfirmedCanvasEdits(projectId)) scheduleLocalCanvasSave(projectId);
             return;
         }
         traceCanvasGraph("editor.autosave", { observed: { id: projectId, ...observedContentRef.current }, render: { id: projectId, ...snapshot }, live: { id: projectId, nodes: nodesRef.current, connections: connectionsRef.current }, stored: useCanvasStore.getState().openProject(projectId) });
@@ -595,12 +560,12 @@ export function useCanvasProjectLifecycle({
         // 远端结果投影到编辑器不是一次本地编辑，避免改写时间戳并触发反向保存。
         if (stored && canvasDocumentMatchesFields(stored, patch)) {
             observedStoreRef.current = stored;
-            if (localMode && hasUnconfirmedCanvasEdits(projectId)) scheduleLocalCanvasSave(projectId);
+            if (hasUnconfirmedCanvasEdits(projectId)) scheduleLocalCanvasSave(projectId);
             return;
         }
         updateProject(projectId, patch);
         observedStoreRef.current = storedEditorProject() ?? observedStoreRef.current;
-        if (localMode) scheduleLocalCanvasSave(projectId);
+        scheduleLocalCanvasSave(projectId);
     }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connections, historyPausedRef, nodes, observedAtRender, projectId, projectLoaded, showImageInfo, updateProject]);
 
     useEffect(() => {
@@ -657,10 +622,7 @@ export function useCanvasProjectLifecycle({
                 observedStoreRef.current = storedEditorProject() ?? observedStoreRef.current;
             }
             updateProject(projectId, { viewport: viewportRef.current });
-            void (async () => {
-                await flushCanvasStorePersistence();
-                if (localMode) await saveLocalCanvasProject(projectId);
-            })().catch((error) => {
+            void saveLocalCanvasProject(projectId).catch((error) => {
                 if (isCanvasSubmitControlError(error)) return;
                 console.error("离开画布时保存失败", { projectId, reason, error });
             });
@@ -676,46 +638,31 @@ export function useCanvasProjectLifecycle({
             document.removeEventListener("visibilitychange", handleVisibilityChange);
             flushOnLeave("leave");
         };
-    }, [connectionsRef, localMode, nodesRef, projectId, projectLoaded, updateProject, viewportRef]);
+    }, [connectionsRef, nodesRef, projectId, projectLoaded, updateProject, viewportRef]);
 
     const createAndOpenCanvas = useCallback(() => {
         const workspaceProjectId = currentProject ? canvasWorkspaceProjectId(currentProject) : undefined;
         const domainProjectId = currentProject?.projectId;
-        if (localMode) {
-            void createWorkspaceCanvasProject("未命名画布", domainProjectId, undefined, workspaceProjectId)
-                .then(({ id }) => navigate(`/canvas/${id}`))
-                .catch((error) => message.error(error instanceof Error ? `新建画布失败：${error.message}` : "新建画布失败，请稍后重试"));
-            return;
-        }
-        void createWorkspaceCanvasProject("未命名画布", domainProjectId, undefined, workspaceProjectId).then(({ id, syncError }) => {
-            // 本地/访客模式下没有远端同步会话，这是预期状态，不应在画布中央弹出错误 toast。
-            if (syncError && !isExpectedLocalOnlySyncError(syncError)) message.warning(syncError instanceof Error ? `画布已在本地创建，云端同步失败：${syncError.message}` : "画布已在本地创建，云端同步失败");
-            navigate(`/canvas/${id}`);
-        }).catch((error) => message.error(error instanceof Error ? `新建画布失败：${error.message}` : "新建画布失败，请稍后重试"));
-    }, [currentProject, localMode, message, navigate]);
+        void createWorkspaceCanvasProject(currentProject?.title ?? "未命名项目", domainProjectId, undefined, workspaceProjectId)
+            .then(({ id }) => navigate(`/canvas/${id}`))
+            .catch((error) => message.error(error instanceof Error ? `新建画布失败：${error.message}` : "新建画布失败，请稍后重试"));
+    }, [currentProject, message, navigate]);
 
     const deleteCurrentProject = useCallback(async () => {
         const siblingCanvases = listCanvasWorkspaceProjectCanvases(useCanvasStore.getState().projects, projectId);
         const nextCanvas = siblingCanvases.find((canvas) => canvas.id !== projectId);
-        let drawingIds = nodesRef.current.flatMap((node) => node.type === "drawing" && node.metadata?.drawingId ? [node.metadata.drawingId] : []);
-        const drafts = await readCanvasSyncDrafts(projectId);
-        const preserved = new Set(drafts.flatMap((draft) => draft.project.nodes.flatMap((node) => node.metadata?.drawingId ? [node.metadata.drawingId] : [])));
-        drawingIds = drawingIds.filter((id) => !preserved.has(id));
         await deleteWorkspaceCanvasProjects([projectId]);
-        if (drawingIds.length) {
-            void Promise.all(drawingIds.map((drawingId) => removeCanvasDrawing(projectId, drawingId)))
-                .catch(() => { message.warning("画布已删除，但部分本地绘图缓存清理失败"); });
-        }
-        cleanupAssetImages();
         navigate(nextCanvas ? `/canvas/${nextCanvas.id}` : "/canvas");
-    }, [cleanupAssetImages, localMode, message, navigate, nodesRef, projectId]);
+    }, [navigate, projectId]);
 
     const renameCurrentProject = useCallback((title: string) => {
         if (!currentProject) return;
-        renameProject(canvasWorkspaceProjectId(currentProject), title);
+        const rootId = listCanvasWorkspaceProjectCanvases(useCanvasStore.getState().projects, currentProject.id)[0]?.id ?? currentProject.id;
+        renameProject(rootId, title);
+        scheduleLocalCanvasSave(rootId);
     }, [currentProject, renameProject]);
 
-    const persistLocalEdits = useCallback(async () => {
+    const captureEditorDraft = useCallback(() => {
         if (!projectLoaded || editorProjectIdRef.current !== projectId) return;
         const snapshot = { nodes: nodesRef.current, connections: connectionsRef.current, chatSessions, activeChatId, canvasAppearance, backgroundMode, showImageInfo };
         if (observedContentRef.current && !canvasDocumentMatchesFields(observedContentRef.current, snapshot)) {
@@ -735,55 +682,45 @@ export function useCanvasProjectLifecycle({
             observedStoreRef.current = storedEditorProject() ?? observedStoreRef.current;
         }
         updateProject(projectId, { viewport: viewportRef.current });
-        await flushCanvasStorePersistence();
-        if (localMode) await saveLocalCanvasProject(projectId);
-    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connectionsRef, localMode, nodesRef, projectId, projectLoaded, showImageInfo, updateProject, viewportRef]);
+    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connectionsRef, nodesRef, projectId, projectLoaded, showImageInfo, updateProject, viewportRef]);
 
     const reloadLatestCanvasProject = useCallback(async () => {
-        await persistLocalEdits();
+        captureEditorDraft();
+        await flushCanvasDraftBeforeReload(projectId);
         return new Promise<void>((resolve, reject) => {
             pendingReloadRef.current?.reject(new Error("已有新的加载请求"));
             loadLatestRef.current = true;
             pendingReloadRef.current = { resolve, reject };
             setLoadAttempt((value) => value + 1);
         });
-    }, [persistLocalEdits]);
+    }, [captureEditorDraft, projectId]);
 
     const restoreCanvasProjectVersion = useCallback(async (snapshotId: string, revision: number) => {
-        await persistLocalEdits();
+        captureEditorDraft();
+        await flushCanvasDraftBeforeReload(projectId);
         return new Promise<void>((resolve, reject) => {
             historyRestoreRef.current?.reject(new Error("已有新的恢复请求"));
             historyRestoreRef.current = { snapshotId, revision, resolve, reject };
             setLoadAttempt((value) => value + 1);
         });
-    }, [persistLocalEdits]);
+    }, [captureEditorDraft, projectId]);
 
-    const saveCanvasProject = useCallback(async (options: { requireRemote?: boolean } = {}): Promise<boolean> => {
+    const saveCanvasProject = useCallback(async (): Promise<boolean> => {
         try {
-            await persistLocalEdits();
-        } catch {
-            message.error("画布保存失败，请稍后重试");
+            captureEditorDraft();
+            await saveLocalCanvasProject(projectId, { checkpoint: true });
+            message.success("画布已同步并保存版本");
+            return true;
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "画布保存失败，请稍后重试");
             return false;
         }
-        if (!hasRemoteUserDataSyncSession()) {
-            message.success("画布已保存到本地");
-            return true;
-        }
-        try {
-            await saveRemoteUserDataNow(projectId);
-            message.success("画布已保存到云端");
-        } catch (error) {
-            const detail = error instanceof Error ? error.message : "未知错误";
-            if (!isExpectedLocalOnlySyncError(error)) message.warning(`本地画布布局已保存，云端同步失败：${detail}`);
-            // Imports can retain their durable local result; sharing requires cloud success.
-            return options.requireRemote === false;
-        }
-        return true;
-    }, [message, persistLocalEdits, projectId]);
+    }, [captureEditorDraft, message, projectId]);
 
     const forceSaveCanvasProject = useCallback(async (): Promise<boolean> => {
-        try { await persistLocalEdits(); } catch { message.error("本地保存失败，请重试"); return false; }
         try {
+            captureEditorDraft();
+            await flushCanvasDraftBeforeReload(projectId);
             const result = await forceOverwriteRemoteCanvasSync();
             message.success(result.reboundNodes > 0 ? `已保存，并修复 ${result.reboundNodes} 处媒体与素材的绑定` : "素材关联已核对，画布已保存");
         } catch (error) {
@@ -791,17 +728,12 @@ export function useCanvasProjectLifecycle({
             return false;
         }
         return true;
-    }, [message, persistLocalEdits]);
-
-    const clearCanvasFiles = useCallback(() => {
-        cleanupCanvasFiles({ projectId, nodes: [], chatSessions: [] });
-    }, [cleanupCanvasFiles, projectId]);
+    }, [captureEditorDraft, message, projectId]);
 
     return {
         loadError,
         retryLoad: () => setLoadAttempt((attempt) => attempt + 1),
         addedSkills,
-        clearCanvasFiles,
         createAndOpenCanvas,
         currentProject,
         deleteCurrentProject,

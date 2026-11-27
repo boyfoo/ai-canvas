@@ -14,7 +14,6 @@ import { copyImageToSystemClipboard } from "./canvas-project-clipboard";
 type UseCanvasNodeMediaShareActionsParams = {
     projectId: string;
     domainProjectId?: string;
-    localOnly: boolean;
     releaseCopiedNodesPastePriority: () => void;
     handleConfigNodeChange: (nodeId: string, patch: Partial<CanvasNodeMetadata>) => void;
 };
@@ -22,7 +21,6 @@ type UseCanvasNodeMediaShareActionsParams = {
 export function useCanvasNodeMediaShareActions({
     projectId,
     domainProjectId,
-    localOnly,
     releaseCopiedNodesPastePriority,
     handleConfigNodeChange,
 }: UseCanvasNodeMediaShareActionsParams) {
@@ -118,7 +116,7 @@ export function useCanvasNodeMediaShareActions({
                 }
                 const storageKey = persistedNode.metadata?.storageKey;
                 if (!resourceID && storageKey && storageProviderURL(storageKey)) resourceID = (await storeWorkspaceToolMedia(storageKey, "image")).resource.id;
-                if (!resourceID) throw new Error(localOnly ? "图片未能保存到本地素材库，请重试" : "图片未能保存到系统素材库，请检查存储设置后重试");
+                if (!resourceID) throw new Error("图片未能登记到工具服务，请检查服务和存储设置");
                 const asset = await ensureCanvasNodeAsset({ canvasId: projectId, domainProjectId, node: persistedNode, source: "canvas-manual" });
                 handleConfigNodeChange(node.id, { assetId: asset.assetId });
                 await syncResourceToArkPrivateAsset(resourceID);
@@ -129,7 +127,7 @@ export function useCanvasNodeMediaShareActions({
                 setArkPrivateAssetUploadNodeId((current) => (current === node.id ? null : current));
             }
         },
-        [arkPrivateAssetUploadNodeId, domainProjectId, handleConfigNodeChange, localOnly, message, projectId],
+        [arkPrivateAssetUploadNodeId, domainProjectId, handleConfigNodeChange, message, projectId],
     );
 
     const confirmUploadNodeImageToArkPrivateAsset = useCallback(

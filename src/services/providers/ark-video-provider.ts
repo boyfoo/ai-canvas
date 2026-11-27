@@ -8,7 +8,7 @@ import { createChannelTransport } from "@/services/api/channel-transport";
 import { ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
 import { assertVideoCapability } from "@/services/api/video-validation";
 import { readGenerationReferenceBlob } from "@/services/generation-reference-source";
-import { getActiveStorageProvider, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
+import { storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 import { buildApiUrl, modelOptionName, resolveModelChannel, type ModelChannel } from "@/stores/use-config-store";
 import type { BackendGenerationTaskOptions } from "@/services/api/generation-task";
 import type { ReferenceImage } from "@/types/image";
@@ -35,21 +35,7 @@ function sourceUrl(value: string) {
     return "";
 }
 
-async function dataUrl(blob: Blob, signal?: AbortSignal): Promise<string> {
-    if (signal?.aborted) throw new DOMException("已停止等待", "AbortError");
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        const abort = () => reader.abort();
-        const clean = () => signal?.removeEventListener("abort", abort);
-        reader.onload = () => { clean(); resolve(String(reader.result)); };
-        reader.onerror = () => { clean(); reject(new Error("读取参考素材失败")); };
-        reader.onabort = () => { clean(); reject(new DOMException("已停止等待", "AbortError")); };
-        signal?.addEventListener("abort", abort, { once: true });
-        reader.readAsDataURL(blob);
-    });
-}
-
-async function referenceSource(media: { name: string; url?: string; dataUrl?: string; storageKey?: string; arkAssetId?: string }, kind: "image" | "video" | "audio", maxBytes: number, provider: StorageProvider | null, signal?: AbortSignal) {
+async function referenceSource(media: { name: string; url?: string; dataUrl?: string; storageKey?: string; arkAssetId?: string }, kind: "image" | "video" | "audio", maxBytes: number, signal?: AbortSignal) {
     if (kind === "image" && media.arkAssetId) {
         if (!/^[A-Za-z0-9_-]+$/.test(media.arkAssetId)) throw new Error(`方舟素材 ID 无效：${media.name}`);
         return `asset://${media.arkAssetId}`;
@@ -60,14 +46,11 @@ async function referenceSource(media: { name: string; url?: string; dataUrl?: st
     const resourceId = ownedResourceIdFromMediaRef(media.storageKey, source);
     const remote = resourceId ? "" : sourceUrl(source);
     if (remote) return remote;
-    if (!provider && kind === "video") throw new Error(`参考视频「${media.name}」需要公网地址。请在「存储设置」启用存储提供者，或导入公网视频链接。`);
+    const provider = storageProviderForUpload();
     const blob = await readGenerationReferenceBlob(media, kind, signal);
     if (maxBytes > 0 && blob.size > maxBytes) throw new Error(`参考素材「${media.name}」超过当前模型的文件大小限制`);
-    if (provider) {
-        const key = media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined);
-        return (await storeProviderFile(blob, { kind, provider, key, filename: media.name, signal })).url;
-    }
-    return dataUrl(blob, signal);
+    const key = media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined);
+    return (await storeProviderFile(blob, { kind, provider, key, filename: media.name, signal })).url;
 }
 
 /** 首尾帧按节点显式选择排序；参考模式保留素材顺序，不能把参考图误发成首帧。 */
@@ -89,7 +72,6 @@ function arkImageInputs(images: ReferenceImage[], mode: GenerationOperationDefin
 export async function prepareArkVideo(options: BackendGenerationTaskOptions): Promise<Record<string, unknown>> {
     if (options.mode !== "video") throw new Error("火山方舟(视频版)仅支持视频生成");
     const { config, signal } = options;
-    const provider = getActiveStorageProvider();
     const channel = resolveModelChannel(config, config.model);
     if (!channel.apiKey.trim()) throw new Error("请填写方舟 API Key");
     const model = modelOptionName(config.model);
@@ -127,12 +109,12 @@ export async function prepareArkVideo(options: BackendGenerationTaskOptions): Pr
     if (prompt) content.push({ type: "text", text: prompt });
     const imageSources = new Map<ReferenceImage, string>();
     for (const { image, role } of imageInputs) {
-        const url = imageSources.get(image) ?? await referenceSource(image, "image", maxImageBytes, provider, signal);
+        const url = imageSources.get(image) ?? await referenceSource(image, "image", maxImageBytes, signal);
         imageSources.set(image, url);
         content.push({ type: "image_url", image_url: { url }, role });
     }
-    for (const video of videos) content.push({ type: "video_url", video_url: { url: await referenceSource(video, "video", maxVideoBytes, provider, signal) }, role: "reference_video" });
-    for (const audio of audios) content.push({ type: "audio_url", audio_url: { url: await referenceSource(audio, "audio", maxAudioBytes, provider, signal) }, role: "reference_audio" });
+    for (const video of videos) content.push({ type: "video_url", video_url: { url: await referenceSource(video, "video", maxVideoBytes, signal) }, role: "reference_video" });
+    for (const audio of audios) content.push({ type: "audio_url", audio_url: { url: await referenceSource(audio, "audio", maxAudioBytes, signal) }, role: "reference_audio" });
     if (!content.length) throw new Error("请填写提示词或添加参考素材");
     const ratio = resolveVideoRatioValue(capabilities, normalizeSeedanceRatio(effectiveConfig.size, capabilities.ratios));
     const body: Record<string, unknown> = { model, content, resolution, ratio, ...extra };

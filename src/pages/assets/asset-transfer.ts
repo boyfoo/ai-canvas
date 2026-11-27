@@ -2,12 +2,10 @@ import { createZip, readZip } from "@/lib/zip";
 import { createClientId } from "@/lib/client-id";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { saveOwnedOrBrowserBlob, type OwnedMediaSaveResult } from "@/services/browser-media-save";
-import { getMediaBlob, setMediaBlob, uploadMediaFile } from "@/services/file-storage";
-import { getImageBlob, setImageBlob, uploadImage } from "@/services/image-storage";
-import { getActiveStorageProvider, isStorageProviderKey, storeProviderFile } from "@/services/storage-provider";
+import { getMediaBlob } from "@/services/file-storage";
+import { getImageBlob } from "@/services/image-storage";
+import { storageProviderForUpload, storeProviderFile } from "@/services/storage-provider";
 import type { Asset } from "@/stores/use-asset-store";
-import { normalizeLocalAsset } from "@/lib/local-workspace-migration";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { archiveFileExtension, assertUniqueArchiveNames, ExportIntegrityError, type MissingExportFile } from "@/lib/export-integrity";
 import { startOperation } from "@/stores/use-operation-progress";
 
@@ -69,8 +67,7 @@ export async function exportAssets(assets: Asset[]): Promise<OwnedMediaSaveResul
         if (!file.storageKey || file.path === file.storageKey) throw new Error("备份未完成：文件引用不一致，未生成备份。");
     }
 
-    const exportedAssets = isLocalWorkspaceMode() ? assets.map(normalizeLocalAsset) : assets;
-    const data: AssetExportFile = { app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), assets: exportedAssets, files };
+    const data: AssetExportFile = { app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), assets, files };
     progress.update({ phase: "processing", detail: "正在打包素材文件" });
     const zip = await createZip([{ name: "assets.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
     progress.update({ detail: "压缩包已准备好，等待选择保存位置", loadedBytes: zip.size, totalBytes: zip.size });
@@ -89,7 +86,7 @@ export async function readAssetPackage(file: File, onProgress?: (completed: numb
     if (missingFiles.length) throw new Error(`导入未完成，压缩包缺少文件：${missingFiles.map((item) => item.path).join("、")}`);
     let completed = 0;
     onProgress?.(completed, data.files.length);
-    const provider = getActiveStorageProvider();
+    const provider = data.files.length ? storageProviderForUpload() : undefined;
     const scope = getActiveUserScope();
     const assetsByStorageKey = new Map(data.assets.flatMap((asset) =>
         asset.kind === "text" || asset.kind === "entity" || !asset.data.storageKey ? [] : [[asset.data.storageKey, asset] as const],
@@ -103,20 +100,9 @@ export async function readAssetPackage(file: File, onProgress?: (completed: numb
             const kind = asset?.kind === "model" ? "file" : asset?.kind;
             const manifestMime = item.mimeType && item.mimeType !== "application/octet-stream" ? item.mimeType : undefined;
             const typedBlob = blob.type ? blob : blob.slice(0, blob.size, manifestMime || asset?.data.mimeType || item.mimeType);
-            if (provider || isStorageProviderKey(item.storageKey)) {
-                const image = kind ? kind === "image" : typedBlob.type.startsWith("image/");
-                if (provider) {
-                    const key = `${image ? "image" : "file"}:${scope}:${createClientId()}`;
-                    const filename = asset?.kind === "model" ? asset.data.fileName : item.path.split("/").pop();
-                    restoredFiles.set(item.storageKey, await storeProviderFile(typedBlob, { key, kind, filename, provider }));
-                } else {
-                    const uploaded = image ? await uploadImage(typedBlob) : await uploadMediaFile(typedBlob);
-                    if (uploaded.pendingRemoteUpload) throw new Error(uploaded.remoteUploadError || "文件尚未写入工作区");
-                    restoredFiles.set(item.storageKey, { storageKey: uploaded.storageKey, url: uploaded.url });
-                }
-            } else {
-                await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
-            }
+            const key = `asset-archive:${scope}:${createClientId()}`;
+            const filename = asset?.kind === "model" ? asset.data.fileName : item.path.split("/").pop();
+            restoredFiles.set(item.storageKey, await storeProviderFile(typedBlob, { key, kind, filename, provider }));
             onProgress?.(++completed, data.files.length);
         }),
     );

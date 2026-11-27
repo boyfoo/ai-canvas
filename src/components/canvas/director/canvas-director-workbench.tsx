@@ -865,7 +865,7 @@ export function CanvasDirectorWorkbench({ open, scene, projectId, imageNodes, on
         setSceneReferenceUploading(true);
         const session = directorAsyncSession(sessionRef.current.signal);
         try {
-            const uploaded = await uploadImage(file);
+            const uploaded = await uploadImage(file, undefined, { signal: session.signal });
             session.assertCurrent();
             const name = file.name.replace(/\.[^.]+$/, "") || "场景参考";
             const canvasHandoff = await onAddCanvasImage?.(uploaded, name, session.signal);
@@ -875,7 +875,6 @@ export function CanvasDirectorWorkbench({ open, scene, projectId, imageNodes, on
                 signal: session.signal,
                 existingAssetId: canvasHandoff?.assetId,
                 existingPersisted: canvasHandoff?.persisted,
-                pendingRemoteUpload: uploaded.pendingRemoteUpload,
             });
             session.assertCurrent();
             setSceneReferenceImage({ id: nanoid(), name, type: uploaded.mimeType, dataUrl: uploaded.url, url: uploaded.url, storageKey: uploaded.storageKey, width: uploaded.width, height: uploaded.height, bytes: uploaded.bytes });
@@ -1479,7 +1478,7 @@ export function CanvasDirectorWorkbench({ open, scene, projectId, imageNodes, on
             const beauty = await viewportRef.current.capture("beauty");
             session.assertCurrent();
             if (!openRef.current || draftRef.current?.id !== current.id) throw new Error("截图期间场景已切换，请重试");
-            const uploaded = await uploadImage(beauty);
+            const uploaded = await uploadImage(beauty, undefined, { signal: session.signal });
             session.assertCurrent();
             const latest = draftRef.current;
             const latestShot = latest?.shots.find((item) => item.id === shot.id);
@@ -1489,7 +1488,6 @@ export function CanvasDirectorWorkbench({ open, scene, projectId, imageNodes, on
             const persist = await persistDirectorLibraryAsset({
                 asset: { kind: "image", title: name, coverUrl: uploaded.url, tags: ["导演台截图"], source: "导演台", data: { dataUrl: uploaded.url, storageKey: uploaded.storageKey, width: uploaded.width, height: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType }, metadata: { source: "director-screenshot", sceneId: latest.id, shotId: shot.id } },
                 signal: session.signal,
-                pendingRemoteUpload: uploaded.pendingRemoteUpload,
             });
             session.assertCurrent();
             const committed = draftRef.current;

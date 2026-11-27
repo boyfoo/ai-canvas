@@ -1,6 +1,6 @@
 # 后端与宿主合同
 
-本工程只包含前端。基础画布默认在浏览器中独立运行，画布、素材和模型配置保存在本地。启用工作区存储提供者后，浏览器直接写入配置的对象存储。模型目录和底层模型传输直接请求服务商。
+[MySQL 云端画布](../README.md#mysql-云端画布) 通过同源 `/canvas-sync` 提供登录、项目与画布、版本记录、回收站、画板和文件登记。文件读写使用工作区配置的对象存储，MySQL 保存文件位置与引用关系。模型目录和底层模型传输直接请求服务商。
 
 本文记录保留的可选工具与尚未改造的业务服务接口。原生桥接已经移除，这些服务功能通过 HTTP 或宿主注入的异步方法接入。原生成任务队列和助手执行尚未全部改为浏览器直连；不要将测试接口数据用于生产执行。
 
@@ -12,9 +12,11 @@
 
 | 功能 | API 家族 | 必须保留的语义 |
 | --- | --- | --- |
-| 工作区与模型配置 | 浏览器 IndexedDB | 单工作区身份由前端建立，模型配置和密钥只保存在当前浏览器 |
-| 画布 | `/canvas-projects/*`、画布文件夹与操作合同 | 版本确认、冲突检测、操作日志、回收站、可重试保存 |
-| 媒体与素材 | `/resources/*`、`/assets/*` 等 | 原始媒体、Blob、播放代理、资源引用及上传取消 |
+| 工作区登录 | `/canvas-sync/session` | 服务端读取 `users` 并校验密码哈希，登录成功后签发 JWT |
+| 模型和对象存储设置 | `/canvas-sync/settings/models`、`/canvas-sync/settings/storage` | 按已登录账号读取和加密保存设置，保存时校验版本 |
+| 画布 | `/canvas-sync/canvases/*`、`/canvas-sync/deleted-canvases` | 版本检查、历史恢复、回收站和增量保存 |
+| 工作区文件 | `/canvas-sync/files/*`、存储提供者 | 预留、上传确认、删除引用校验和文件读取 |
+| 工具资源 | `/resources/*` | 需要资源 ID 的工具登记对象存储地址，工具资源播放和读取按宿主合同执行 |
 | 生成 | `/tasks/*`、`/ai/*`、自定义渠道中转 | 任务状态、取消、重试、协议差异和资源结果 |
 | 文本事件 | `/tasks/:id/text-events` | SSE 游标递增、断线恢复、取消、正确响应类型 |
 | 助手与技能 | `/assistant/*`、技能与市场相关接口 | 官方宿主执行、授权、流式响应和持久会话；前端没有另建模型循环 |
@@ -22,6 +24,14 @@
 | 工具服务 | Eagle、转换、转写、深度任务与诊断相关接口 | 服务可用性、任务进度与真实错误 |
 
 `api-call-inventory.json` 列出当前源码中的 HTTP、fetch 与 EventSource 调用位置。它是静态阅读地图，含动态表达式和非业务 fetch，不能代替完整服务端规范。`upstream-openapi.yaml` 是固定提交的上游参考快照；以实际客户端与服务端实现对照接入。
+
+`POST /canvas-sync/session` 接收 `username` 和 `password`，返回 `user` 和 `access_token`。令牌保存在同一站点的浏览器 `localStorage`，后续向 `/canvas-sync` 请求时发送 `Authorization: Bearer <access_token>`。后端校验 HS256 签名、主体、签发来源、受众和七天有效期。JWT 签名与账号设置加密分别从 `CANVAS_SYSTEM_SECRET` 派生密钥。
+
+设置接口的 `GET` 返回 `config_json` 和 `revision`，首次读取时分别为 `null` 和 `0`。`PUT` 提交配置 JSON 字符串 `config_json` 及读取到的 `base_revision`，保存成功后返回 `revision`。如果另一页面已保存，接口返回 `409`，页面可重新加载数据库中的设置。
+
+画布 API 使用 `project_title` 表示项目名称，使用 `canvas_title` 表示画布名称。`canvas_title` 为空时，前端显示画布序号。`PATCH` 使用 `base_revision` 校验当前画布版本，在事务内更新变更的节点、连线与时间线数据及其关联。画板通过独立接口读写。版本预览保留当时的名称，恢复历史时更新当前画布名称和内容。
+
+`file_references` 按 `canvas_id`、`owner_type`、`owner_id` 和 `file_id` 识别引用。画布仓库校验连线端点和文件归属，在同一事务维护引用关系。文件删除前依据 `file_id` 查找引用。回收站中的画布及版本保留引用，画布永久删除后清理这些引用。
 
 ## 深度服务适配合同
 
@@ -42,7 +52,6 @@ import type { CanvasHostServices } from "./src/services/canvas-host";
 
 window.__CANVAS_CONFIG__ = {
     apiBaseURL: "/api",
-    resourceStorage: "service",
 };
 
 const services: Partial<CanvasHostServices> = {
@@ -57,11 +66,9 @@ await import("./src/main");
 
 ## 存储与部署
 
-- 在「设置 → 存储设置」启用存储提供者后，新增素材文件统一写入提供者。仍需资源 ID 的可选宿主工具使用既有 `/resources/import` 按提供者 URL 登记输入，画布素材继续引用对象存储。
-- 默认 `resourceStorage: "browser"`：媒体在 IndexedDB，基础画布无需服务端。工具服务不能直接读取浏览器 Blob，需要服务处理的输入需登记为资源。
-- 可选 `service`：媒体由资源 API 持久化，服务端生成和助手能够引用资源 ID；IndexedDB 用于缓存和草稿。
-- “本地工作区”继续使用上游单工作区合同，不是按协议或地址猜测桌面模式。
+- 在「设置 → 存储设置」配置存储提供者后即可上传。需要资源 ID 的可选宿主工具使用 `/resources/import` 按提供者 URL 登记输入，画布素材使用同一个对象地址。
+- IndexedDB 用于浏览器草稿、缓存和配置。画布保存状态由 `/canvas-sync` 的写入结果确认。
 - 推荐同源 API。跨域服务必须正确配置 Cookie、CORS、媒体和 SSE；前端不会把 API Token 拼入 URL。
 - 生产前端路由需要 SPA fallback，但 `/api` 不得回退成 HTML。文本 SSE 需要关闭该路径的代理缓冲；不要对全部 API 统一配置长超时。
-- 未提供工具服务时，基础画布正常启动；工具功能显示未配置服务，不能把本地保存标记成服务端已保存。
+- 未提供工具服务时，画布使用 MySQL 正常启动，需要单独部署的工具显示服务未配置。
 - 原画布中的可选 Framefield 本地运行时客户端继续保留，单独由 `VITE_FRAMEFIELD_LOCAL_RUNTIME_ENDPOINT` 配置，默认 `http://127.0.0.1:17371`。它是独立服务协议，并非被移除的 Wails 桥；需要该能力时仍须部署对应服务。

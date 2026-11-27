@@ -52,7 +52,6 @@ type CanvasTopBarProps = {
     projectContext?: CanvasContextSummary & { projectId: string; projectName: string };
     onEnterFocusMode: () => void;
     shortDramaGuide?: { progress: CanvasShortDramaProgress; collapsed: boolean; onToggle: () => void };
-    localOnly?: boolean;
     libtvChrome?: boolean;
     readOnly?: boolean;
     onDuplicateProject?: () => void | Promise<void>;
@@ -98,7 +97,6 @@ export function CanvasTopBar({
     projectContext,
     onEnterFocusMode,
     shortDramaGuide,
-    localOnly = false,
     libtvChrome = false,
     readOnly = false,
     onDuplicateProject,

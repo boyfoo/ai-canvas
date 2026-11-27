@@ -1,29 +1,26 @@
-import { assetResourceId, canvasNodeResourceId, canvasNodeToAsset, declaredCanvasNodeAssetCategory, findCanvasNodeAsset, type CanvasAssetSource } from "@/lib/canvas/canvas-node-asset";
+import { canvasNodeToAsset, declaredCanvasNodeAssetCategory, findCanvasNodeAsset, type CanvasAssetSource } from "@/lib/canvas/canvas-node-asset";
 import { canvasVideoAssetPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { readImageMeta } from "@/lib/image-utils";
 import { parseAssetRecord } from "@/lib/asset-record";
 import { parseBackendGenerationResult, type BackendGenerationResult } from "@/services/api/generation-task";
-import { ApiError, http } from "@/services/api/request";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { ApiError } from "@/services/api/request";
 import { getWorkspaceAsset } from "@/services/api/workspace-data";
 import { materializeBrowserGenerationResult } from "@/services/browser-generation-result";
 import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import type { GenerationTask, GenerationTaskOutput } from "@/services/api/task-center";
-import { getMediaBlob, resolveMediaUrl, setMediaBlob } from "@/services/file-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
 import { createGenerationTaskMaterializer, createIdempotentMaterializeOutput, materializeEffectKey, type MaterializeGenerationTaskOutput } from "@/services/generation-task-materializer";
 import { withGenerationArtifactCommitLock } from "@/services/generation-asset-repository";
-import { uploadGeneratedAssetToConfiguredSources } from "@/services/external-asset-sources";
-import { getImageBlob, resolveImageUrl, setImageBlob } from "@/services/image-storage";
-import { generationArtifactStorageKey, loadOrStoreGenerationArtifact, storeGenerationArtifactWithProvider } from "@/services/generation-artifact-sink";
+import { resolveImageUrl } from "@/services/image-storage";
+import { storeGenerationArtifactWithProvider } from "@/services/generation-artifact-sink";
 import { createProviderNeutralGenerationTaskEffectStore } from "@/services/provider-neutral-generation-effects";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { runGenerationConsumer } from "@/services/generation-consumer-lifecycle";
 import { flushAssetStorePersistence, useAssetStore, type Asset, type AssetCategory, type NewAsset } from "@/stores/use-asset-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { persistWorkspaceAssetLink } from "@/services/workspace-asset-repository";
-import { usesBrowserLocalResourceStore, workspaceAssetHasCanonicalMediaPersist, workspaceAssetMediaStorageKey } from "@/services/workspace-resource-storage";
-import { getActiveStorageProvider, isStorageProviderKey, type StorageProvider } from "@/services/storage-provider";
+import { workspaceAssetHasCanonicalMediaPersist, workspaceAssetMediaStorageKey } from "@/services/workspace-resource-storage";
+import { getActiveStorageProvider, isStorageProviderKey, storageProviderForUpload, type StorageProvider } from "@/services/storage-provider";
 import { bindBackendConversationMessageResult, type BindBackendConversationMessageRuntime } from "@/services/conversation-generation-consumer";
 import type { StoredCreationConversation } from "@/services/creation-conversation-store";
 
@@ -48,42 +45,6 @@ export type CanvasNodeAssetResult = {
     linkedToProject: boolean;
     confirmed: boolean;
 };
-
-type MaterializedLocalAssetDependencies = {
-    localWorkspace: () => boolean;
-    putAsset: (id: string, asset: Asset) => Promise<void>;
-};
-
-const defaultMaterializedLocalAssetDependencies: MaterializedLocalAssetDependencies = {
-    localWorkspace: isLocalWorkspaceMode,
-    putAsset: async (id, asset) => {
-        await http.put(`/assets/${encodeURIComponent(id)}`, { asset });
-    },
-};
-
-/** Register a generated Resource-backed asset before a canvas snapshot can reference it. */
-export async function registerMaterializedLocalAsset(
-    asset: Asset,
-    dependencies: MaterializedLocalAssetDependencies = defaultMaterializedLocalAssetDependencies,
-) {
-    if (!dependencies.localWorkspace()) return;
-    const storageKey = "storageKey" in asset.data ? asset.data.storageKey : undefined;
-    if (!storageKey || !resourceIdFromStorageKey(storageKey)) return;
-    await dependencies.putAsset(asset.id, asset);
-}
-
-export async function registerMaterializedTaskAssets(
-    task: Pick<GenerationTask, "outputs">,
-    assets: Asset[],
-    register: (asset: Asset) => Promise<void> = registerMaterializedLocalAsset,
-) {
-    const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
-    for (const output of task.outputs || []) {
-        if (!output.materializedAssetId) continue;
-        const asset = assetsById.get(output.materializedAssetId);
-        if (asset) await register(asset);
-    }
-}
 
 const pendingAssetSyncs = new Map<string, Promise<CanvasNodeAssetResult>>();
 const DEFAULT_RATE_LIMIT_RETRY_MS = 60_000;
@@ -152,41 +113,20 @@ async function persistCanvasNodeAsset(options: EnsureCanvasNodeAssetOptions): Pr
         created = true;
     }
     if (!asset) throw new Error("素材写入本地失败");
-    const inferredResourceId = canvasNodeResourceId(options.node) || assetResourceId(asset);
-    const canonicalStorageKey = inferredResourceId ? `resource:${inferredResourceId}` : undefined;
-    const currentStorageKey = "storageKey" in asset.data ? asset.data.storageKey : undefined;
-    if (canonicalStorageKey && asset.kind !== "text" && asset.kind !== "entity" && (!resourceIdFromStorageKey(currentStorageKey) || asset.pendingRemoteUpload)) {
-        store.updateAsset(asset.id, {
-            ...(declaredCategory && asset.category !== declaredCategory ? { category: declaredCategory } : {}),
-            pendingRemoteUpload: false,
-            remoteUploadError: undefined,
-            data: { ...asset.data, storageKey: canonicalStorageKey } as Asset["data"],
-            metadata: { ...asset.metadata, resourceKey: canonicalStorageKey },
-        });
-        asset = useAssetStore.getState().assets.find((item) => item.id === asset?.id) || asset;
-    } else if (declaredCategory && asset.category !== declaredCategory) {
+    if (declaredCategory && asset.category !== declaredCategory) {
         store.updateAsset(asset.id, { category: declaredCategory });
         asset = useAssetStore.getState().assets.find((item) => item.id === asset?.id) || asset;
     }
-    const storageKey = "storageKey" in asset.data ? asset.data.storageKey : undefined;
     const confirmed = workspaceAssetHasCanonicalMediaPersist(asset);
     if (!confirmed) {
         await flushAssetStorePersistence();
         return { assetId: asset.id, created, linkedToProject: false, confirmed: false };
-    }
-    // Browser-local IndexedDB is the durable store, but a proxied Go canvas
-    // repository still requires an owned Asset for resource: keys. Desktop and
-    // hosted commits go through persistWorkspaceAssetLink's typed APIs instead.
-    if (usesBrowserLocalResourceStore() && isLocalWorkspaceMode() && storageKey && resourceIdFromStorageKey(storageKey)) {
-        await http.put(`/assets/${encodeURIComponent(asset.id)}`, { asset }, { signal: options.signal });
-        throwIfAborted(options.signal);
     }
     await persistWorkspaceAssetLink({
         asset,
         domainProjectId: options.domainProjectId,
         category: declaredCategory,
         folderId: options.folderId,
-        source: "canvas",
         signal: options.signal,
     });
     return { assetId: asset.id, created, linkedToProject: Boolean(options.domainProjectId), confirmed: true };
@@ -291,91 +231,25 @@ export async function hydrateBackendGeneratedOutputs(
     }
 }
 
-async function storedGenerationImage(result: NonNullable<BackendGenerationResult["images"]>[number], effectKey: string, scope: string, provider: StorageProvider | null, signal?: AbortSignal) {
+async function storedGenerationImage(result: NonNullable<BackendGenerationResult["images"]>[number], effectKey: string, scope: string, provider: StorageProvider, signal?: AbortSignal) {
     throwIfAborted(signal);
-    if (provider) {
-        const source = { url: result.url || result.dataUrl, storageKey: result.storageKey, mimeType: result.mimeType || "image/png" };
-        const stored = await storeGenerationArtifactWithProvider({ source, mediaType: "image", effectKey, scope, provider, signal });
-        const meta = result.width && result.height ? undefined : await readImageMeta(stored.url, signal);
-        throwIfAborted(signal);
-        return { ...stored, width: result.width || meta?.width || 1024, height: result.height || meta?.height || 1024 };
-    }
-    if (result.storageKey) {
-        const url = await resolveImageUrl(result.storageKey, result.dataUrl);
-        if (!url) throw new Error("图片结果资源不可用");
-        const meta = result.width && result.height ? undefined : await readImageMeta(url, signal);
-        throwIfAborted(signal);
-        return {
-            url,
-            storageKey: result.storageKey,
-            width: result.width || meta?.width || 1024,
-            height: result.height || meta?.height || 1024,
-            bytes: result.bytes || 0,
-            mimeType: result.mimeType || "image/png",
-        };
-    }
-    const storageKey = generationArtifactStorageKey(effectKey, "image", scope);
-    const blob = await loadOrStoreGenerationArtifact({
-        effectKey: storageKey,
-        read: (key) => getImageBlob(key),
-        materialize: async () => (await fetch(result.dataUrl, { signal })).blob(),
-        write: async (key, artifact) => {
-            await setImageBlob(key, artifact);
-        },
-    });
+    const source = { url: result.url || result.dataUrl, storageKey: result.storageKey, mimeType: result.mimeType || "image/png" };
+    const stored = await storeGenerationArtifactWithProvider({ source, mediaType: "image", effectKey, scope, provider, signal });
+    const meta = result.width && result.height ? undefined : await readImageMeta(stored.url, signal);
     throwIfAborted(signal);
-    const url = await resolveImageUrl(storageKey);
-    throwIfAborted(signal);
-    if (!url) throw new Error("图片结果资源不可用");
-    const meta = result.width && result.height ? undefined : await readImageMeta(url, signal);
-    throwIfAborted(signal);
-    return {
-        url,
-        storageKey,
-        width: result.width || meta?.width || 1024,
-        height: result.height || meta?.height || 1024,
-        bytes: result.bytes || blob.size,
-        mimeType: result.mimeType || blob.type || "image/png",
-    };
+    return { ...stored, width: result.width || meta?.width || 1024, height: result.height || meta?.height || 1024 };
 }
 
-async function storedGenerationMedia(result: { dataUrl: string; url?: string; storageKey?: string; width?: number; height?: number; durationMs?: number; bytes?: number; mimeType?: string }, effectKey: string, mediaType: "video" | "audio", scope: string, provider: StorageProvider | null, signal?: AbortSignal) {
+async function storedGenerationMedia(result: { dataUrl: string; url?: string; storageKey?: string; width?: number; height?: number; durationMs?: number; bytes?: number; mimeType?: string }, effectKey: string, mediaType: "video" | "audio", scope: string, provider: StorageProvider, signal?: AbortSignal) {
     throwIfAborted(signal);
     const mimeType = result.mimeType || (mediaType === "video" ? "video/mp4" : "audio/mpeg");
     const metadata = { width: result.width, height: result.height, durationMs: result.durationMs };
-    const dataUrl = result.url || result.dataUrl;
-    if (provider) {
-        const source = { url: dataUrl, storageKey: result.storageKey, mimeType };
-        const stored = await storeGenerationArtifactWithProvider({ source, mediaType, effectKey, scope, provider, signal });
-        return { ...metadata, ...stored };
-    }
-    if (result.storageKey) {
-        const url = await resolveMediaUrl(result.storageKey, dataUrl);
-        return { ...metadata, url, storageKey: result.storageKey, bytes: result.bytes || 0, mimeType };
-    }
-    const storageKey = generationArtifactStorageKey(effectKey, mediaType, scope);
-    const blob = await loadOrStoreGenerationArtifact({
-        effectKey: storageKey,
-        read: (key) => getMediaBlob(key),
-        materialize: async () => (await fetch(dataUrl, { signal })).blob(),
-        write: async (key, artifact) => {
-            await setMediaBlob(key, artifact);
-        },
-    });
-    throwIfAborted(signal);
-    const url = await resolveMediaUrl(storageKey);
-    throwIfAborted(signal);
-    if (!url) throw new Error(`${mediaType === "video" ? "视频" : "音频"}结果资源不可用`);
-    return {
-        ...metadata,
-        url,
-        storageKey,
-        bytes: result.bytes || blob.size,
-        mimeType,
-    };
+    const source = { url: result.url || result.dataUrl, storageKey: result.storageKey, mimeType };
+    const stored = await storeGenerationArtifactWithProvider({ source, mediaType, effectKey, scope, provider, signal });
+    return { ...metadata, ...stored };
 }
 
-async function generationOutputAsset(input: Parameters<MaterializeGenerationTaskOutput>[0], scope: string, provider: StorageProvider | null): Promise<NewAsset> {
+async function generationOutputAsset(input: Parameters<MaterializeGenerationTaskOutput>[0], scope: string, provider: StorageProvider): Promise<NewAsset> {
     throwIfAborted(input.signal);
     const result = generationTaskResult(input.task);
     const metadata = {
@@ -461,7 +335,7 @@ async function generationOutputAsset(input: Parameters<MaterializeGenerationTask
 const materializeGenerationOutput: MaterializeGenerationTaskOutput = createIdempotentMaterializeOutput({
     async insertOrReturnAsset(input) {
         const scope = getActiveUserScope();
-        const provider = getActiveStorageProvider();
+        const provider = storageProviderForUpload();
         const assetId = await withGenerationArtifactCommitLock(
             scope,
             async () => {
@@ -475,22 +349,11 @@ const materializeGenerationOutput: MaterializeGenerationTaskOutput = createIdemp
             },
             { requireCrossRealmLock: true },
         );
-        const storedAsset = useAssetStore.getState().assets.find((candidate) => candidate.id === assetId);
-        if (storedAsset) {
-            const syncResult = await uploadGeneratedAssetToConfiguredSources(storedAsset, input.signal);
-            throwIfAborted(input.signal);
-            if (syncResult.records.length) {
-                const currentAsset = useAssetStore.getState().assets.find((candidate) => candidate.id === assetId) || storedAsset;
-                useAssetStore.getState().updateAsset(assetId, {
-                    metadata: { ...currentAsset.metadata, externalSync: syncResult.records },
-                });
-            }
-        }
         return assetId;
     },
 });
 
-/** 本地画布使用配置的存储时，从后端已交付的素材读取原文件，再绑定到本地持久素材。 */
+/** 将宿主交付的生成文件写入工作区存储，再将文件绑定到画布。 */
 export async function materializeStorageProviderGenerationOutput(task: GenerationTask, outputIndex: number, provider: StorageProvider, signal?: AbortSignal): Promise<GenerationTaskOutput> {
     const scope = getActiveUserScope();
     const effectKey = `${materializeEffectKey(task.id, outputIndex)}:storage-provider`;
@@ -546,28 +409,16 @@ function generationTaskMaterializer(task: GenerationTask) {
 }
 
 export async function materializeGenerationTaskAssets(task: GenerationTask, signal?: AbortSignal): Promise<GenerationTask> {
-    const provider = getActiveStorageProvider();
-    if (provider && isBrowserGenerationTask(task.id)) {
-        return materializeBrowserGenerationResult({ taskId: task.id, canvasId: task.projectId, signal });
+    if (task.status !== "succeeded") return task;
+    if (isBrowserGenerationTask(task.id)) return materializeBrowserGenerationResult({ taskId: task.id, canvasId: task.projectId, signal });
+    const projected = hasBackendDeliveredGenerationOutputs(task) ? task : projectGenerationTaskResult(task);
+    if (!projected.outputs?.length) return projected;
+    const provider = storageProviderForUpload();
+    const outputs: GenerationTaskOutput[] = [];
+    for (const output of projected.outputs) {
+        outputs.push(await materializeStorageProviderGenerationOutput(projected, output.outputIndex, provider, signal));
     }
-    const backendDelivered = hasBackendDeliveredGenerationOutputs(task);
-    if (provider && task.status === "succeeded") {
-        const projected = backendDelivered ? task : projectGenerationTaskResult(task);
-        const outputs: GenerationTaskOutput[] = [];
-        for (const output of projected.outputs || []) {
-            outputs.push(await materializeStorageProviderGenerationOutput(projected, output.outputIndex, provider, signal));
-        }
-        return { ...projected, outputs };
-    }
-    if (backendDelivered) {
-        await hydrateBackendGeneratedOutputs(task, signal);
-        throwIfAborted(signal);
-        return task;
-    }
-    const materialized = await generationTaskMaterializer(task).materialize(projectGenerationTaskResult(task), signal);
-    await registerMaterializedTaskAssets(materialized, useAssetStore.getState().assets);
-    throwIfAborted(signal);
-    return materialized;
+    return { ...projected, outputs, resultState: "READY" };
 }
 
 export function attachGenerationTaskNode(task: GenerationTask, nodeId: string, outputIndex: number, consumer: Parameters<ReturnType<typeof generationTaskMaterializer>["attachNode"]>[3], signal?: AbortSignal) {
@@ -663,7 +514,6 @@ export async function consumeGenerationTaskMessage(
     if (!dependencies.managed) {
         return runGenerationConsumer(dependencies.signal, (signal) => consumeGenerationTaskMessage(task, messageId, consumer, { ...dependencies, signal, managed: true }));
     }
-    const provider = getActiveStorageProvider();
     const materialized = await (hasBackendDeliveredGenerationOutputs(task) ? materializeGenerationTaskAssets : (dependencies.materialize ?? materializeGenerationTaskAssets))(task, dependencies.signal);
     const conversationId = materialized.clientContext?.conversationId?.trim() || "";
     if (conversationId && materialized.status === "succeeded") {
@@ -677,7 +527,7 @@ export async function consumeGenerationTaskMessage(
                 runtime: dependencies.bindMessage,
             });
             const deliveredOutput = materialized.outputs?.find((output) => output.outputIndex === outputIndex);
-            const resultUrls = provider && deliveredOutput?.materializedAssetId && bound.receipt.bindingStatus !== "deleted"
+            const resultUrls = deliveredOutput?.materializedAssetId && bound.receipt.bindingStatus !== "deleted"
                 ? generationTaskMaterializedUrls({ ...materialized, outputs: [deliveredOutput] })
                 : bound.resultUrls;
             await consumer({

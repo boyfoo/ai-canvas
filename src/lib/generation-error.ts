@@ -1,4 +1,3 @@
-import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { moderationErrorCopy } from "./moderation-error";
 import { supportDiagnosticIdentity, type SupportDiagnosticContext } from "./support-diagnostics";
 
@@ -1163,9 +1162,6 @@ function confirmedReferencePreparation(classified: Classified) {
 
 function resourceStorageFailureMessage(value: string) {
     if (!value) return "";
-    if (isLocalRuntimeMode() && /(?:参考(?:图片|媒体)上传失败|OSS 上传失败|对象存储|腾讯云 COS|七牛云)/i.test(value)) {
-        return "本地参考素材保存失败，请检查本地资源目录后重试。";
-    }
     if (/\bUserDisable\b/i.test(value)) return "对象存储账号已停用，请检查或更换对象存储配置。";
     if (/(?:参考(?:图片|媒体)上传失败|OSS 上传失败|对象存储|腾讯云 COS|七牛云)/i.test(value)) {
         return "参考素材上传到对象存储失败，请检查对象存储配置后重试。";

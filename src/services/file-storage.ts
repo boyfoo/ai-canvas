@@ -3,16 +3,12 @@ import { nanoid } from "nanoid";
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { mediaMimeTypeFromName } from "@/lib/media-metadata";
 import { captureVideoPoster, detectVideoAudioTrackFromBlob } from "@/lib/video-poster";
-import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
-import { apiBaseURL } from "@/services/api/request";
+import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
 import { uploadImage, type MediaUploadOptions, type UploadedImage } from "@/services/image-storage";
 import { createChannelTransport } from "@/services/api/channel-transport";
 import { useConfigStore } from "@/stores/use-config-store";
-import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
-import { cleanupLocalMedia, deleteLocalMedia, getLocalMediaBlob, resolveLocalMediaUrl, saveLocalMedia, setLocalMediaBlob } from "@/services/local-media-repository";
-import { getActiveStorageProvider, getStorageProviderBlob, isStorageProviderKey, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
-import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
-import { startOperation } from "@/stores/use-operation-progress";
+import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl } from "@/services/resource-blob-cache";
+import { getStorageProviderBlob, isStorageProviderKey, storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 
 export type UploadedFile = {
     url: string;
@@ -24,32 +20,23 @@ export type UploadedFile = {
     durationMs?: number;
     hasAudio?: boolean;
     preview?: UploadedImage;
-    /**
-     * true 表示本地 Go 资源服务暂时不可用、文件当前只存在于本机 IndexedDB。
-     * 在那之前 `url` 是页面级 objectURL，刷新后需要从本地缓存恢复。
-     */
-    pendingRemoteUpload?: boolean;
-    /** 直传失败原因，仅在 pendingRemoteUpload 为 true 时有值。 */
-    remoteUploadError?: string;
 };
 
 export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?: (uploadedBytes: number, totalBytes: number) => void, options: MediaUploadOptions = {}): Promise<UploadedFile> {
-    const provider = options.provider === undefined ? getActiveStorageProvider() : options.provider;
     options.signal?.throwIfAborted();
-    // 直传和失败后的本地同步必须复用同一上传身份，避免响应丢失后创建第二个对象。
+    const provider = storageProviderForUpload(options.provider);
     const storageKey = `${prefix}:${getActiveUserScope()}:${nanoid()}`;
     const filename = input instanceof File ? input.name : undefined;
     const inferredMime = filename && (!input.type || input.type === "application/octet-stream") ? mediaMimeTypeFromName(filename) : "";
     const blob = inferredMime ? input.slice(0, input.size, inferredMime) : input;
     const isVideo = prefix === "video" || blob.type.startsWith("video/");
     const previewUrl = URL.createObjectURL(blob);
-    let retainPreviewUrl = false;
 
     try {
         let captured: Awaited<ReturnType<typeof captureVideoPoster>> | undefined;
         if (isVideo) {
             try {
-                captured = await captureVideoPoster(previewUrl);
+                captured = await captureVideoPoster(previewUrl, { signal: options.signal });
             } catch (error) {
                 // 封面和轨道信息属于展示增强：失败不阻断原文件上传，但必须留下可诊断信号。
                 console.warn("读取视频封面与媒体信息失败，继续上传原文件", { mimeType: blob.type, bytes: blob.size, error });
@@ -93,83 +80,18 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
         }
 
         options.signal?.throwIfAborted();
-        if (provider) {
-            const kind = prefix === "video" || prefix === "audio" ? prefix : undefined;
-            const stored = await storeProviderFile(blob, { kind, key: storageKey, filename, onProgress, provider, signal: options.signal });
-            return { ...stored, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta, preview: poster };
-        }
-
-        if (usesBrowserLocalResourceStore()) {
-            const progress = startOperation(input instanceof File ? input.name : "保存媒体文件", { totalBytes: blob.size, detail: "正在保存媒体文件到本机" });
-            try { await saveLocalMedia(storageKey, blob, previewUrl); progress.done("媒体文件已保存到本机"); }
-            catch (error) { progress.fail("媒体保存未完成，请检查本机存储空间"); throw error; }
-            retainPreviewUrl = true;
-            return { url: previewUrl, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta, preview: poster };
-        }
-
-        let remoteUploadError = "";
-        // The native desktop Go resource service is the canonical local store.
-        // Browser local mode keeps IndexedDB as its offline/development store.
-        try {
-            const kind = isVideo ? "video" : prefix === "audio" || blob.type.startsWith("audio/") ? "audio" : "file";
-            const resource = await uploadResourceFile(blob, kind, { ...meta, fileName: filename, idempotencyKey: storageKey }, onProgress);
-            try {
-                await primeResourceBlobCache(resourceStorageKey(resource.id), blob);
-            } catch (error) {
-                // 缓存只影响后续读取性能，服务端资源已经成功落盘，不得把缓存失败误报为上传失败。
-                console.warn("预热媒体缓存失败，服务端资源已保存", { resourceId: resource.id, error });
-            }
-            return {
-                url: resource.publicUrl || resourceFileUrl(resource.id),
-                storageKey: resourceStorageKey(resource.id),
-                bytes: resource.size || blob.size,
-                mimeType: resource.mimeType || blob.type || "application/octet-stream",
-                width: resource.width || meta.width,
-                height: resource.height || meta.height,
-                durationMs: resource.durationMs || meta.durationMs,
-                hasAudio: meta.hasAudio,
-                preview: poster,
-            };
-        } catch (error) {
-            // 与图片上传同一套判定：永久性失败必须当场暴露，不能混进“稍后自动同步”。
-            if (error instanceof ResourceUploadError && error.permanent) throw error;
-            remoteUploadError = error instanceof Error ? error.message : "媒体直传失败";
-        }
-
-        // 本地资源服务暂时不可用时退回浏览器本地缓存，保持当前编辑可用。
-        await saveLocalMedia(storageKey, blob, previewUrl);
-        retainPreviewUrl = true;
-        return {
-            url: previewUrl,
-            storageKey,
-            bytes: blob.size,
-            mimeType: blob.type || "application/octet-stream",
-            ...meta,
-            preview: poster,
-            pendingRemoteUpload: true,
-            remoteUploadError,
-        };
+        const kind = prefix === "video" || prefix === "audio" ? prefix : undefined;
+        const stored = await storeProviderFile(blob, { kind, key: storageKey, filename, onProgress, provider, signal: options.signal });
+        return { ...stored, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta, preview: poster };
     } finally {
-        // 只有本地降级结果需要把 objectURL 留给页面；成功上传和所有异常路径都及时释放。
-        if (!retainPreviewUrl) URL.revokeObjectURL(previewUrl);
+        URL.revokeObjectURL(previewUrl);
     }
 }
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
     const providerUrl = storageProviderURL(storageKey);
     if (providerUrl) return providerUrl;
-    // Older canvas snapshots stored resource paths without the `/api` prefix.
-    // In desktop mode those paths are interpreted by Wails as asset-server
-    // paths and return its plain-text 404 page. Normalize them before handing
-    // the URL to a native media element.
-    if (!storageKey) {
-        const legacyResource = fallback.match(/^\/resources\/([^/?#]+)\/file(?:[?#].*)?$/u);
-        if (legacyResource) {
-            const suffix = fallback.slice(legacyResource[0].indexOf("/file") + "/file".length);
-            return `${String(apiBaseURL).replace(/\/+$/u, "")}/resources/${encodeURIComponent(legacyResource[1])}/file${suffix}`;
-        }
-        return await materializeExternalMedia(fallback);
-    }
+    if (!storageKey) return materializeExternalMedia(fallback);
     const resourceId = resourceIdFromStorageKey(storageKey);
     if (resourceId) {
         const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
@@ -180,13 +102,13 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
         const hydrated = await cacheResourceObjectUrl(storageKey).catch(() => "");
         return hydrated || resourceFileUrl(resourceId);
     }
-    return resolveLocalMediaUrl(storageKey, fallback);
+    return fallback;
 }
 
 // MCP-created generation nodes may contain a provider URL instead of a local
 // resource key. Native media elements cannot attach the provider Bearer token,
 // so materialize that URL once through the configured channel and play the
-// resulting local/blob resource. This also makes old canvases self-healing.
+// resulting in-memory preview Blob.
 const externalMediaInflight = new Map<string, Promise<string>>();
 const externalPreviewUrls = new Map<string, string>();
 onStorageNamespaceChange(() => {
@@ -197,8 +119,7 @@ onStorageNamespaceChange(() => {
 async function materializeExternalMedia(url: string) {
     if (!/^https?:\/\//i.test(url) || !/enterprise\.beefapi\.com/i.test(url)) return url;
     const scope = getActiveUserScope();
-    const provider = getActiveStorageProvider();
-    const identity = JSON.stringify([scope, url, Boolean(provider)]);
+    const identity = JSON.stringify([scope, url]);
     const preview = externalPreviewUrls.get(identity);
     if (preview) return preview;
     const existing = externalMediaInflight.get(identity);
@@ -224,26 +145,10 @@ async function materializeExternalMedia(url: string) {
             },
             "video",
         ).getBlob(url);
-        if (scope !== getActiveUserScope() || provider !== getActiveStorageProvider()) throw new DOMException("工作区或存储配置已切换", "AbortError");
-        if (provider) {
-            // 播放旧外链只读。生成结果的正式绑定会独立写入存储提供者。
-            const objectUrl = URL.createObjectURL(blob);
-            externalPreviewUrls.set(identity, objectUrl);
-            return objectUrl;
-        }
-        const key = `external-video:${scope}:${nanoid()}`;
-        if (usesBrowserLocalResourceStore()) {
-            const objectUrl = URL.createObjectURL(blob);
-            await saveLocalMedia(key, blob, objectUrl);
-            return objectUrl;
-        }
-        const resource = await uploadResourceFile(blob, "video", { fileName: "generated-video.mp4", idempotencyKey: key });
-        const storageKey = resourceStorageKey(resource.id);
-        try {
-            await primeResourceBlobCache(storageKey, blob);
-        } catch (error) {
-        }
-        return (await getCachedResourceObjectUrl(storageKey).catch(() => "")) || resourceFileUrl(resource.id);
+        if (scope !== getActiveUserScope()) throw new DOMException("账号已切换", "AbortError");
+        const objectUrl = URL.createObjectURL(blob);
+        externalPreviewUrls.set(identity, objectUrl);
+        return objectUrl;
     })();
     externalMediaInflight.set(identity, pending);
     try {
@@ -255,31 +160,7 @@ async function materializeExternalMedia(url: string) {
 
 export async function getMediaBlob(storageKey: string) {
     if (isStorageProviderKey(storageKey)) return getStorageProviderBlob(storageKey);
-    if (resourceIdFromStorageKey(storageKey)) return getCachedResourceBlob(storageKey);
-    return getLocalMediaBlob(storageKey);
-}
-
-export async function setMediaBlob(storageKey: string, blob: Blob) {
-    if (isStorageProviderKey(storageKey)) throw new Error("请将文件重新导入当前存储提供者");
-    if (resourceIdFromStorageKey(storageKey)) return primeResourceBlobCache(storageKey, blob);
-    return setLocalMediaBlob(storageKey, blob);
-}
-
-export async function deleteStoredMedia(keys: Iterable<string>) {
-    await deleteLocalMedia(Array.from(keys).filter((key) => !resourceIdFromStorageKey(key) && !isStorageProviderKey(key)));
-}
-
-export async function cleanupUnusedMedia(usedData: unknown, scope = getActiveUserScope()) {
-    const usedKeys = collectMediaStorageKeys(usedData);
-    const currentScope = scope;
-    await cleanupLocalMedia(usedKeys, currentScope);
-}
-
-export function collectMediaStorageKeys(value: unknown, keys = new Set<string>()) {
-    if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && (value.storageKey.includes(":") || resourceIdFromStorageKey(value.storageKey))) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectMediaStorageKeys(child, keys)) : collectMediaStorageKeys(item, keys)));
-    return keys;
+    return resourceIdFromStorageKey(storageKey) ? getCachedResourceBlob(storageKey) : null;
 }
 
 function readAudioMeta(url: string) {

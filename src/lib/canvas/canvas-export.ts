@@ -1,26 +1,16 @@
 import { confinedArchivePath, createZip, readZip } from "@/lib/zip";
 import { saveOwnedOrBrowserBlob, type OwnedMediaSaveResult } from "@/services/browser-media-save";
-import { getMediaBlob } from "@/services/file-storage";
-import { getImageBlob } from "@/services/image-storage";
 import type { CanvasExportAsset, CanvasExportFile, CanvasProjectExportItem } from "@/types/canvas-export";
 import type { CanvasFolder, CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { loadCanvasDrawing, loadCanvasDrawingPreview, loadCanvasDrawingRender } from "@/lib/canvas/canvas-drawing-storage";
 import type { CanvasDrawingExport } from "@/types/canvas-export";
-import { normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { archiveFileExtension, assertUniqueArchiveNames, ExportIntegrityError, type MissingExportFile } from "@/lib/export-integrity";
-import { http } from "@/services/api/request";
 import { startOperation } from "@/stores/use-operation-progress";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { storageProviderURL } from "@/services/storage-provider";
-
-export const ARCHIVE_STORAGE_KEY_PATTERN = /^(image|video|audio|file|resource|model|video-reference|audio-reference):/;
+import { getStorageProviderBlob, storageProviderURL } from "@/services/storage-provider";
 
 export function isArchiveStorageKey(value: string) {
-    const key = value.trim();
-    if (!key || key.startsWith("data:") || key.startsWith("blob:")) return false;
-    return ARCHIVE_STORAGE_KEY_PATTERN.test(key) || Boolean(storageProviderURL(key));
+    return Boolean(storageProviderURL(value));
 }
 
 export type CanvasExportProgress = { phase: "loading" | "media" | "drawings" | "packing" | "saving"; completed?: number; total?: number };
@@ -58,8 +48,9 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
     let completed = 0;
     const total = projects.reduce((count, project) => count + collectStorageKeys(project).length, 0);
     progress({ phase: "media", completed, total });
-    const zipFiles: { name: string; data: BlobPart; resourceId?: string }[] = [];
+    const zipFiles: { name: string; data: BlobPart }[] = [];
     const missingFiles: MissingExportFile[] = [];
+    const knownFolders = new Set(options.folders?.map(({ id }) => id));
     const exportedProjects = await Promise.all(
         projects.map(async (project) => {
             const files: CanvasExportAsset[] = [];
@@ -67,7 +58,7 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
                 collectStorageKeys(project).map(async (storageKey) => {
                     let blob: Blob | null | undefined;
                     try {
-                        blob = await step(storageKey.startsWith("image:") ? getImageBlob(storageKey) : getMediaBlob(storageKey));
+                        blob = await step(getStorageProviderBlob(storageKey, options.signal));
                         check();
                     } catch (error) {
                         check();
@@ -80,9 +71,9 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
                         missingFiles.push({ owner: project.title || project.id, reference: storageKey });
                         return;
                     }
-                    const path = `projects/${encodeURIComponent(project.id)}/files/${encodeURIComponent(storageKey)}.${archiveFileExtension(blob.type, storageKey.startsWith("image:") ? "png" : "bin")}`;
+                    const path = `projects/${encodeURIComponent(project.id)}/files/${encodeURIComponent(storageKey)}.${archiveFileExtension(blob.type, "bin")}`;
                     files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
-                    zipFiles.push({ name: path, data: blob, resourceId: resourceIdFromStorageKey(storageKey) || undefined });
+                    zipFiles.push({ name: path, data: blob });
                 }),
             );
             check();
@@ -115,26 +106,24 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
                 } satisfies CanvasDrawingExport;
             }))).filter((item): item is CanvasDrawingExport => item !== null);
             drawingDocuments.forEach((document) => zipFiles.push({ name: `projects/${project.id}/drawings/${safeFileName(document.drawingId)}.json`, data: JSON.stringify(document) }));
-            return { project: isLocalWorkspaceMode() ? normalizeLocalCanvasProject(project) : project, files, drawingDocuments };
+            const folderId = project.folderId && knownFolders.has(project.folderId) ? project.folderId : undefined;
+            return { project: { ...project, folderId }, files, drawingDocuments: options.includeLocalDrawings === false ? undefined : drawingDocuments };
         }),
     );
 
-    const projectFolderIds = new Set(projects.map((project) => project.folderId).filter((id): id is string => Boolean(id)));
+    const projectFolderIds = new Set(exportedProjects.map(({ project }) => project.folderId));
     const folders: CanvasExportFile["folders"] = [];
     for (const folder of options.folders?.filter((item) => projectFolderIds.has(item.id)) || []) {
         let cover: Blob | undefined;
-        if (folder.coverResourceId) {
-            const response = await http.raw<Blob>({ method: "GET", url: `/resources/${encodeURIComponent(folder.coverResourceId)}/file?proxy=1`, responseType: "blob", signal: options.signal });
-            cover = response.data;
-        } else if (folder.coverDataUrl) {
+        if (folder.coverDataUrl) {
             const response = await fetch(folder.coverDataUrl, { signal: options.signal });
             if (!response.ok) throw new ExportIntegrityError([{ owner: folder.name, reference: "文件夹封面" }]);
             cover = await step(response.blob());
         }
         if (cover && !cover.size) throw new ExportIntegrityError([{ owner: folder.name, reference: "文件夹封面" }]);
         const coverPath = cover ? `folders/${encodeURIComponent(folder.id)}/cover.${archiveFileExtension(cover.type, "png")}` : undefined;
-        if (cover && coverPath) zipFiles.push({ name: coverPath, data: cover, resourceId: folder.coverResourceId });
-        folders.push({ ...folder, coverResourceId: undefined, coverDataUrl: undefined, coverPath, coverMimeType: cover?.type || undefined });
+        if (cover && coverPath) zipFiles.push({ name: coverPath, data: cover });
+        folders.push({ ...folder, coverDataUrl: undefined, coverPath, coverMimeType: cover?.type || undefined });
     }
     if (missingFiles.length) throw new ExportIntegrityError(missingFiles);
     assertUniqueArchiveNames(["projects.json", ...zipFiles.map((file) => file.name)]);
@@ -193,7 +182,7 @@ export async function openCanvasArchive(file: Blob): Promise<OpenCanvasArchive> 
 
 export function preflightCanvasArchive(data: CanvasExportFile, zip: Map<string, Blob>): void {
     if (!data || data.app !== "infinite-canvas") throw new Error("不是有效的画布备份");
-    if (data.version !== 3 && data.version !== 4) throw new Error("不支持的画布备份版本");
+    if (data.version !== 4) throw new Error("不支持的画布备份版本");
     if (!Array.isArray(data.projects)) throw new Error("projects.json 中缺少画布列表");
     if (data.folders !== undefined && !Array.isArray(data.folders)) throw new Error("备份中的文件夹列表无效");
     const folderIds = new Set<string>();
@@ -306,8 +295,10 @@ function preflightCanvasArchiveTimeline(timeline: NonNullable<CanvasProject["tim
 
 export function collectStorageKeys(value: unknown, keys = new Set<string>()) {
     if (!value || typeof value !== "object") return [...keys];
-    if ("storageKey" in value && typeof value.storageKey === "string" && isArchiveStorageKey(value.storageKey)) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectStorageKeys(child, keys)) : collectStorageKeys(item, keys)));
+    for (const [field, item] of Object.entries(value)) {
+        if ((field === "storageKey" || field.endsWith("StorageKey")) && typeof item === "string" && isArchiveStorageKey(item)) keys.add(item);
+        collectStorageKeys(item, keys);
+    }
     return [...keys];
 }
 

@@ -3,7 +3,7 @@ import type { CanvasDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
 
 export type CanvasExportFile = {
     app: "infinite-canvas";
-    version: 3 | 4;
+    version: 4;
     exportedAt: string;
     folders?: (CanvasFolder & { coverPath?: string; coverMimeType?: string })[];
     projects: CanvasProjectExportItem[];
@@ -16,8 +16,8 @@ export type CanvasProjectExportItem = {
 };
 
 export type CanvasDrawingExport = {
-    version: 1 | 2;
-    engine?: CanvasDrawingEngine;
+    version: 2;
+    engine: CanvasDrawingEngine;
     drawingId: string;
     previewPath?: string;
     snapshot: unknown;

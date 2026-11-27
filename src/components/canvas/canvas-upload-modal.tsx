@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { App, Button, Input, Upload, type UploadFile } from "antd";
+import { Alert, App, Button, Input, Upload, type UploadFile } from "antd";
 import { Select } from "@/components/ui/base/select";
 import { isReferenceHTTPSLink } from "@/lib/reference-media-url";
 import { AppModal } from "@/components/ui/product/app-modal";
@@ -8,6 +8,7 @@ import { FileImage, FileText, Film, Music2, UploadCloud, X } from "lucide-react"
 import { isAudioFile } from "@/lib/canvas/canvas-project-generation";
 
 import { CANVAS_UPLOAD_ACCEPT, isTextUploadFile, uploadNodeType } from "@/lib/canvas/canvas-file-upload";
+import { storageProviderForUpload } from "@/services/storage-provider";
 
 type CanvasUploadModalProps = {
     open: boolean;
@@ -20,13 +21,15 @@ export function CanvasUploadModal({ open, onClose, onUpload, onImportUrl }: Canv
     const { message } = App.useApp();
     const [fileList, setFileList] = useState<UploadFile[]>([]);
     const [uploading, setUploading] = useState(false);
+    const [uploadError, setUploadError] = useState("");
     const [url,setUrl] = useState("");
     const [kind,setKind] = useState<"image" | "video" | "audio">("image");
     const submitUrl = async () => {
         if(!isReferenceHTTPSLink(url)) return;
+        setUploadError("");
         setUploading(true);
         try { if(await onImportUrl(url.trim(),kind)) { setUrl(""); onClose(); } }
-        catch(error) { message.error(error instanceof Error ? error.message : "链接添加失败"); }
+        catch(error) { setUploadError(error instanceof Error ? error.message : "链接添加失败"); }
         finally { setUploading(false); }
     };
 
@@ -34,6 +37,7 @@ export function CanvasUploadModal({ open, onClose, onUpload, onImportUrl }: Canv
         if (!open) {
             setFileList([]);
             setUploading(false);
+            setUploadError("");
             setUrl("");
             setKind("image");
         }
@@ -42,6 +46,13 @@ export function CanvasUploadModal({ open, onClose, onUpload, onImportUrl }: Canv
     const submit = async () => {
         const files = fileList.flatMap((item) => item.originFileObj ? [item.originFileObj] : []);
         if (!files.length) return;
+        setUploadError("");
+        try {
+            storageProviderForUpload();
+        } catch (error) {
+            setUploadError(error instanceof Error ? error.message : "存储提供者不可用");
+            return;
+        }
         setUploading(true);
         try {
             const pendingUpload = onUpload(files);
@@ -140,8 +151,9 @@ export function CanvasUploadModal({ open, onClose, onUpload, onImportUrl }: Canv
                         <Input id="canvas-media-url" className="min-w-0 flex-1" value={url} onChange={event=>setUrl(event.target.value)} placeholder="https://…" disabled={uploading} autoComplete="off"/>
                         <Button onClick={()=>void submitUrl()} disabled={!isReferenceHTTPSLink(url)} loading={uploading}>添加链接</Button>
                     </div>
-                    <p className="text-xs leading-5 text-foreground/60">保留原始网址用于生成，请使用服务商可直接读取的 HTTPS 素材链接。</p>
+                    <p className="text-xs leading-5 text-foreground/60">导入后会保存到当前工作区的对象存储。</p>
                 </section>
+                {uploadError ? <Alert className="mx-4 mb-4" type="error" showIcon title={uploadError} /> : null}
                 <footer className="flex h-14 shrink-0 items-center justify-between border-t border-border px-4">
                     <span className="hidden text-[var(--fs-label)] text-foreground/45 sm:inline">文件将在确认后按顺序添加到画布</span>
                     <div className="ml-auto flex gap-2">

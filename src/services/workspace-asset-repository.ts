@@ -1,17 +1,16 @@
-import { linkProjectAsset, moveProjectAsset, updateProjectAssetCategory } from "@/services/api/projects";
 import { ApiError } from "@/services/api/request";
-import { deleteWorkspaceAssetRecord, putWorkspaceAsset } from "@/services/api/workspace-data";
+import { readAllCanvasSyncDrafts } from "@/services/canvas-sync-drafts";
+import { deleteCloudProviderFile, storageProviderURL } from "@/services/storage-provider";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { normalizeAssetCategory } from "@/lib/asset-category";
-import { usesBrowserLocalResourceStore, workspaceAssetHasCanonicalMediaPersist } from "@/services/workspace-resource-storage";
+import { workspaceAssetHasCanonicalMediaPersist, workspaceAssetMediaStorageKey } from "@/services/workspace-resource-storage";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import {
     ackAssetStoreDraft,
     flushAssetStorePersistence,
     hydrateAssetStoreDrafts,
     peekAssetStoreDraft,
     readAssetStoreDrafts,
-    recordAssetStoreDraft,
-    runAssetStoreProjection,
     useAssetStore,
     type Asset,
     type AssetCategory,
@@ -23,50 +22,14 @@ export type WorkspaceAssetLinkOptions = {
     domainProjectId?: string;
     category?: AssetCategory;
     folderId?: string;
-    source?: "uploaded" | "canvas";
     signal?: AbortSignal;
 };
 
-const assetCommitChains = new Map<string, Promise<unknown>>();
-
 export class WorkspaceAssetMediaPendingError extends Error {
     constructor() {
-        super("素材文件尚未保存到工作区，修改已保留在本机");
+        super("请先将素材上传到工作区的存储提供者");
         this.name = "WorkspaceAssetMediaPendingError";
     }
-}
-
-function assertAssetWriteReceipt(receipt: AssetWriteReceipt | undefined, id: string): asserts receipt is AssetWriteReceipt {
-    if (!receipt || receipt.id !== id) throw new Error("素材保存回执无效，修改已保留在本机");
-}
-
-function throwIfAborted(signal?: AbortSignal) {
-    if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
-}
-
-function isNotFoundAssetError(error: unknown) {
-    return error instanceof ApiError && (error.status === 404 || error.code === 404);
-}
-
-function assetCommitKey(userScope: string, assetId: string) {
-    return `${userScope}\0${assetId}`;
-}
-
-function enqueueAssetCommit<T>(userScope: string, assetId: string, job: () => Promise<T>): Promise<T> {
-    const key = assetCommitKey(userScope, assetId);
-    const previous = assetCommitChains.get(key) ?? Promise.resolve();
-    const run = previous.then(undefined, () => undefined).then(job);
-    assetCommitChains.set(key, run.then(() => undefined, () => undefined));
-    return run;
-}
-
-export function resetWorkspaceAssetCommitStateForTests() {
-    assetCommitChains.clear();
-}
-
-function linkedProjectIds(asset: Asset, domainProjectId?: string) {
-    const projectIds = Array.isArray(asset.metadata?.projectIds) ? asset.metadata.projectIds.filter((id): id is string => typeof id === "string") : [];
-    return domainProjectId ? [...new Set([...projectIds, domainProjectId])] : projectIds;
 }
 
 /** Keep later local edits. Only copy receipt fields the user has not changed since submit. */
@@ -100,177 +63,94 @@ export function mergeWorkspaceAssetReceipt(submitted: Asset, live: Asset, receip
     return patch;
 }
 
-function projectLinkedMetadata(live: Asset, domainProjectId: string | undefined) {
-    if (!domainProjectId) return live.metadata;
-    return { ...live.metadata, projectIds: linkedProjectIds(live, domainProjectId) };
+function assertAssetScope(scope: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (getActiveUserScope() !== scope) throw new DOMException("账号已切换", "AbortError");
 }
 
-function applyReceiptProjection(id: string, submitted: Asset, receipt: AssetWriteReceipt, domainProjectId?: string) {
-    const live = useAssetStore.getState().assets.find((item) => item.id === id);
-    if (!live) return false;
-    const patch = mergeWorkspaceAssetReceipt(submitted, live, receipt);
-    const metadata = projectLinkedMetadata(live, domainProjectId);
-    const metadataChanged = JSON.stringify(metadata ?? null) !== JSON.stringify(live.metadata ?? null);
-    if (!Object.keys(patch).length && !metadataChanged) return true;
-    runAssetStoreProjection(() => {
-        useAssetStore.getState().updateAsset(id, metadataChanged ? { ...patch, metadata } : patch);
-    });
-    return true;
-}
+export async function persistWorkspaceAssetLink({ asset, domainProjectId, category, folderId, signal }: WorkspaceAssetLinkOptions) {
+    const scope = getActiveUserScope();
+    signal?.throwIfAborted();
+    await hydrateAssetStoreDrafts(scope);
+    assertAssetScope(scope, signal);
 
-async function commitTrackedAssetDraft(id: string, signal?: AbortSignal) {
-    throwIfAborted(signal);
-    const draft = peekAssetStoreDraft(getActiveUserScope(), id);
-    if (!draft) return;
-    const submittedVersion = draft.version;
-    if (draft.kind === "delete") {
-        try {
-            await deleteWorkspaceAssetRecord(id, { signal });
-        } catch (error) {
-            if (!isNotFoundAssetError(error)) throw error;
-        }
-        throwIfAborted(signal);
-        ackAssetStoreDraft(id, submittedVersion);
-        const later = peekAssetStoreDraft(getActiveUserScope(), id);
-        if (later?.kind === "upsert") return;
-        if (useAssetStore.getState().assets.some((item) => item.id === id)) {
-            await runAssetStoreProjection(() => useAssetStore.getState().removeAsset(id));
-        }
-        return;
+    const store = useAssetStore.getState();
+    const live = store.assets.find((item) => item.id === asset.id);
+    if (!live) return;
+    if (!workspaceAssetHasCanonicalMediaPersist(live)) throw new WorkspaceAssetMediaPendingError();
+    if (domainProjectId || category !== undefined || folderId !== undefined) {
+        const projectIds = Array.isArray(live.metadata?.projectIds) ? live.metadata.projectIds.filter((id): id is string => typeof id === "string") : [];
+        store.updateAsset(live.id, {
+            ...(category !== undefined ? { category } : {}),
+            ...(folderId !== undefined ? { folderId: folderId || undefined } : {}),
+            ...(domainProjectId ? { metadata: { ...live.metadata, projectIds: [...new Set([...projectIds, domainProjectId])] } } : {}),
+        });
     }
-
-    const asset = useAssetStore.getState().assets.find((item) => item.id === id) ?? draft.asset;
-    if (!asset) return;
-    if (!workspaceAssetHasCanonicalMediaPersist(asset)) {
-        await flushAssetStorePersistence();
-        throw new WorkspaceAssetMediaPendingError();
-    }
-    const submitted = asset;
-    const saved = await putWorkspaceAsset(id, submitted, { signal });
-    throwIfAborted(signal);
-    assertAssetWriteReceipt(saved?.asset, id);
-    ackAssetStoreDraft(id, submittedVersion);
-    applyReceiptProjection(id, submitted, saved.asset);
-}
-
-/** Single boundary for local asset persistence and optional project linking. */
-export async function persistWorkspaceAssetLink({ asset, domainProjectId, category, folderId, source, signal }: WorkspaceAssetLinkOptions) {
-    throwIfAborted(signal);
-    await hydrateAssetStoreDrafts();
-    if (!workspaceAssetHasCanonicalMediaPersist(asset)) {
-        await flushAssetStorePersistence();
-        throw new WorkspaceAssetMediaPendingError();
-    }
-
-    if (usesBrowserLocalResourceStore()) {
-        if (domainProjectId) {
-            const projectIds = linkedProjectIds(asset, domainProjectId);
-            useAssetStore.getState().updateAsset(asset.id, { metadata: { ...asset.metadata, projectIds } });
-        }
-        const submittedVersion = peekAssetStoreDraft(getActiveUserScope(), asset.id)?.version;
-        await flushAssetStorePersistence();
-        if (submittedVersion) ackAssetStoreDraft(asset.id, submittedVersion);
-        return;
-    }
-
-    await enqueueAssetCommit(getActiveUserScope(), asset.id, async () => {
-        throwIfAborted(signal);
-        const live = useAssetStore.getState().assets.find((item) => item.id === asset.id) ?? peekAssetStoreDraft(getActiveUserScope(), asset.id)?.asset ?? asset;
-        const draft = peekAssetStoreDraft(getActiveUserScope(), live.id);
-        const submittedVersion = draft?.version;
-        if (draft?.kind === "delete") {
-            await commitTrackedAssetDraft(live.id, signal);
-            return;
-        }
-        const submitted = live;
-        const saved = await putWorkspaceAsset(live.id, submitted, { signal });
-        throwIfAborted(signal);
-        assertAssetWriteReceipt(saved?.asset, live.id);
-        if (submittedVersion) ackAssetStoreDraft(live.id, submittedVersion);
-        const afterPut = peekAssetStoreDraft(getActiveUserScope(), live.id);
-        if (afterPut?.kind === "delete") {
-            await commitTrackedAssetDraft(live.id, signal);
-            return;
-        }
-        if (!useAssetStore.getState().assets.some((item) => item.id === live.id)) return;
-
-        let receipt: AssetWriteReceipt = saved.asset;
-        if (domainProjectId) {
-            const { asset: linkedAsset } = await linkProjectAsset(
-                domainProjectId,
-                { assetId: live.id, category: normalizeAssetCategory(category || live.category), folderId, source },
-                signal,
-            );
-            throwIfAborted(signal);
-            let linked = category && linkedAsset.category !== category ? (await updateProjectAssetCategory(domainProjectId, live.id, category, signal)).asset : linkedAsset;
-            throwIfAborted(signal);
-            if (folderId !== undefined && (linked.folderId || "") !== folderId) linked = (await moveProjectAsset(domainProjectId, live.id, folderId, signal)).asset;
-            throwIfAborted(signal);
-            receipt = linked;
-        }
-        if (peekAssetStoreDraft(getActiveUserScope(), live.id)?.kind === "delete") {
-            await commitTrackedAssetDraft(live.id, signal);
-            return;
-        }
-        applyReceiptProjection(live.id, submitted, receipt, domainProjectId);
-    });
+    const submittedVersion = peekAssetStoreDraft(scope, asset.id)?.version;
+    await flushAssetStorePersistence();
+    assertAssetScope(scope);
+    if (submittedVersion) ackAssetStoreDraft(asset.id, submittedVersion);
 }
 
 export type DeleteWorkspaceAssetOptions = {
     expectedStatus?: "archived";
-    onDraftRecorded?: (version: number) => void;
+    removeProviderFile?: boolean;
 };
+
+function referencesFile(value: unknown, storageKey: string, publicUrl: string): boolean {
+    const pending = [value];
+    const original = new URL(publicUrl);
+    while (pending.length) {
+        const item = pending.pop();
+        if (typeof item === "string") {
+            if (item === storageKey || item === publicUrl) return true;
+            const target = /^https:/i.test(item) ? URL.parse(item) : null;
+            if (target?.origin === original.origin && target.pathname === original.pathname) return true;
+        } else if (item && typeof item === "object") {
+            for (const child of Object.values(item)) pending.push(child);
+        }
+    }
+    return false;
+}
 
 export async function deleteWorkspaceAsset(id: string, options?: DeleteWorkspaceAssetOptions) {
     const assetId = id.trim();
     if (!assetId) throw new Error("素材 ID 不能为空");
-    await hydrateAssetStoreDrafts();
+    const scope = getActiveUserScope();
+    await hydrateAssetStoreDrafts(scope);
+    assertAssetScope(scope);
 
-    if (usesBrowserLocalResourceStore()) {
-        if (options?.expectedStatus) {
-            const live = useAssetStore.getState().assets.find((item) => item.id === assetId);
-            if (live && live.status !== options.expectedStatus) {
-                throw new ApiError("素材已不在回收站，未删除", { status: 409, code: 409 });
-            }
-        }
-        await useAssetStore.getState().removeAsset(assetId);
-        await flushAssetStorePersistence();
-        const draft = peekAssetStoreDraft(getActiveUserScope(), assetId);
-        if (draft) ackAssetStoreDraft(assetId, draft.version);
-        return;
+    const { assets } = useAssetStore.getState();
+    const live = assets.find((item) => item.id === assetId);
+    if (options?.expectedStatus && live && live.status !== options.expectedStatus) {
+        throw new ApiError("素材已不在回收站，未删除", { status: 409, code: 409 });
     }
-
-    recordAssetStoreDraft(assetId, "delete");
-    const submittedVersion = peekAssetStoreDraft(getActiveUserScope(), assetId)?.version ?? 0;
-    options?.onDraftRecorded?.(submittedVersion);
-    await enqueueAssetCommit(getActiveUserScope(), assetId, async () => {
-        const current = peekAssetStoreDraft(getActiveUserScope(), assetId);
-        if (current && current.version !== submittedVersion && current.kind === "upsert") return;
-        try {
-            await deleteWorkspaceAssetRecord(assetId, { ...(options?.expectedStatus ? { params: { expectedStatus: options.expectedStatus } } : {}),
-            });
-        } catch (error) {
-            if (!isNotFoundAssetError(error)) throw error;
+    if (options?.removeProviderFile && live) {
+        const storageKey = workspaceAssetMediaStorageKey(live);
+        const url = storageProviderURL(storageKey);
+        if (storageKey && url && !referencesFile(assets.filter((asset) => asset.id !== assetId), storageKey, url)) {
+            const drafts = await readAllCanvasSyncDrafts(scope);
+            assertAssetScope(scope);
+            if (referencesFile([useCanvasStore.getState().projects, drafts], storageKey, url)) {
+                throw new ApiError("此文件仍被本机画布或草稿引用", { status: 409, code: 409 });
+            }
+            await deleteCloudProviderFile(storageKey);
+            assertAssetScope(scope);
         }
-        const later = peekAssetStoreDraft(getActiveUserScope(), assetId);
-        if (later && later.version !== submittedVersion && later.kind === "upsert") return;
-        if (later && later.version === submittedVersion) ackAssetStoreDraft(assetId, submittedVersion);
-        if (useAssetStore.getState().assets.some((item) => item.id === assetId)) {
-            await runAssetStoreProjection(() => useAssetStore.getState().removeAsset(assetId, { cleanupMedia: false }));
-        }
-    });
+    }
+    useAssetStore.getState().removeAsset(assetId);
+    await flushAssetStorePersistence();
+    assertAssetScope(scope);
+    const draft = peekAssetStoreDraft(scope, assetId);
+    if (draft) ackAssetStoreDraft(assetId, draft.version);
 }
 
 export async function persistWorkspaceAssetChanges() {
-    await hydrateAssetStoreDrafts();
-    if (usesBrowserLocalResourceStore()) {
-        const snapshot = readAssetStoreDrafts();
-        await flushAssetStorePersistence();
-        for (const draft of [...snapshot.upserts, ...snapshot.deletes]) ackAssetStoreDraft(draft.id, draft.version);
-        return;
-    }
-
-    const drafts = readAssetStoreDrafts();
-    const ids = [...new Set([...drafts.upserts, ...drafts.deletes].map((draft) => draft.id))];
-    await Promise.all(ids.map((id) => enqueueAssetCommit(getActiveUserScope(), id, () => commitTrackedAssetDraft(id))));
+    const scope = getActiveUserScope();
+    await hydrateAssetStoreDrafts(scope);
+    assertAssetScope(scope);
+    const snapshot = readAssetStoreDrafts();
+    await flushAssetStorePersistence();
+    assertAssetScope(scope);
+    for (const draft of [...snapshot.upserts, ...snapshot.deletes]) ackAssetStoreDraft(draft.id, draft.version);
 }

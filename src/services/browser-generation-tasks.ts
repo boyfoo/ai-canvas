@@ -3,6 +3,7 @@ import { createClientId } from "@/lib/client-id";
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { getActiveUserScope, scopedStorageKey } from "@/lib/user-scope";
 import { browserVideoProvider } from "@/services/providers/ark-video-provider";
+import { storageProviderForUpload } from "@/services/storage-provider";
 import { channelConnectionSignature, resolveModelChannel, useConfigStore, type ModelChannel } from "@/stores/use-config-store";
 import type { BackendGenerationResult, BackendGenerationTaskOptions } from "@/services/api/generation-task";
 import type { GenerationTask, TaskLog } from "@/services/api/task-center";
@@ -144,6 +145,8 @@ export async function createBrowserGenerationTask(options: BackendGenerationTask
         const existing = (await listBrowserGenerationTasks()).find(task => task.clientOperationId === operationId);
         assertScope();
         if (existing) return existing;
+        options.signal?.throwIfAborted();
+        storageProviderForUpload();
         const metadata = options.metadata || {};
         const record: BrowserTaskRecord = {
             channel_id: channel.id, provider_id: channel.provider_id!, base_url: channel.baseUrl.replace(/\/+$/, ""),
@@ -176,6 +179,7 @@ export async function createBrowserGenerationTask(options: BackendGenerationTask
             await save();
             assertScope();
             options.signal?.throwIfAborted();
+            storageProviderForUpload();
             submitted = true;
             record.task.providerRequestId = await provider.submit(channel, record.request, options.signal);
             record.task.stage = "queued"; record.task.status = "queued";

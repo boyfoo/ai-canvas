@@ -5,15 +5,12 @@ import { nanoid } from "nanoid";
 import type { AssetCategory } from "@/lib/asset-category";
 import { parseAssetRecord } from "@/lib/asset-record";
 import { parseAssetStorageDocumentRecovering, rebaseAssetSnapshot, serializeAssetStorageDocument, type AssetStorageDocument } from "@/lib/asset-storage-revision";
-import { parseCanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
-import { cleanupUnusedImages, collectImageStorageKeys, resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { cleanupUnusedMedia, collectMediaStorageKeys, resolveMediaUrl } from "@/services/file-storage";
-import { flushGenerationAssetStorageLocks, insertOrReturnGenerationAsset, withGenerationArtifactCommitLock, withGenerationAssetStorageLock } from "@/services/generation-asset-repository";
-import { CANVAS_STORE_KEY, commitPendingCanvasStorePersistenceLocked, pendingCanvasStorePersistence, withCanvasStorePersistenceLock } from "@/stores/canvas/use-canvas-store";
-import { readAllCanvasSyncDrafts } from "@/services/canvas-sync-drafts";
+import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
+import { flushGenerationAssetStorageLocks, insertOrReturnGenerationAsset, withGenerationAssetStorageLock } from "@/services/generation-asset-repository";
 
 export type AssetKind = "text" | "image" | "video" | "audio" | "model" | "entity";
 export type { AssetCategory } from "@/lib/asset-category";
@@ -47,8 +44,6 @@ type AssetBase<T extends AssetKind> = {
     note?: string;
     arkAssetId?: string;
     portraitCertified?: boolean;
-    pendingRemoteUpload?: boolean;
-    remoteUploadError?: string;
     createdAt: string;
     updatedAt: string;
     metadata?: Record<string, unknown>;
@@ -60,9 +55,8 @@ type AssetStore = {
     addAsset: (asset: NewAsset) => string;
     addGenerationAsset: (effectKey: string, asset: NewAsset, signal?: AbortSignal) => Promise<string>;
     updateAsset: (id: string, patch: Partial<Omit<Asset, "id" | "createdAt">>) => void;
-    removeAsset: (id: string, options?: { cleanupMedia?: boolean }) => Promise<void>;
+    removeAsset: (id: string) => void;
     replaceAssets: (assets: Asset[]) => void;
-    cleanupImages: (extra?: unknown) => Promise<void>;
 };
 
 export const ASSET_STORE_KEY = "infinite-canvas:asset_store";
@@ -739,56 +733,11 @@ export const useAssetStore = create<AssetStore>()(
                 }));
                 markAssetStoreDraft(id, "upsert");
             },
-            removeAsset: async (id, options) => {
-                let remainingAssets: Asset[] = [];
-                let removedAsset: Asset | undefined;
-                set((state) => {
-                    removedAsset = state.assets.find((asset) => asset.id === id);
-                    const assets = state.assets.filter((asset) => asset.id !== id);
-                    remainingAssets = assets;
-                    return { assets };
-                });
+            removeAsset: (id) => {
+                set((state) => ({ assets: state.assets.filter((asset) => asset.id !== id) }));
                 markAssetStoreDraft(id, "delete");
-                // 没有本地媒体定位时没有需要由该删除动作回收的 Blob；跳过全库扫描，
-                // 避免纯文本/远程资源删除依赖浏览器 IndexedDB 驱动。
-                if (options?.cleanupMedia === false) return;
-                if (!removedAsset || (!collectImageStorageKeys(removedAsset).size && !collectMediaStorageKeys(removedAsset).size)) return;
-                await get().cleanupImages({ assets: remainingAssets });
             },
             replaceAssets: (assets) => set({ assets: assets.map(parseAssetRecord) }),
-            cleanupImages: async (extra) => {
-                const scope = getActiveUserScope();
-                const frozenExtraImageKeys = collectImageStorageKeys(extra);
-                const frozenExtraMediaKeys = collectMediaStorageKeys(extra);
-                await new Promise<void>((resolve, reject) => {
-                    window.setTimeout(() =>
-                        withGenerationArtifactCommitLock(scope, async () => {
-                            const syncDrafts = await readAllCanvasSyncDrafts(scope);
-                            // 固定锁序：artifact -> Canvas（释放）-> Asset，避免跨 store 锁重入。
-                            const canvasProjects = await withCanvasStorePersistenceLock(scope, async () => {
-                                await commitPendingCanvasStorePersistenceLocked(scope);
-                                const durableCanvas = parseCanvasStorageDocument(await localForageStorageForScope(scope).getItem(CANVAS_STORE_KEY));
-                                return pendingCanvasStorePersistence(scope)?.projects ?? durableCanvas.state.projects;
-                            });
-                            await withGenerationAssetStorageLock(scope, async () => {
-                                await commitPendingAssetStorePersistenceLocked(scope);
-                                const durableAssets = (await readPersistedAssetDocumentForScope(scope)).state.assets;
-                                const references = { projects: canvasProjects, assets: durableAssets, syncDrafts };
-                                const imageKeys = new Set([...frozenExtraImageKeys, ...collectImageStorageKeys(references)]);
-                                const mediaKeys = new Set([...frozenExtraMediaKeys, ...collectMediaStorageKeys(references)]);
-                                await cleanupUnusedImages(
-                                    [...imageKeys].map((storageKey) => ({ storageKey })),
-                                    scope,
-                                );
-                                await cleanupUnusedMedia(
-                                    [...mediaKeys].map((storageKey) => ({ storageKey })),
-                                    scope,
-                                );
-                            });
-                        }).then(resolve, reject),
-                    );
-                });
-            },
         }),
         {
             name: ASSET_STORE_KEY,

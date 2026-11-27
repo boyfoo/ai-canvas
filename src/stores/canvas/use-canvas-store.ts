@@ -10,7 +10,6 @@ import { parseCanvasStorageDocument, rebaseCanvasProjects, serializeCanvasStorag
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { scopedLocalStorage } from "@/lib/user-scope";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import type { CanvasStarterMode } from "@/lib/canvas/canvas-starter";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
@@ -49,9 +48,6 @@ export type CanvasFolder = {
     createdAt: string;
     updatedAt: string;
     coverDataUrl?: string;
-    coverResourceId?: string;
-    unsaved?: boolean;
-    saveError?: string;
 };
 
 type CanvasStore = {
@@ -63,7 +59,6 @@ type CanvasStore = {
     renameFolder: (id: string, name: string) => void;
     deleteFolder: (id: string) => void;
     setFolderCover: (id: string, coverDataUrl: string) => void;
-    replaceFolders: (folders: CanvasFolder[]) => void;
     moveProjectsToFolder: (ids: string[], folderId?: string) => void;
     importProject: (project: Partial<CanvasProject>, workspaceProjectId?: string) => string;
     openProject: (id: string) => CanvasProject | null;
@@ -76,45 +71,23 @@ type CanvasStore = {
 
 export const CANVAS_FOLDERS_KEY = "infinite-canvas:canvas_folders";
 
-function isStaleProcessCoverUrl(value: string) {
-    if (value.startsWith("blob:")) return true;
-    try {
-        const parsed = new URL(value, "http://127.0.0.1");
-        return (parsed.protocol === "http:" || parsed.protocol === "https:")
-            && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
-    } catch {
-        return false;
-    }
-}
-
 function readCanvasFolders(): CanvasFolder[] {
     try {
         const value = scopedLocalStorage.getItem(CANVAS_FOLDERS_KEY);
         const parsed = value ? JSON.parse(value) : [];
-        return Array.isArray(parsed) ? parsed.filter((folder): folder is CanvasFolder => Boolean(folder && typeof folder.id === "string" && typeof folder.name === "string")).map((folder) => {
-            const coverResourceId = typeof folder.coverResourceId === "string" ? folder.coverResourceId : undefined;
-            const coverDataUrl = typeof folder.coverDataUrl === "string" && !isStaleProcessCoverUrl(folder.coverDataUrl) ? folder.coverDataUrl : undefined;
-            return {
-                ...folder,
-                coverResourceId,
-                coverDataUrl,
-                unsaved: folder.unsaved === true ? true : undefined,
-                saveError: typeof folder.saveError === "string" && folder.saveError ? folder.saveError : undefined,
-            };
-        }) : [];
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter((folder): folder is CanvasFolder => Boolean(folder && typeof folder.id === "string" && typeof folder.name === "string"))
+            .map(({ id, name, createdAt, updatedAt, coverDataUrl }) => ({
+                id, name, createdAt, updatedAt,
+                coverDataUrl: typeof coverDataUrl === "string" && URL.parse(coverDataUrl)?.protocol === "https:" ? coverDataUrl : undefined,
+            }));
     } catch {
         return [];
     }
 }
 
 function writeCanvasFolders(folders: CanvasFolder[]) {
-    const persistable = usesBrowserLocalResourceStore()
-        ? folders
-        : folders.map((folder) => ({
-            ...folder,
-            coverDataUrl: folder.coverDataUrl?.startsWith("data:") ? undefined : folder.coverDataUrl,
-        }));
-    scopedLocalStorage.setItem(CANVAS_FOLDERS_KEY, JSON.stringify(persistable));
+    scopedLocalStorage.setItem(CANVAS_FOLDERS_KEY, JSON.stringify(folders));
 }
 
 const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
@@ -791,10 +764,6 @@ export const useCanvasStore = create<CanvasStore>()(
                 writeCanvasFolders(folders);
                 return { folders };
             }),
-            replaceFolders: (folders) => {
-                writeCanvasFolders(folders);
-                set({ folders });
-            },
             moveProjectsToFolder: (ids, folderId) => set((state) => ({ projects: state.projects.map((project) => ids.includes(project.id) ? { ...project, folderId, updatedAt: new Date().toISOString() } : project) })),
             importProject: (source, workspaceProjectId) => {
                 const now = new Date().toISOString();

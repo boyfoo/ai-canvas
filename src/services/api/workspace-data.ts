@@ -1,6 +1,7 @@
+import { cloudUtcTimestamp, getCloudCanvas, getCloudCanvasRevision, listCloudCanvasRevisions, type CloudCanvasRevision } from "@/services/canvas-cloud-client";
 import type { Asset } from "@/stores/use-asset-store";
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
-import { http, compactApiParams, type HttpRequestConfig } from "@/services/api/request";
+import { http, type HttpRequestConfig } from "@/services/api/request";
 
 export type AssetFolder = {
     id: string;
@@ -14,13 +15,6 @@ export type CanvasLibrarySummary = Pick<CanvasProject, "id" | "workspaceProjectI
     nodeCount: number;
     previewNodes: CanvasProject["nodes"];
 };
-
-export function listWorkspaceCanvasProjectsPage(options: { page: number; pageSize: number; projectId?: string; query?: string; sort?: string; signal?: AbortSignal }) {
-    return http.get<{ projects: CanvasLibrarySummary[]; page: number; pageSize: number; total: number; hasMore: boolean }>("/canvas-projects", {
-        signal: options.signal,
-        params: compactApiParams({ page: options.page, pageSize: options.pageSize, projectId: options.projectId, q: options.query, sort: options.sort }),
-    });
-}
 
 export function listAssetFolders(config?: HttpRequestConfig) {
     return http.get<{ folders: AssetFolder[] }>("/asset-folders", config);
@@ -36,70 +30,6 @@ export function updateAssetFolder(id: string, name: string, config?: HttpRequest
 
 export function deleteAssetFolder(id: string, config?: HttpRequestConfig) {
     return http.delete<{ id: string }>(`/asset-folders/${encodeURIComponent(id)}`, config);
-}
-
-export type CanvasLibraryFolderRecord = {
-    id: string;
-    name: string;
-    coverResourceId?: string;
-    createdAt: string;
-    updatedAt: string;
-};
-
-export type CanvasDrawingRenderRecord = {
-    resourceId?: string;
-    pageId?: string;
-    width?: number;
-    height?: number;
-    mimeType?: string;
-    background?: "white";
-    storageKey?: string;
-};
-
-export type CanvasDrawingRecord = {
-    drawingId: string;
-    engine: "excalidraw";
-    revision: number;
-    snapshot?: unknown;
-    shapeCount: number;
-    pageCount: number;
-    previewResourceId?: string;
-    render?: CanvasDrawingRenderRecord;
-    createdAt: string;
-    updatedAt: string;
-};
-
-export function listCanvasLibraryFolders(config?: HttpRequestConfig) {
-    return http.get<{ folders: CanvasLibraryFolderRecord[] }>("/canvas-folders", config);
-}
-
-export function putCanvasLibraryFolder(id: string, folder: { id: string; name: string; coverResourceId?: string; createdAt?: string; updatedAt?: string }, config?: HttpRequestConfig) {
-    return http.put<{ folder: CanvasLibraryFolderRecord }>(`/canvas-folders/${encodeURIComponent(id)}`, { folder }, config);
-}
-
-export function deleteCanvasLibraryFolder(id: string, config?: HttpRequestConfig) {
-    return http.delete<{ id: string }>(`/canvas-folders/${encodeURIComponent(id)}`, config);
-}
-
-export function getCanvasDrawing(canvasId: string, drawingId: string, config?: HttpRequestConfig) {
-    return http.get<{ drawing: CanvasDrawingRecord }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, config);
-}
-
-export function putCanvasDrawing(canvasId: string, drawingId: string, drawing: {
-    drawingId: string;
-    engine: "excalidraw";
-    revision: number;
-    snapshot: unknown;
-    shapeCount: number;
-    pageCount: number;
-    previewResourceId?: string;
-    render?: CanvasDrawingRenderRecord;
-}, config?: HttpRequestConfig) {
-    return http.put<{ drawing: CanvasDrawingRecord }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, { drawing }, config);
-}
-
-export function deleteCanvasDrawing(canvasId: string, drawingId: string, config?: HttpRequestConfig) {
-    return http.delete<{ id: string }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, config);
 }
 
 export function moveAssetsToFolder(assetIds: string[], folderId = "", config?: HttpRequestConfig) {
@@ -137,27 +67,32 @@ export type CanvasHistoryEntry = {
     nodeCount: number;
     connectionCount: number;
     payloadBytes: number;
-    reason: "automatic" | "before_restore";
+    reason: "automatic" | "manual" | "before_restore";
     createdAt: string;
     contentUpdatedAt: string;
 };
 
-export function listCanvasHistory(id: string, signal?: AbortSignal) {
-    return http.get<{ snapshots: CanvasHistoryEntry[]; currentRevision: number }>(`/canvas-projects/${encodeURIComponent(id)}/history`, { signal });
+function canvasHistoryEntry(id: string, row: CloudCanvasRevision): CanvasHistoryEntry {
+    return {
+        id: row.id,
+        canvasId: id,
+        revision: row.revision,
+        title: row.title,
+        nodeCount: row.node_count,
+        connectionCount: row.connection_count,
+        payloadBytes: row.payload_bytes,
+        reason: row.reason,
+        createdAt: cloudUtcTimestamp(row.created_at),
+        contentUpdatedAt: cloudUtcTimestamp(row.content_updated_at),
+    };
 }
 
-export function getCanvasHistoryEntry(id: string, snapshotId: string, signal?: AbortSignal) {
-    return http.get<{ snapshot: CanvasHistoryEntry; project: CanvasProject }>(`/canvas-projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`, { signal });
+export async function listCanvasHistory(id: string, signal?: AbortSignal) {
+    const [rows, project] = await Promise.all([listCloudCanvasRevisions(id, signal), getCloudCanvas(id, signal)]);
+    return { snapshots: rows.map((row) => canvasHistoryEntry(id, row)), currentRevision: project.revision ?? 0 };
 }
 
-export type CanvasHistoryRestoreSummary = Pick<CanvasProject, "id" | "title" | "createdAt" | "updatedAt"> & {
-    revision: number;
-};
-
-export function restoreCanvasHistory(id: string, snapshotId: string, revision: number, config?: HttpRequestConfig) {
-    return http.post<{ project: CanvasHistoryRestoreSummary }>(
-        `/canvas-projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}/restore`,
-        { revision },
-        config,
-    );
+export async function getCanvasHistoryEntry(id: string, snapshotId: string, signal?: AbortSignal) {
+    const { project, revision } = await getCloudCanvasRevision(id, snapshotId, signal);
+    return { project, snapshot: canvasHistoryEntry(id, revision) };
 }

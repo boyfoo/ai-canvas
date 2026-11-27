@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from "react";
-import { applyMaterializedGenerationTaskResultToNodes } from "@/lib/canvas/canvas-generation-task-sync";
+import { applyMaterializedGenerationTaskResultToNodes, buildGenerationTaskNodeResult } from "@/lib/canvas/canvas-generation-task-sync";
 import { mergeCanvasRefreshPatch } from "@/lib/canvas/canvas-patch-merge";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
@@ -7,51 +7,26 @@ import { bindBrowserGenerationResult } from "@/services/browser-generation-resul
 import { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "./canvas-generation-errors";
 export { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError, CanvasGenerationTargetSaveError } from "./canvas-generation-errors";
 
-import { bindCanvasTaskOutput, type CanvasTaskBindReceipt } from "@/services/api/operations";
-import { ApiError } from "@/services/api/request";
 import { queryGenerationTask, type GenerationTask, type GenerationTaskDeliveryProgress, type GenerationTaskOutput } from "@/services/api/task-center";
 import { CanvasBackendSubmitPausedError, isCanvasRevisionConflict } from "@/services/canvas-revision-conflict";
 import { generationEffectApplied } from "@/services/generation-consumer-dedupe";
 import { attachNodeEffectKey } from "@/services/generation-task-materializer";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
-import { hydrateBackendGeneratedOutputs, materializeStorageProviderGenerationOutput, type ensureCanvasNodeAsset } from "@/services/project-asset-sync";
-import { getActiveStorageProvider } from "@/services/storage-provider";
-import { useAssetStore } from "@/stores/use-asset-store";
+import { materializeStorageProviderGenerationOutput } from "@/services/project-asset-sync";
+import { getActiveStorageProvider, storageProviderForUpload } from "@/services/storage-provider";
 import { publishGenerationDeliveryProgress } from "@/stores/use-generation-delivery-progress";
-import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
-import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
-import { recordCanvasBindingDiagnostic } from "@/services/diagnostics/canvas-binding-diagnostics";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import type { CanvasNodeData } from "@/types/canvas";
 
 function throwIfAborted(signal?: AbortSignal) {
     if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
 }
 
-import { healCanvasProjectMediaAssets, isCanvasMediaAssetGuardError, persistCanvasGenerationTarget, syncInMemoryCanvasProjectMediaAssets } from "./canvas-generation-target";
-export { persistCanvasGenerationTarget };
+export { persistCanvasGenerationTarget } from "./canvas-generation-target";
 
 export function isCanvasGenerationDurableAckError(error: unknown): error is CanvasGenerationDurableAckError {
     return error instanceof CanvasGenerationDurableAckError;
 }
-
-export class CanvasBindFlushError extends Error {
-    readonly cause: unknown;
-
-    constructor(cause: unknown) {
-        super(cause instanceof Error ? cause.message : "本地草稿还没保存，生成结果没有写到画布");
-        this.name = "CanvasBindFlushError";
-        this.cause = cause;
-    }
-}
-
-export class CanvasBindProjectionAdoptionError extends Error {
-    constructor() {
-        super("这次生成结果没能写进画布。请再试一次。");
-        this.name = "CanvasBindProjectionAdoptionError";
-    }
-}
-
-export type AdoptServerConfirmedProjection = (project: CanvasProject) => Promise<CanvasProject | undefined>;
-type PersistCanvasDocumentPatch = (id: string, patch: { nodes?: CanvasNodeData[]; connections?: CanvasConnection[]; timeline?: CanvasProject["timeline"] }) => Promise<void>;
 
 export async function applyCanvasGenerationTaskNodeEffect(input: {
     projectId: string;
@@ -78,22 +53,7 @@ export async function applyCanvasGenerationTaskNodeEffect(input: {
 type RefreshGenerationTask = (taskId: string, options: { signal?: AbortSignal }) => Promise<GenerationTask>;
 type SleepWithSignal = (ms: number, signal?: AbortSignal) => Promise<void>;
 
-export type BindBackendCanvasGenerationRuntime = {
-    hydrateOutputs?: typeof hydrateBackendGeneratedOutputs;
-    ensureNodeAsset?: typeof ensureCanvasNodeAsset;
-    persistDocument?: PersistCanvasDocumentPatch;
-    bindOutput?: typeof bindCanvasTaskOutput;
-    adoptConfirmedProjection?: AdoptServerConfirmedProjection;
-    refreshTask?: RefreshGenerationTask;
-    sleep?: SleepWithSignal;
-    now?: () => number;
-    publishDeliveryProgress?: (taskId: string, progress: GenerationTaskDeliveryProgress | undefined) => void;
-};
-
-// Delivery downloads the remote artifact after the task is already succeeded.
-// While that runs the output has no materialized asset id, so binding would be
-// refused with output_not_ready. Wait for the delivered output instead of
-// reporting the transient state as a canvas conflict.
+// 宿主任务报告成功后，等待交付文件可读再写入工作区。
 const GENERATION_MATERIALIZATION_BUDGET_MS = 15 * 60 * 1000;
 
 const PERMANENT_MATERIALIZATION_ERROR_CODES = new Set(["resource_foreign", "asset_foreign", "unsupported_result_shape"]);
@@ -143,11 +103,6 @@ function generationTaskDeliveryProgress(task: GenerationTask, outputIndex: numbe
     return task.delivery?.outputs.find((output) => output.outputIndex === outputIndex);
 }
 
-function isOutputNotReadyError(error: unknown) {
-    const reason = error instanceof ApiError ? error.reason : error && typeof error === "object" && "reason" in error ? (error as { reason?: unknown }).reason : undefined;
-    return reason === "output_not_ready" || reason === "resource_not_ready";
-}
-
 async function waitForMaterializedGenerationOutput(
     state: {
         task: GenerationTask;
@@ -160,11 +115,10 @@ async function waitForMaterializedGenerationOutput(
         startedAt: number;
         publishDeliveryProgress: (taskId: string, progress: GenerationTaskDeliveryProgress | undefined) => void;
     },
-    forceRefresh = false,
 ): Promise<GenerationTask> {
     let task = state.task;
     try {
-        return await pollMaterializedGenerationOutput(state, forceRefresh, (next) => {
+        return await pollMaterializedGenerationOutput(state, (next) => {
             task = next;
             state.publishDeliveryProgress(task.id, generationTaskDeliveryProgress(task, state.outputIndex));
         });
@@ -175,37 +129,26 @@ async function waitForMaterializedGenerationOutput(
 
 async function pollMaterializedGenerationOutput(
     state: Parameters<typeof waitForMaterializedGenerationOutput>[0],
-    forceRefresh: boolean,
     observe: (task: GenerationTask) => void,
 ): Promise<GenerationTask> {
     let task = state.task;
     let attempt = 0;
-    let skipCheck = forceRefresh;
     observe(task);
     for (;;) {
         if (state.signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
         if (!state.isCurrent()) throw new DOMException("The canvas operation was abandoned", "AbortError");
-        // A materialized ID can outlive its resource. Repeated bind refusals
-        // share this deadline even when the task still reports that ID.
         if (state.now() - state.startedAt >= GENERATION_MATERIALIZATION_BUDGET_MS) throw new CanvasGenerationMaterializationError(new Error("生成结果取回或写入画布超时，请继续取回"));
-        if (!skipCheck) {
-            if (generationTaskOutputMaterialized(task, state.outputIndex)) return task;
-            const deliveryCode = generationTaskOutput(task, outputIndexFromState(state))?.materializationErrorCode || task.stage;
-            if (deliveryCode === "delivery_paused" || deliveryCode === "delivery_timed_out") {
-                throw new CanvasGenerationMaterializationError(new Error(deliveryCode === "delivery_paused" ? "已停止取回，可继续取回原结果" : "结果取回超时，可继续取回原结果"));
-            }
-            if (generationTaskOutputPermanentlyFailed(task, state.outputIndex)) throw new CanvasGenerationMaterializationError(new Error(task.resultState || task.error || "生成结果下载失败"));
+        if (generationTaskOutputMaterialized(task, state.outputIndex)) return task;
+        const deliveryCode = generationTaskOutput(task, state.outputIndex)?.materializationErrorCode || task.stage;
+        if (deliveryCode === "delivery_paused" || deliveryCode === "delivery_timed_out") {
+            throw new CanvasGenerationMaterializationError(new Error(deliveryCode === "delivery_paused" ? "已停止取回，可继续取回原结果" : "结果取回超时，可继续取回原结果"));
         }
+        if (generationTaskOutputPermanentlyFailed(task, state.outputIndex)) throw new CanvasGenerationMaterializationError(new Error(task.resultState || task.error || "生成结果下载失败"));
         await state.sleep(materializationPollDelay(attempt), state.signal);
         attempt += 1;
         task = await state.refreshTask(task.id, { signal: state.signal });
         observe(task);
-        skipCheck = false;
     }
-}
-
-function outputIndexFromState(state: { outputIndex: number }) {
-    return state.outputIndex;
 }
 
 export async function bindBackendCanvasGenerationResult(input: {
@@ -218,244 +161,78 @@ export async function bindBackendCanvasGenerationResult(input: {
     isNodeOwned?: () => boolean;
     nodesRef: { current: CanvasNodeData[] };
     setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>;
-    runtime?: BindBackendCanvasGenerationRuntime;
     onPhaseChange?: (phase: "fetching" | "saving") => void;
 }) {
     if (input.task.status !== "succeeded") throw new Error("只有成功的任务才能绑定到画布");
     if (isBrowserGenerationTask(input.task.id)) return bindBrowserGenerationResult(input);
     const scope = getActiveUserScope();
-    const storageProvider = isMediaGenerationTask(input.task) ? getActiveStorageProvider() : null;
-    const runtime = input.runtime ?? {};
-    const capturedCanvasId = input.canvasId;
     const outputIndex = input.outputIndex ?? 0;
-    const hydrateOutputs = runtime.hydrateOutputs ?? hydrateBackendGeneratedOutputs;
-    const persistDocument = runtime.persistDocument ?? persistCanvasDocument;
-    const bindOutput = runtime.bindOutput ?? bindCanvasTaskOutput;
-    const adoptConfirmedProjection = runtime.adoptConfirmedProjection ?? defaultAdoptConfirmedProjection;
-    const refreshTask = runtime.refreshTask ?? ((taskId, options) => queryGenerationTask(taskId, options));
-    const sleep = runtime.sleep ?? sleepWithSignal;
-    const now = runtime.now ?? Date.now;
-    const publishDeliveryProgress = runtime.publishDeliveryProgress ?? publishGenerationDeliveryProgress;
-    const startedAt = now();
-    // A mounted recovery can lose this node to a newer request while awaiting
-    // hydration or persistence. Check again before dispatching a durable bind.
-    const assertNodeOwnership = () => {
-        if (input.isNodeOwned && !input.isNodeOwned()) throw new DOMException("The node belongs to a newer request", "AbortError");
+    const provider = isMediaGenerationTask(input.task) ? storageProviderForUpload() : null;
+    const assertCurrent = () => {
+        if (input.signal?.aborted || getActiveUserScope() !== scope || !input.isCurrent() || (input.isNodeOwned && !input.isNodeOwned())) {
+            throw new DOMException("画布操作已结束", "AbortError");
+        }
+        if (provider && getActiveStorageProvider() !== provider) throw new Error("存储提供者已更改，请继续取回原任务");
     };
 
-    const waitForMaterialization = (task: GenerationTask, forceRefresh = false) =>
-        waitForMaterializedGenerationOutput(
-            {
-                task,
-                outputIndex,
-                signal: input.signal,
-                isCurrent: input.isCurrent,
-                refreshTask,
-                sleep,
-                now,
-                startedAt,
-                publishDeliveryProgress,
-            },
-            forceRefresh,
-        );
-
     let task = input.task;
-    if (task.outputs?.length && !generationTaskOutput(task, outputIndex)) throw new CanvasGenerationOutputMissingError(outputIndex);
-    if (isMediaGenerationTask(task) && Boolean(task.outputs?.length) && !generationTaskOutputMaterialized(task, outputIndex)) {
-        input.onPhaseChange?.("fetching");
-        task = await waitForMaterialization(task);
+    if (provider && task.outputs?.length) {
+        if (!generationTaskOutput(task, outputIndex)) throw new CanvasGenerationOutputMissingError(outputIndex);
+        if (!generationTaskOutputMaterialized(task, outputIndex)) {
+            input.onPhaseChange?.("fetching");
+            task = await waitForMaterializedGenerationOutput({
+                task, outputIndex, signal: input.signal, isCurrent: input.isCurrent,
+                refreshTask: queryGenerationTask, sleep: sleepWithSignal, now: Date.now, startedAt: Date.now(), publishDeliveryProgress: publishGenerationDeliveryProgress,
+            });
+        }
     }
     input.onPhaseChange?.("saving");
 
-    if (isMediaGenerationTask(task) && getActiveStorageProvider() !== storageProvider) throw new Error("存储提供者已更改，请继续取回原任务");
-    if (storageProvider) {
-        return navigator.locks.request(`browser-result:${task.id}:${outputIndex}`, { signal: input.signal }, async () => {
-            const assertCurrent = () => {
-                assertNodeOwnership();
-                if (input.signal?.aborted || getActiveUserScope() !== scope || !input.isCurrent()) throw new DOMException("画布操作已结束", "AbortError");
-                if (getActiveStorageProvider() !== storageProvider) throw new Error("存储提供者已更改，请继续取回原任务");
-            };
-            assertCurrent();
-            const effectKey = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
-            const current = () => useCanvasStore.getState().openProject(capturedCanvasId);
-            const initial = current();
-            if (!initial) return;
-            const node = initial.nodes.find((item) => item.id === input.nodeId);
-            if (!node) return;
-            if (generationEffectApplied(node.metadata || {}, effectKey)) {
-                await persistDocument(capturedCanvasId, { nodes: initial.nodes });
-                return;
-            }
-            const output = await materializeStorageProviderGenerationOutput(task, outputIndex, storageProvider, input.signal);
-            assertCurrent();
-            const project = current();
-            if (!project) return;
-            const applied = await applyMaterializedGenerationTaskResultToNodes(project.nodes, task, output, effectKey, input.nodeId);
-            assertCurrent();
-            const latest = current();
-            if (!applied.updated || !latest) return;
-            const nodes = latest.nodes === project.nodes ? applied.nodes : mergeCanvasRefreshPatch(project, { ...project, nodes: applied.nodes }, latest.nodes, latest.connections).nodes;
-            await persistDocument(capturedCanvasId, { nodes });
-            const committed = current();
-            if (input.isCurrent() && getActiveUserScope() === scope && committed) {
-                input.nodesRef.current = committed.nodes;
-                input.setNodes(committed.nodes);
-            }
-        });
-    }
+    const key = `generation-result:${task.id}:${outputIndex}`;
+    await navigator.locks.request(key, { signal: input.signal }, async () => {
+        assertCurrent();
+        const effectKey = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
+        const openProject = () => useCanvasStore.getState().openProject(input.canvasId);
+        const project = openProject();
+        const node = project?.nodes.find((item) => item.id === input.nodeId);
+        if (!project || !node) return;
+        if (generationEffectApplied(node.metadata || {}, effectKey)) {
+            await persistCanvasDocument(input.canvasId, { nodes: project.nodes });
+            return;
+        }
 
-    await hydrateOutputs(task, input.signal, {
-        writeAsset: (asset) => {
-            useAssetStore.setState((state) => (state.assets.some((item) => item.id === asset.id) ? state : { assets: [asset, ...state.assets] }));
-        },
+        let appliedNodes: CanvasNodeData[];
+        if (provider) {
+            const output = await materializeStorageProviderGenerationOutput(task, outputIndex, provider, input.signal);
+            assertCurrent();
+            const latest = openProject();
+            if (!latest) return;
+            const applied = await applyMaterializedGenerationTaskResultToNodes(latest.nodes, task, output, effectKey, input.nodeId);
+            if (!applied.updated) return;
+            appliedNodes = applied.nodes;
+            const current = openProject();
+            if (!current) return;
+            if (current.nodes !== latest.nodes) appliedNodes = mergeCanvasRefreshPatch(latest, { ...latest, nodes: appliedNodes }, current.nodes, current.connections).nodes;
+        } else {
+            const result = await buildGenerationTaskNodeResult(node, task, project.nodes);
+            const current = openProject();
+            if (!current) return;
+            appliedNodes = current.nodes.map((item) => item.id === input.nodeId
+                ? { ...item, ...result, metadata: {
+                    ...item.metadata,
+                    ...result.metadata,
+                    generationEffectKeys: [...new Set([...(item.metadata?.generationEffectKeys || []), effectKey])],
+                } }
+                : item);
+        }
+        assertCurrent();
+        await persistCanvasDocument(input.canvasId, { nodes: appliedNodes });
+        const committed = openProject();
+        if (input.isCurrent() && getActiveUserScope() === scope && committed) {
+            input.nodesRef.current = committed.nodes;
+            input.setNodes(committed.nodes);
+        }
     });
-
-    assertNodeOwnership();
-    const live = useCanvasStore.getState().projects.find((project) => project.id === capturedCanvasId);
-    if (live) {
-        syncInMemoryCanvasProjectMediaAssets(live);
-        try {
-            await persistDocument(capturedCanvasId, { nodes: live.nodes, connections: live.connections });
-        } catch (error) {
-            if (error instanceof Error && error.name === "AbortError") throw error;
-            if (isCanvasMediaAssetGuardError(error)) {
-                try {
-                    const targetProject = useCanvasStore.getState().projects.find((project) => project.id === capturedCanvasId) ?? live;
-                    const healed = await healCanvasProjectMediaAssets(targetProject, {
-                        ensureNodeAsset: runtime.ensureNodeAsset,
-                        signal: input.signal,
-                        isCurrent: input.isCurrent,
-                        nodesRef: input.nodesRef,
-                        setNodes: input.setNodes,
-                    });
-                    if (!healed.current) {
-                        if (!input.isCurrent()) {
-                            throw new DOMException("The canvas operation was abandoned", "AbortError");
-                        }
-                        throw error instanceof CanvasBindFlushError ? error : new CanvasBindFlushError(error);
-                    }
-                    const current = useCanvasStore.getState().openProject(capturedCanvasId);
-                    if (!current) throw new DOMException("The canvas operation was abandoned", "AbortError");
-                    await persistDocument(
-                        capturedCanvasId,
-                        {
-                            nodes: current.nodes,
-                            connections: current.connections,
-                            ...(current.timeline ? { timeline: current.timeline } : {}),
-                        },
-                    );
-                } catch (retryError) {
-                    if (retryError instanceof Error && retryError.name === "AbortError") throw retryError;
-                    throw retryError instanceof CanvasBindFlushError ? retryError : new CanvasBindFlushError(retryError);
-                }
-            } else if (!(isCanvasRevisionConflict(error) || error instanceof CanvasBackendSubmitPausedError)) {
-                // 画布 document.commit 的陈旧 revision / 已暂停提交不能当成生成失败：
-                // 资源已落盘，bind 回执才是画布真相；继续绑定后由三路合并保留并发节点。
-                throw error instanceof CanvasBindFlushError ? error : new CanvasBindFlushError(error);
-            }
-        }
-    }
-
-    const operationId = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
-    let response: Awaited<ReturnType<typeof bindCanvasTaskOutput>>;
-    let healedOnBind = false;
-    recordCanvasBindingDiagnostic({ phase: "requested", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, project: useCanvasStore.getState().openProject(capturedCanvasId) ?? undefined });
-    for (;;) {
-        assertNodeOwnership();
-        try {
-            response = await bindOutput({
-                operationId,
-                canvasId: capturedCanvasId,
-                taskId: task.id,
-                traceId: task.traceId,
-                nodeId: input.nodeId,
-                outputIndex,
-                signal: input.signal,
-            });
-            break;
-        } catch (error) {
-            const targetProject = useCanvasStore.getState().projects.find((project) => project.id === capturedCanvasId) ?? live;
-            if (!healedOnBind && targetProject && isCanvasMediaAssetGuardError(error)) {
-                healedOnBind = true;
-                const healed = await healCanvasProjectMediaAssets(targetProject, {
-                    ensureNodeAsset: runtime.ensureNodeAsset,
-                    signal: input.signal,
-                    isCurrent: input.isCurrent,
-                    nodesRef: input.nodesRef,
-                    setNodes: input.setNodes,
-                });
-                if (!healed.current) {
-                    if (!input.isCurrent()) {
-                        throw new DOMException("The canvas operation was abandoned", "AbortError");
-                    }
-                    throw error;
-                }
-                const current = useCanvasStore.getState().openProject(capturedCanvasId);
-                if (!current) throw new DOMException("The canvas operation was abandoned", "AbortError");
-                try {
-                    await persistDocument(
-                        capturedCanvasId,
-                        {
-                            nodes: current.nodes,
-                            connections: current.connections,
-                            ...(current.timeline ? { timeline: current.timeline } : {}),
-                        },
-                    );
-                } catch (flushError) {
-                    if (flushError instanceof Error && flushError.name === "AbortError") throw flushError;
-                    throw flushError instanceof CanvasBindFlushError ? flushError : new CanvasBindFlushError(flushError);
-                }
-                continue;
-            }
-            // 交付仍在进行时 bind 会以 output_not_ready/resource_not_ready 拒绝；
-            // 同一个 operationId 幂等，回到等待再重试，不把在途状态报成画布冲突。
-            if (!isOutputNotReadyError(error)) {
-                if (!(error instanceof Error && error.name === "AbortError")) recordCanvasBindingDiagnostic({ phase: "refused", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, error, project: useCanvasStore.getState().openProject(capturedCanvasId) ?? undefined });
-                throw error;
-            }
-            input.onPhaseChange?.("fetching");
-            task = await waitForMaterialization(task, true);
-            input.onPhaseChange?.("saving");
-        }
-    }
-
-    const receipt = response.result ?? {};
-    if (receipt.bindingStatus === "deleted" && !receipt.canvas) return;
-    const canonical = canonicalCanvasFromReceipt(capturedCanvasId, receipt);
-    const adopted = await adoptConfirmedProjection(canonical);
-    if (adopted && input.isCurrent()) {
-        input.nodesRef.current = adopted.nodes;
-        input.setNodes(adopted.nodes);
-    }
-    recordCanvasBindingDiagnostic({ phase: "confirmed", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, project: adopted });
-}
-
-async function defaultAdoptConfirmedProjection(project: CanvasProject) {
-    const repository = await import("@/services/local-workspace-repository");
-    const adopt = (repository as { adoptServerConfirmedGenerationPatch?: AdoptServerConfirmedProjection }).adoptServerConfirmedGenerationPatch;
-    if (!adopt) throw new CanvasBindProjectionAdoptionError();
-    return adopt(project);
-}
-
-function canonicalCanvasFromReceipt(canvasId: string, receipt: CanvasTaskBindReceipt): CanvasProject {
-    if (receipt.bindingStatus !== "bound" && receipt.bindingStatus !== "replaced" && receipt.bindingStatus !== "deleted") {
-        throw new CanvasBindProjectionAdoptionError();
-    }
-    if (typeof receipt.revision !== "number" || !Number.isInteger(receipt.revision) || receipt.revision < 1) {
-        throw new CanvasBindProjectionAdoptionError();
-    }
-    const raw = receipt.canvas;
-    if (!raw || typeof raw !== "object") throw new CanvasBindProjectionAdoptionError();
-    const document = raw as CanvasProject;
-    if (typeof document.id === "string" && document.id && document.id !== canvasId) throw new CanvasBindProjectionAdoptionError();
-    if (!Array.isArray(document.nodes) || !Array.isArray(document.connections)) throw new CanvasBindProjectionAdoptionError();
-    return {
-        ...document,
-        id: canvasId,
-        revision: receipt.revision,
-        nodes: document.nodes as CanvasNodeData[],
-        connections: document.connections,
-    };
 }
 
 export async function persistCanvasOperationContinuationEffect(input: {

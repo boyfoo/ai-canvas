@@ -1,32 +1,30 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Alert, App, Button, Input, Select, Switch } from "antd";
+import { Alert, App, Button, Input, Select } from "antd";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { ApiError } from "@/services/api/request";
 import {
     checkStorageProvider,
     emptyAliyunOSSStorageProviderConfig,
     emptyStorageProviderConfig,
-    readStorageProviderConfig,
+    hydrateStorageProviderConfig,
+    readStorageProviderSettings,
     saveStorageProviderConfig,
     type StorageProviderConfig,
 } from "@/services/storage-provider";
 
+type StorageSettingsAction = "checking" | "saving" | "loading";
+
 export function StorageProviderPane() {
     const { message } = App.useApp();
     const [scope] = useState(getActiveUserScope);
-    const [initial] = useState(() => {
-        try {
-            return { config: readStorageProviderConfig(), error: false };
-        } catch {
-            return { config: emptyAliyunOSSStorageProviderConfig, error: true };
-        }
-    });
-    const [config, setConfig] = useState(initial.config);
-    const [saved, setSaved] = useState(initial.config);
+    const [saved, setSaved] = useState(() => readStorageProviderSettings(scope));
+    const [config, setConfig] = useState(saved?.config ?? emptyAliyunOSSStorageProviderConfig);
     const [verified, setVerified] = useState<StorageProviderConfig>();
-    const [checking, setChecking] = useState(false);
+    const [action, setAction] = useState<StorageSettingsAction>();
+    const [conflict, setConflict] = useState(false);
     const [result, setResult] = useState<{ ok: boolean; message: string }>();
-    const checkController = useRef<AbortController | null>(null);
-    useEffect(() => () => checkController.current?.abort(), []);
+    const activeOperation = useRef<AbortController | null>(null);
+    useEffect(() => () => activeOperation.current?.abort(), []);
 
     function updateConfig(value: StorageProviderConfig) {
         setResult(undefined);
@@ -37,63 +35,79 @@ export function StorageProviderPane() {
     function changeProvider(type: StorageProviderConfig["type"]) {
         if (type === config.type) return;
         const emptyConfig = type === "aliyun_oss" ? emptyAliyunOSSStorageProviderConfig : emptyStorageProviderConfig;
-        updateConfig({ ...emptyConfig, enabled: config.enabled });
+        updateConfig({ ...emptyConfig });
     }
 
-    function saveConfig() {
-        const value = saveStorageProviderConfig(config, scope);
-        setSaved(value);
-        setConfig(value);
-        void message.success("存储提供者配置已保存");
-    }
-
-    async function check(saveAfter = false) {
-        if (checkController.current || initial.error) return;
+    async function runAction(nextAction: StorageSettingsAction, run: (signal: AbortSignal) => Promise<void>) {
+        if (activeOperation.current) return;
         const controller = new AbortController();
-        checkController.current = controller;
-        setChecking(true);
+        activeOperation.current = controller;
+        setAction(nextAction);
         setResult(undefined);
         try {
             if (scope !== getActiveUserScope()) throw new Error("工作区已切换，请重新打开存储设置");
-            await checkStorageProvider(config, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]));
-            if (controller.signal.aborted) return;
-            setVerified(config);
-            if (saveAfter) saveConfig();
-            else setResult({ ok: true, message: "写入、读取和清理均已通过" });
+            await run(controller.signal);
         } catch (error) {
-            if (!controller.signal.aborted) setResult({ ok: false, message: error instanceof DOMException && error.name === "TimeoutError" ? "验证存储连接超时" : error instanceof Error ? error.message : "验证存储连接失败" });
+            if (controller.signal.aborted) return;
+            const changedElsewhere = nextAction === "saving" && error instanceof ApiError && error.status === 409;
+            if (changedElsewhere) setConflict(true);
+            setResult({
+                ok: false,
+                message: changedElsewhere
+                    ? "存储配置已在其他页面更新。请读取已保存配置后重新编辑。"
+                    : error instanceof DOMException && error.name === "TimeoutError"
+                        ? "存储设置操作超时，请重试"
+                        : error instanceof Error ? error.message : "存储设置操作失败",
+            });
         } finally {
-            checkController.current = null;
-            if (!controller.signal.aborted) setChecking(false);
+            activeOperation.current = null;
+            if (!controller.signal.aborted) setAction(undefined);
         }
     }
 
-    const disabled = checking || initial.error;
-    const verifyBeforeSaving = config.enabled && config !== saved && config !== verified;
+    const disabled = Boolean(action) || !saved;
+    const dirty = config !== saved?.config;
+    const verifyBeforeSaving = dirty && config !== verified;
 
     function save(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
-        if (disabled) return;
-        if (verifyBeforeSaving) {
-            void check(true);
-            return;
-        }
-        setResult(undefined);
-        try {
-            saveConfig();
-        } catch (error) {
-            setResult({ ok: false, message: error instanceof Error ? error.message : "保存存储提供者失败" });
-        }
+        if (disabled || !saved || !dirty || conflict) return;
+        void runAction("saving", async (signal) => {
+            if (verifyBeforeSaving) {
+                await checkStorageProvider(config, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+                signal.throwIfAborted();
+                setVerified(config);
+            }
+            const next = await saveStorageProviderConfig(config, scope, saved.revision, signal);
+            setSaved(next);
+            setConfig(next.config ?? emptyAliyunOSSStorageProviderConfig);
+            void message.success("存储提供者配置已保存");
+        });
+    }
+
+    function check() {
+        void runAction("checking", async (signal) => {
+            await checkStorageProvider(config, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+            signal.throwIfAborted();
+            setVerified(config);
+            setResult({ ok: true, message: "写入、读取和清理均已通过" });
+        });
+    }
+
+    function reload() {
+        void runAction("loading", async (signal) => {
+            const next = await hydrateStorageProviderConfig(scope, signal);
+            setSaved(next);
+            setConfig(next.config ?? emptyAliyunOSSStorageProviderConfig);
+            setVerified(undefined);
+            setConflict(false);
+        });
     }
 
     return (
         <form className="settings-section storage-settings-block space-y-4" aria-label="存储提供者" onSubmit={save}>
             <div className="settings-pane-header"><h2>存储提供者</h2></div>
-            <label className="flex items-center justify-between gap-4 text-sm">
-                <span>启用存储提供者</span>
-                <Switch aria-label="启用存储提供者" checked={config.enabled} disabled={disabled} onChange={(enabled) => updateConfig({ ...config, enabled })} />
-            </label>
-            <p className="text-sm leading-6 text-foreground/60">启用后，工作区新增素材、媒体处理产物和生成结果统一写入此存储。须填写本应用和生成服务均可访问的读取地址，持有链接的人可以读取文件。访问密钥保存在当前浏览器。</p>
+            <p className="text-sm leading-6 text-foreground/60">工作区上传的素材、媒体处理产物和生成文件使用此存储。请填写应用和生成服务均可访问的读取地址。配置会加密保存到工作区数据库。</p>
             <div className="grid min-w-0 gap-4 md:grid-cols-2">
                 <label htmlFor="storage-provider-type" className="block min-w-0 space-y-2 text-sm">
                     <span>存储厂商</span>
@@ -145,7 +159,7 @@ export function StorageProviderPane() {
                 )}
                 <label className="block min-w-0 space-y-2 text-sm">
                     <span>文件读取地址</span>
-                    <Input aria-required={config.enabled} value={config.public_base_url} placeholder="https://media.example.com" disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, public_base_url: event.target.value })} />
+                    <Input aria-required value={config.public_base_url} placeholder="https://media.example.com" disabled={disabled} autoComplete="off" onChange={(event) => updateConfig({ ...config, public_base_url: event.target.value })} />
                 </label>
                 <label className="block min-w-0 space-y-2 text-sm">
                     <span>Access Key ID</span>
@@ -162,11 +176,17 @@ export function StorageProviderPane() {
                     </label>
                 )}
             </div>
-            {initial.error && <Alert showIcon type="error" title="无法读取当前工作区的存储配置" />}
-            {result && <Alert showIcon type={result.ok ? "success" : "error"} title={result.message} />}
+            {!saved || conflict ? (
+                <Alert
+                    showIcon
+                    type="error"
+                    title={result?.message || (conflict ? "存储配置已在其他页面更新" : "无法读取当前工作区的存储配置")}
+                    action={<Button loading={action === "loading"} onClick={reload}>读取已保存配置</Button>}
+                />
+            ) : result && <Alert showIcon type={result.ok ? "success" : "error"} title={result.message} />}
             <div className="flex flex-wrap gap-3">
-                <Button type="primary" htmlType="submit" disabled={disabled}>{verifyBeforeSaving ? "验证并保存" : "保存配置"}</Button>
-                <Button onClick={() => void check()} loading={checking} disabled={initial.error}>验证连接</Button>
+                <Button type="primary" htmlType="submit" loading={action === "saving"} disabled={disabled || !dirty || conflict}>{verifyBeforeSaving ? "验证并保存" : "保存配置"}</Button>
+                <Button onClick={check} loading={action === "checking"} disabled={disabled}>验证连接</Button>
             </div>
         </form>
     );

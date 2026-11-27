@@ -20,10 +20,10 @@ import { getActiveUserScope } from "@/lib/user-scope";
 import { runLocalDepthEstimation } from "@/services/depth-runtime";
 import { runLocalLineartEstimation } from "@/services/lineart-runtime";
 import { runLocalPoseEstimation } from "@/services/pose-runtime";
-import { resolveImageUrl, setImageBlob } from "@/services/image-storage";
+import { resolveImageUrl } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { LocalRuntimeClientError } from "@/services/local-runtime-session";
-import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
+import { storageProviderForUpload, storeProviderFile } from "@/services/storage-provider";
 import { useLocalRuntimeStore } from "@/stores/use-local-runtime-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
@@ -171,6 +171,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
         updateState({ status: "processing", sourceNodeId: input.id, sourceFingerprint: currentFingerprint, outputKind: "image", errorCode: undefined, errorMessage: undefined, startedAt, updatedAt: startedAt });
         let posterObjectUrl = "";
         try {
+            const provider = storageProviderForUpload();
             let conversionSourceUrl = sourceUrl;
             if (inputKind === "video") {
                 const captured = await captureVideoPoster(sourceUrl, { signal: controller.signal, maxWidth: 1024 });
@@ -196,10 +197,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                 : await convertImageLocally(conversionSourceUrl, state.operation, { signal: controller.signal, maxDimension: 1024 });
             if (controller.signal.aborted) return;
             const key = localConversionStorageKey(node.id, currentFingerprint, state.operation);
-            const provider = getActiveStorageProvider();
-            const { storageKey, url } = provider
-                ? await storeProviderFile(result.blob, { kind: "image", key, filename: `${state.operation}.png`, signal: controller.signal, provider })
-                : { storageKey: key, url: await setImageBlob(key, result.blob) };
+            const { storageKey, url } = await storeProviderFile(result.blob, { kind: "image", key, filename: `${state.operation}.png`, signal: controller.signal, provider });
             const completedAt = new Date().toISOString();
             const detectedPeople = state.operation === "pose" && "personCount" in result && typeof result.personCount === "number" ? result.personCount : undefined;
             const completedPatch = {

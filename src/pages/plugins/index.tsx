@@ -1,7 +1,7 @@
 import { CollectionToolbar } from "@/components/layout/collection-toolbar";
 import { App, Button, Input, Modal, Select, Typography } from "antd";
 import { Switch } from "@/components/ui/base/switch";
-import { AudioLines, CalendarDays, CheckCircle2, Clock3, ExternalLink, Film, FolderOpen, Image as ImageIcon, MessageSquareText, PlugZap, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { AudioLines, CalendarDays, CheckCircle2, Clock3, ExternalLink, Film, FolderOpen, Image as ImageIcon, MessageSquareText, PlugZap, Search, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
@@ -14,13 +14,9 @@ import { PROMPT_OPTIMIZER_PLUGIN_ID } from "@/lib/plugins/builtin/prompt-optimiz
 import { RUNNINGHUB_PLUGIN_ID } from "@/lib/plugins/builtin/workflows";
 import { isOfficialApplicationPluginId } from "@/lib/plugins/official-applications";
 import type { PluginManifest, PluginManifestV2, RegisteredPlugin } from "@/lib/plugins/plugin-types";
-import { getEagleLibrary, type EagleFolder } from "@/services/api/eagle";
-import { fetchPlugins, setUserPluginEnabled, type BackendPlugin, type PluginState } from "@/services/api/plugins";
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { isLocalRuntimeMode } from "@/lib/runtime-mode";
-import { workspaceCapabilities } from "@/services/workspace-mode";
 
 import { PluginDetailsModal } from "./plugin-documentation-modals";
 import "./plugins.css";
@@ -72,18 +68,14 @@ export default function PluginsPage() {
     const brandName = useAppearanceStore((state) => state.appearance.brandName);
     const user = useUserStore((state) => state.user);
     const features = useUserStore((state) => state.features);
-    const localRuntime = isLocalRuntimeMode() || workspaceCapabilities().local;
-    const visibleProtocolSectionMeta = protocolSectionMeta;
     const installations = usePluginStore((state) => state.installations);
     const ensurePlugin = usePluginStore((state) => state.ensurePlugin);
     const setEnabled = usePluginStore((state) => state.setEnabled);
-    const setRuntimeStatuses = usePluginStore((state) => state.setRuntimeStatuses);
-    const setPluginStates = usePluginStore((state) => state.setPluginStates);
-    const pluginStates = usePluginStore((state) => state.pluginStates);
     const updateConfig = usePluginStore((state) => state.updateConfig);
     const builtinPlugins = useMemo(() => listRegisteredPlugins(), []);
-    const [backendPlugins, setBackendPlugins] = useState<BackendPlugin[]>([]);
-    const [backendPluginsLoading, setBackendPluginsLoading] = useState(false);
+    const visiblePlugins = useMemo(() => builtinPlugins.filter(({ manifest }) => manifest.id !== RUNNINGHUB_PLUGIN_ID && (
+        user?.role === "admin" || features.systemPluginsVisibleToUsers || isOfficialApplicationPluginId(manifest.id)
+    )), [builtinPlugins, features.systemPluginsVisibleToUsers, user?.role]);
     const [settingsPluginId, setSettingsPluginId] = useState<string | null>(null);
     const [detailsPluginId, setDetailsPluginId] = useState<string | null>(null);
     const [detailsRestoreFocus, setDetailsRestoreFocus] = useState(false);
@@ -92,68 +84,22 @@ export default function PluginsPage() {
     const [statusFilter, setStatusFilter] = useState<"all" | "enabled" | "disabled">("all");
     const [trustFilter, setTrustFilter] = useState<"all" | "trusted">("all");
     const [eagleBaseUrl, setEagleBaseUrl] = useState("http://localhost:41595");
-    const [eagleAutoUploadGenerated, setEagleAutoUploadGenerated] = useState(true);
-    const [eagleGeneratedFolderId, setEagleGeneratedFolderId] = useState("");
-    const [eagleFolders, setEagleFolders] = useState<EagleFolder[]>([]);
-    const [eagleFoldersLoading, setEagleFoldersLoading] = useState(false);
-    const [eagleFoldersError, setEagleFoldersError] = useState("");
 
     useEffect(() => {
         for (const plugin of builtinPlugins) ensurePlugin(plugin.manifest);
     }, [builtinPlugins, ensurePlugin]);
-
-    const reloadBackendPlugins = async () => {
-        if (localRuntime) {
-            setBackendPlugins([]);
-            setPluginStates({});
-            return;
-        }
-        setBackendPluginsLoading(true);
-        try {
-            const result = await fetchPlugins();
-            setBackendPlugins(result.plugins);
-            setPluginStates(result.states);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "读取插件中心失败");
-            setBackendPlugins([]);
-        } finally {
-            setBackendPluginsLoading(false);
-        }
-    };
-
-    useEffect(() => {
-        void reloadBackendPlugins();
-    }, [localRuntime, user?.id]);
-
-    const remotePlugins = useMemo(() => backendPlugins.map(toRegisteredPlugin), [backendPlugins]);
-    const registeredPlugins = useMemo(() => {
-        const byId = new Map(builtinPlugins.map((plugin) => [plugin.manifest.id, plugin]));
-        for (const plugin of remotePlugins) byId.set(plugin.manifest.id, plugin);
-        return [...byId.values()];
-    }, [builtinPlugins, remotePlugins]);
-    const backendPluginById = useMemo(() => new Map(backendPlugins.map((plugin) => [plugin.manifest.id, plugin])), [backendPlugins]);
 
     const eagle = installations.find((item) => item.manifest.id === EAGLE_PLUGIN_ID);
 
     useEffect(() => {
         const configured = eagle?.config.baseUrl;
         if (typeof configured === "string" && configured.trim()) setEagleBaseUrl(configured);
-        const autoUpload = eagle?.config.autoUploadGenerated;
-        setEagleAutoUploadGenerated(autoUpload !== false && autoUpload !== "false");
-        const folderId = eagle?.config.generatedFolderId;
-        setEagleGeneratedFolderId(typeof folderId === "string" ? folderId : "");
-    }, [eagle?.config.baseUrl, eagle?.config.autoUploadGenerated, eagle?.config.generatedFolderId]);
+    }, [eagle?.config.baseUrl]);
 
     const filteredPlugins = useMemo(() => {
         const normalizedSearch = search.trim().toLocaleLowerCase();
-        return registeredPlugins.filter((plugin) => {
-            const state = pluginStates[plugin.manifest.id];
-            const isApplicationPlugin = backendPluginById.get(plugin.manifest.id)?.management.kind === "application" || isOfficialApplicationPluginId(plugin.manifest.id);
-            if (user?.role !== "admin" && !features.systemPluginsVisibleToUsers && !isApplicationPlugin) return false;
-            const installation = installations.find((item) => item.manifest.id === plugin.manifest.id);
-            const enabled = state?.effectiveEnabled ?? Boolean(installation?.enabled);
-            const manifest = plugin.manifest;
-            if (localRuntime && manifest.id === RUNNINGHUB_PLUGIN_ID) return false;
+        return visiblePlugins.filter(({ manifest }) => {
+            const enabled = installations.some((item) => item.manifest.id === manifest.id && item.enabled);
             const contributionKinds = contributionKindsFor(manifest);
             const searchableText = [manifest.name, manifest.description, manifest.author, manifest.id, ...contributionKinds.map((kind) => categoryLabels[kind] || kind)].filter(Boolean).join(" ").toLocaleLowerCase();
             if (normalizedSearch && !searchableText.includes(normalizedSearch)) return false;
@@ -163,15 +109,15 @@ export default function PluginsPage() {
             if (statusFilter === "disabled" && enabled) return false;
             return true;
         });
-    }, [backendPluginById, categoryFilter, features.systemPluginsVisibleToUsers, installations, localRuntime, pluginStates, registeredPlugins, search, statusFilter, trustFilter, user?.role]);
+    }, [categoryFilter, installations, search, statusFilter, trustFilter, visiblePlugins]);
 
     const pluginSections = useMemo(
         () =>
             [
-                ...visibleProtocolSectionMeta.map((section) => ({ ...section, plugins: filteredPlugins.filter((plugin) => pluginMatchesCategory(plugin.manifest, section.key)) })),
+                ...protocolSectionMeta.map((section) => ({ ...section, plugins: filteredPlugins.filter((plugin) => pluginMatchesCategory(plugin.manifest, section.key)) })),
                 { key: "other", label: "应用插件", description: "画布、素材与工作流扩展", icon: PlugZap, plugins: filteredPlugins.filter((plugin) => pluginMatchesCategory(plugin.manifest, "other")) },
             ].filter((section) => categoryFilter === "all" || section.key === categoryFilter),
-        [categoryFilter, filteredPlugins, visibleProtocolSectionMeta],
+        [categoryFilter, filteredPlugins],
     );
 
     const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -184,61 +130,24 @@ export default function PluginsPage() {
     };
 
     const categoryCounts = useMemo(() => {
-        const visiblePlugins = registeredPlugins.filter((plugin) => {
-            if (localRuntime && plugin.manifest.id === RUNNINGHUB_PLUGIN_ID) return false;
-            return user?.role === "admin" || features.systemPluginsVisibleToUsers || isOfficialApplicationPluginId(plugin.manifest.id);
-        });
         const counts: Record<string, number> = { all: visiblePlugins.length, text: 0, image: 0, video: 0, audio: 0, other: 0 };
         for (const plugin of visiblePlugins) {
-            for (const section of visibleProtocolSectionMeta) {
+            for (const section of protocolSectionMeta) {
                 if (pluginMatchesCategory(plugin.manifest, section.key)) counts[section.key] += 1;
             }
             if (pluginMatchesCategory(plugin.manifest, "other")) counts.other += 1;
         }
         return counts;
-    }, [features.systemPluginsVisibleToUsers, localRuntime, registeredPlugins, user?.role, visibleProtocolSectionMeta]);
+    }, [visiblePlugins]);
 
-    const settingsPlugin = settingsPluginId ? registeredPlugins.find((plugin) => plugin.manifest.id === settingsPluginId) : undefined;
+    const settingsPlugin = settingsPluginId ? visiblePlugins.find((plugin) => plugin.manifest.id === settingsPluginId) : undefined;
     const settingsInstallation = settingsPlugin ? installations.find((item) => item.manifest.id === settingsPlugin.manifest.id) : undefined;
-    const settingsEnabled = settingsPlugin ? (pluginStates[settingsPlugin.manifest.id]?.effectiveEnabled ?? Boolean(settingsInstallation?.enabled)) : false;
-    const detailsPlugin = detailsPluginId ? registeredPlugins.find((plugin) => plugin.manifest.id === detailsPluginId) : undefined;
+    const settingsEnabled = Boolean(settingsInstallation?.enabled);
+    const detailsPlugin = detailsPluginId ? visiblePlugins.find((plugin) => plugin.manifest.id === detailsPluginId) : undefined;
 
-    const hasPluginConfiguration = (plugin: RegisteredPlugin) => Boolean(plugin.manifest.configuration?.fields?.length);
-    const canConfigurePlugin = (plugin: RegisteredPlugin) => localRuntime ? hasPluginConfiguration(plugin) : Boolean(pluginStates[plugin.manifest.id]?.canConfigure) && (hasPluginConfiguration(plugin) || plugin.manifest.id === RUNNINGHUB_PLUGIN_ID);
-
-    const isPluginEnabled = (plugin: RegisteredPlugin, installation = installations.find((item) => item.manifest.id === plugin.manifest.id)) => pluginStates[plugin.manifest.id]?.effectiveEnabled ?? Boolean(installation?.enabled);
-
-    const togglePlugin = async (plugin: RegisteredPlugin, enabled: boolean) => {
-        try {
-            if (localRuntime) {
-                setEnabled(plugin.manifest.id, enabled);
-                message.success(`${plugin.manifest.name}${enabled ? "已启用" : "已停用"}`);
-                return;
-            }
-            const next = await setUserPluginEnabled(plugin.manifest.id, enabled);
-            setEnabled(plugin.manifest.id, enabled);
-            setPluginStates({ ...usePluginStore.getState().pluginStates, [next.pluginId]: next });
-            if (next.pluginId === RUNNINGHUB_PLUGIN_ID) {
-                setRuntimeStatuses({ ...usePluginStore.getState().runtimeStatuses, [next.pluginId]: next.effectiveEnabled ? "enabled" : "disabled" });
-            }
-            message.success(`${plugin.manifest.name}${enabled ? "已启用" : "已停用"}`);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "更新插件状态失败");
-        }
-    };
-
-    const loadEagleFolders = async (url = eagleBaseUrl) => {
-        setEagleFoldersLoading(true);
-        setEagleFoldersError("");
-        try {
-            const result = await getEagleLibrary(url.trim().replace(/\/$/, ""));
-            setEagleFolders(result.library.folders || []);
-        } catch (reason) {
-            setEagleFoldersError(reason instanceof Error ? reason.message : "读取 Eagle 文件夹失败");
-            setEagleFolders([]);
-        } finally {
-            setEagleFoldersLoading(false);
-        }
+    const togglePlugin = (plugin: RegisteredPlugin, enabled: boolean) => {
+        setEnabled(plugin.manifest.id, enabled);
+        message.success(plugin.manifest.name + (enabled ? "已启用" : "已停用"));
     };
 
     const saveEagleConfig = () => {
@@ -247,7 +156,7 @@ export default function PluginsPage() {
             message.error("Eagle 地址必须以 http:// 或 https:// 开头");
             return;
         }
-        updateConfig(EAGLE_PLUGIN_ID, { baseUrl, autoUploadGenerated: eagleAutoUploadGenerated, generatedFolderId: eagleGeneratedFolderId });
+        updateConfig(EAGLE_PLUGIN_ID, { baseUrl });
         message.success("Eagle 插件配置已保存");
     };
 
@@ -267,7 +176,7 @@ export default function PluginsPage() {
                                 </span>
                                 <span>{categoryCounts.all}</span>
                             </button>
-                            {visibleProtocolSectionMeta.map((section) => {
+                            {protocolSectionMeta.map((section) => {
                                 const SectionIcon = section.icon;
                                 return (
                                     <button
@@ -295,11 +204,7 @@ export default function PluginsPage() {
                         </nav>
                     </aside>
                     <div className="plugins-page-content">
-                        <CollectionToolbar label="插件筛选" trailing={<div className="plugins-toolbar-actions">
-                                <Button icon={<RefreshCw className="size-4" />} loading={backendPluginsLoading} onClick={() => void reloadBackendPlugins()}>
-                                    刷新插件
-                                </Button>
-                            </div>}>
+                        <CollectionToolbar label="插件筛选">
                             <Input
                                 className="plugins-search"
                                 prefix={<Search className="size-4 text-foreground/38" aria-hidden="true" />}
@@ -356,13 +261,10 @@ export default function PluginsPage() {
                                                 <div className="plugins-grid">
                                                     {section.plugins.map((plugin) => {
                                                         const installation = installations.find((item) => item.manifest.id === plugin.manifest.id);
-                                                        const remote = backendPluginById.get(plugin.manifest.id);
-                                                        const enabled = isPluginEnabled(plugin, installation);
+                                                        const enabled = Boolean(installation?.enabled);
                                                         const trusted = Boolean(plugin.manifest.trusted);
-                                                        const state = pluginStates[plugin.manifest.id];
-                                                        const sourceLabel = pluginSourceLabel(plugin, state);
-                                                        const canConfigure = canConfigurePlugin(plugin);
-                                                        const canToggle = localRuntime ? true : Boolean(state?.canToggle);
+                                                        const sourceLabel = pluginSourceLabel(plugin);
+                                                        const canConfigure = Boolean(plugin.manifest.configuration?.fields?.length);
                                                         return (
                                                             <section key={plugin.manifest.id} className={`product-collection-card plugin-card library-card-surface${trusted ? " is-trusted" : ""}`}>
                                                                 <button
@@ -430,15 +332,13 @@ export default function PluginsPage() {
                                                                 <div className="plugin-card-actions">
                                                                     <span role="status" className={`settings-channel-status ${enabled ? "is-ready" : ""}`}>
                                                                         <i aria-hidden="true" />
-                                                                        {!state?.platformAvailable && state?.blockedReason ? state.blockedReason : enabled ? "已启用" : "已停用"}
+                                                                        {enabled ? "已启用" : "已停用"}
                                                                     </span>
                                                                     <Switch
                                                                         className="plugin-state-switch"
-                                                                        disabled={!canToggle}
                                                                         checked={enabled}
                                                                         aria-label={`${plugin.manifest.name}，当前${enabled ? "已启用，点击停用" : "已停用，点击启用"}`}
-                                                                        title={state?.blockedReason}
-                                                                        onChange={(checked) => void togglePlugin(plugin, checked)}
+                                                                        onChange={(checked) => togglePlugin(plugin, checked)}
                                                                     />
                                                                     {canConfigure ? (
                                                                         <Button
@@ -453,9 +353,9 @@ export default function PluginsPage() {
                                                                     ) : null}
                                                                 </div>
 
-                                                                {installation?.lastError || remote?.error ? (
+                                                                {installation?.lastError ? (
                                                                     <Typography.Text type="danger" className="plugin-error" role="alert">
-                                                                        {installation?.lastError || remote?.error}
+                                                                        {installation?.lastError}
                                                                     </Typography.Text>
                                                                 ) : null}
                                                             </section>
@@ -526,33 +426,6 @@ export default function PluginsPage() {
                                                     <Input id="eagle-base-url" aria-label="Eagle 本地 API 地址" value={eagleBaseUrl} onChange={(event) => setEagleBaseUrl(event.target.value)} placeholder="http://localhost:41595" />
                                                     <p>Eagle 必须在本机运行；{brandName}通过插件直接读取和写入 Eagle 原始文件。</p>
                                                 </div>
-                                                <div className="min-w-0">
-                                                    <div className="plugin-setting-label-row">
-                                                        <label htmlFor="eagle-auto-upload-generated">自动归档生成结果</label>
-                                                        <Switch id="eagle-auto-upload-generated" checked={eagleAutoUploadGenerated} onChange={setEagleAutoUploadGenerated} aria-label="自动归档生成结果到 Eagle" />
-                                                    </div>
-                                                    <p>图片、视频和音频生成成功后，自动写入 Eagle；{brandName}本地素材仍会保留。</p>
-                                                </div>
-                                                <div className="min-w-0">
-                                                    <div className="plugin-setting-label-row">
-                                                        <label htmlFor="eagle-generated-folder">生成结果写入文件夹</label>
-                                                        <Button type="link" size="small" loading={eagleFoldersLoading} onClick={() => void loadEagleFolders()}>
-                                                            读取文件夹
-                                                        </Button>
-                                                    </div>
-                                                    <Select
-                                                        id="eagle-generated-folder"
-                                                        aria-label="生成结果写入文件夹"
-                                                        showSearch
-                                                        allowClear
-                                                        value={eagleGeneratedFolderId || undefined}
-                                                        placeholder="Eagle 根目录"
-                                                        optionFilterProp="label"
-                                                        options={[{ value: "__root__", label: "Eagle 根目录" }, ...eagleFolderOptions(eagleFolders)]}
-                                                        onChange={(value) => setEagleGeneratedFolderId(value === "__root__" || !value ? "" : value)}
-                                                    />
-                                                    <p>{eagleFoldersError || "默认写入 Eagle 根目录；选择文件夹后按 Eagle 原始目录归档。"}</p>
-                                                </div>
                                             </div>
                                             <div className="plugin-settings-actions">
                                                 <Button type="primary" icon={<CheckCircle2 className="size-4" />} onClick={saveEagleConfig}>
@@ -570,20 +443,6 @@ export default function PluginsPage() {
                                         <div className="rounded-[var(--r-md)] border border-border/60 bg-muted/25 px-3 py-3 text-[var(--fs-body)] leading-6 text-foreground/70">
                                             <p>在创作页或图片、视频节点的提示词编辑器中使用“优化”按钮，即可让当前文本模型整理提示词。</p>
                                             <p className="mt-2 text-[var(--fs-micro)] text-foreground/50">插件不会自动覆盖原提示词，只有点击“采用”后才会回填到当前输入框。</p>
-                                        </div>
-                                    ) : settingsPlugin.manifest.id === RUNNINGHUB_PLUGIN_ID ? (
-                                        <div className="plugin-settings-empty">
-                                            <p>RunningHub 的 API Key、Workflow / App 和字段映射在宿主设置页维护。</p>
-                                            <Button
-                                                type="primary"
-                                                icon={<ExternalLink className="size-4" />}
-                                                onClick={() => {
-                                                    setSettingsPluginId(null);
-                                                    navigate("/settings?section=runninghub");
-                                                }}
-                                            >
-                                                打开工作流设置
-                                            </Button>
                                         </div>
                                     ) : (
                                         <div className="plugin-settings-empty">
@@ -622,14 +481,10 @@ function formatPluginDate(value?: string) {
     return Number.isFinite(timestamp) ? pluginDateFormatter.format(timestamp) : "未记录";
 }
 
-function toRegisteredPlugin(plugin: BackendPlugin): RegisteredPlugin {
-    return { manifest: plugin.manifest, source: plugin.source };
-}
-
-function pluginSourceLabel(plugin: RegisteredPlugin, state?: PluginState) {
+function pluginSourceLabel(plugin: RegisteredPlugin) {
     if (plugin.source === "uploaded") return "自定义插件";
     if (plugin.source === "system") return "系统插件";
-    if (state?.canToggle || isOfficialApplicationPluginId(plugin.manifest.id)) return "官方插件";
+    if (isOfficialApplicationPluginId(plugin.manifest.id)) return "官方插件";
     return "系统插件";
 }
 
@@ -660,20 +515,4 @@ function pluginMatchesCategory(manifest: PluginManifest | PluginManifestV2, cate
 
 function capabilityLabel(value: string) {
     return ({ text: "文本", image: "图片", video: "视频", audio: "音频" } as Record<string, string>)[value] || value;
-}
-
-function eagleFolderOptions(folders: EagleFolder[]) {
-    const byId = new Map(folders.map((folder) => [folder.id, folder]));
-    const pathFor = (folder: EagleFolder) => {
-        const path: string[] = [];
-        const seen = new Set<string>();
-        let current: EagleFolder | undefined = folder;
-        while (current && !seen.has(current.id)) {
-            seen.add(current.id);
-            path.unshift(current.name);
-            current = current.parentId ? byId.get(current.parentId) : undefined;
-        }
-        return path.join(" / ");
-    };
-    return folders.map((folder) => ({ value: folder.id, label: pathFor(folder) })).sort((left, right) => left.label.localeCompare(right.label, "zh-CN"));
 }

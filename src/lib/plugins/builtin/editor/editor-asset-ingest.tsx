@@ -14,10 +14,9 @@ import { mediaMimeTypeFromName, probeMediaDurationMs } from "@/lib/media-metadat
 import { makeClipFromAsset } from "@/lib/timeline/asset-ingest";
 import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_SUBTITLE_TRACK_ID, DEFAULT_VIDEO_TRACK_ID } from "@/lib/timeline/timeline-tracks";
 import { linkProjectAsset } from "@/services/api/projects";
-import { uploadResourceFile, type ResourceUploadMeta } from "@/services/api/resources";
 import { putWorkspaceAsset } from "@/services/api/workspace-data";
 import { resolveMediaUrl } from "@/services/file-storage";
-import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
+import { storageProviderForUpload, storeProviderFile } from "@/services/storage-provider";
 import type { ProjectAsset } from "@/services/api/projects";
 import type { TimelineProject } from "@/types/timeline";
 
@@ -379,7 +378,7 @@ function EditorAssetIngestSession() {
                 return !known && !duplicated;
             });
             const skipped = media.length - toImport.length;
-            const provider = getActiveStorageProvider();
+            const provider = toImport.length ? storageProviderForUpload() : undefined;
             // 逐文件导入：单文件失败不中断整批，汇总失败数提示。
             const linkedIds: string[] = [];
             const linkInput = (file: File, kind: "image" | "video" | "audio", assetId: string) => ({
@@ -393,34 +392,25 @@ function EditorAssetIngestSession() {
                     // 上传前探测真实时长（视频/音频），随 meta 入库供时间线片段使用。
                     const durationMs = await probeMediaDurationMs(file);
                     assertImportOwner();
-                    const meta: ResourceUploadMeta = {};
-                    if (durationMs !== undefined) meta.durationMs = durationMs;
-                    let id: string;
                     const importKey = JSON.stringify([file.name, file.size, file.lastModified]);
-                    if (provider) {
-                        const mimeType = file.type.startsWith(`${kind}/`) ? file.type : mediaMimeTypeFromName(file.name);
-                        if (!mimeType) throw new Error("无法识别媒体格式");
-                        const size = kind === "image" ? await readUploadImageSize(file) : undefined;
-                        assertImportOwner();
-                        id = pendingProviderAssetIds.current.get(importKey) || createClientId();
-                        pendingProviderAssetIds.current.set(importKey, id);
-                        const blob = file.type === mimeType ? file : file.slice(0, file.size, mimeType);
-                        const stored = await storeProviderFile(blob, { kind, filename: file.name, key: id, provider });
-                        assertImportOwner();
-                        const now = new Date().toISOString();
-                        const asset = parseAssetRecord({
-                            id, kind, title: file.name, coverUrl: kind === "image" ? stored.url : "", status: "confirmed", tags: [],
-                            category: defaultAssetCategoryForKind(kind), source: SOURCE_UPLOADED, createdAt: now, updatedAt: now,
-                            data: { [kind === "image" ? "dataUrl" : "url"]: stored.url, storageKey: stored.storageKey, bytes: file.size,
-                                mimeType, width: size?.width || 0, height: size?.height || 0, durationMs },
-                        });
-                        const saved = await putWorkspaceAsset(id, asset);
-                        if (saved.asset?.id !== id) throw new Error("素材尚未写入工作区，请重试");
-                    } else {
-                        const resource = await uploadResourceFile(file, kind, meta);
-                        if (resource.status === "failed") throw new Error(resource.error || "资源保存失败");
-                        id = resource.id;
-                    }
+                    const mimeType = file.type.startsWith(`${kind}/`) ? file.type : mediaMimeTypeFromName(file.name);
+                    if (!mimeType) throw new Error("无法识别媒体格式");
+                    const size = kind === "image" ? await readUploadImageSize(file) : undefined;
+                    assertImportOwner();
+                    const id = pendingProviderAssetIds.current.get(importKey) || createClientId();
+                    pendingProviderAssetIds.current.set(importKey, id);
+                    const blob = file.type === mimeType ? file : file.slice(0, file.size, mimeType);
+                    const stored = await storeProviderFile(blob, { kind, filename: file.name, key: id, provider });
+                    assertImportOwner();
+                    const now = new Date().toISOString();
+                    const asset = parseAssetRecord({
+                        id, kind, title: file.name, coverUrl: kind === "image" ? stored.url : "", status: "confirmed", tags: [],
+                        category: defaultAssetCategoryForKind(kind), source: SOURCE_UPLOADED, createdAt: now, updatedAt: now,
+                        data: { [kind === "image" ? "dataUrl" : "url"]: stored.url, storageKey: stored.storageKey, bytes: file.size,
+                            mimeType, width: size?.width || 0, height: size?.height || 0, durationMs },
+                    });
+                    const saved = await putWorkspaceAsset(id, asset);
+                    if (saved.asset?.id !== id) throw new Error("素材尚未写入工作区，请重试");
                     let linked = false;
                     try {
                         assertImportOwner();

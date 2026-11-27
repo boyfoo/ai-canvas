@@ -1,10 +1,8 @@
 import { useMemo } from "react";
 import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 
-import { scopedLocalStorage } from "@/lib/user-scope";
 import { beefAPIVideoContract, isBeefAPIEndpoint } from "@/lib/beefapi-video-contracts";
 import { beefAPIImageContract } from "@/lib/beefapi-image-contracts";
 import { defaultProtocolForCapability, defaultProtocolForModel, inferProtocolCapabilityFromModel, modelProtocolCapability, normalizeModelProtocol, usesOpenAICompatibleProtocolDefault, type ModelProtocol } from "@/lib/model-protocols";
@@ -443,7 +441,6 @@ export type AiConfig = {
     canvasImageCount: string;
 };
 
-export const CONFIG_STORE_KEY = "open_ai_canvas:ai_config_store";
 export type ModelCapability = "image" | "video" | "text" | "audio";
 const CHANNEL_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
@@ -677,59 +674,32 @@ function isAiConfigReady(config: AiConfig, model: string) {
     return Boolean(model.trim() && channel.baseUrl.trim() && channelHasGenerationCredential(channel, model));
 }
 
-export const useConfigStore = create<ConfigStore>()(
-    persist(
-        (set) => ({
-            config: defaultConfig,
-            updateConfig: (key, value) =>
-                set((state) => ({
-                    config: {
-                        ...state.config,
-                        [key]: value,
-                    },
-                })),
-            replaceConfig: (config) => set({ config }),
-            mergeSystemChannels: (channels) =>
-                set((state) => {
-                    const systemChannels = channels.map((channel, index) =>
-                        createModelChannel({
-                            ...channel,
-                            id: channel.id || `system-${index + 1}`,
-                            name: channel.name || `系统渠道 ${index + 1}`,
-                            scope: "system",
-                            apiKey: channel.apiKey || "system",
-                        }),
-                    );
-                    const userChannels = state.config.channels.filter((channel) => channel.scope !== "system");
-                    return normalizeConfigSnapshot({ config: { ...state.config, channels: [...systemChannels, ...userChannels] } });
-                }),
-            isAiConfigReady: (config, model) => isAiConfigReady(config, model),
-        }),
-        {
-            name: CONFIG_STORE_KEY,
-            storage: createJSONStorage(() => scopedLocalStorage),
-            partialize: (state) => ({ config: configWithoutCachedSecrets(state.config) }),
-            merge: (persisted, current) => {
-                const persistedState = (persisted || {}) as Partial<ConfigStore>;
-                return {
-                    ...current,
-                    ...normalizeConfigSnapshot({ config: persistedState.config }),
-                };
+export const useConfigStore = create<ConfigStore>()((set) => ({
+    config: defaultConfig,
+    updateConfig: (key, value) =>
+        set((state) => ({
+            config: {
+                ...state.config,
+                [key]: value,
             },
-        },
-    ),
-);
-
-// The canonical local workspace restores credentials at startup. Browser
-// storage only caches presentation/preferences, never an extra plaintext copy.
-export function configWithoutCachedSecrets(config: AiConfig): AiConfig {
-    return {
-        ...config,
-        apiKey: "",
-        channels: config.channels.map((channel) => ({ ...channel, apiKey: "", secretKey: "", headers: [] })),
-        runningHub: { ...config.runningHub, apiKey: "", walletApiKey: "", uploadApiKey: "" },
-    };
-}
+        })),
+    replaceConfig: (config) => set({ config }),
+    mergeSystemChannels: (channels) =>
+        set((state) => {
+            const systemChannels = channels.map((channel, index) =>
+                createModelChannel({
+                    ...channel,
+                    id: channel.id || `system-${index + 1}`,
+                    name: channel.name || `系统渠道 ${index + 1}`,
+                    scope: "system",
+                    apiKey: channel.apiKey || "system",
+                }),
+            );
+            const userChannels = state.config.channels.filter((channel) => channel.scope !== "system");
+            return normalizeConfigSnapshot({ config: { ...state.config, channels: [...systemChannels, ...userChannels] } });
+        }),
+    isAiConfigReady: (config, model) => isAiConfigReady(config, model),
+}));
 
 export function normalizeConfigSnapshot(snapshot: ConfigStoreSnapshot | undefined = {}) {
     // 坏存储/旧版本快照可能是 undefined 或缺 config，兜底为 defaultConfig，保证渲染不崩溃

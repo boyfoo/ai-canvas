@@ -24,8 +24,7 @@ function storageKeyOf(asset: NewAsset) {
     return "storageKey" in asset.data ? asset.data.storageKey : undefined;
 }
 
-/** Native/hosted confirm only resource-backed rows; browser-local IndexedDB is the product store. */
-export function isDirectorCanonicalPersistSource(input: { storageKey?: string; pendingRemoteUpload?: boolean }) {
+export function isDirectorCanonicalPersistSource(input: { storageKey?: string }) {
     return isCanonicalWorkspaceMediaPersistSource(input);
 }
 
@@ -35,25 +34,17 @@ export function findWorkspaceAssetIdByStorageKey(storageKey?: string) {
     return useAssetStore.getState().assets.find((asset) => "storageKey" in asset.data && asset.data.storageKey === key)?.id;
 }
 
-/**
- * Create an explicit library draft, then commit through the typed workspace
- * asset boundary. Desktop/hosted PUT the owned asset; browser-local still
- * flushes IndexedDB. Blob/IDB-only desktop fallbacks keep the draft and do
- * not claim a save. Skip PUT only with a successful ensure receipt.
- */
 export async function persistDirectorLibraryAsset(input: {
     asset: NewAsset;
     signal?: AbortSignal;
     existingAssetId?: string;
     existingPersisted?: boolean;
-    pendingRemoteUpload?: boolean;
 }): Promise<DirectorLibraryPersistResult> {
     const { signal } = input;
     throwIfAborted(signal);
 
     const canonical = isDirectorCanonicalPersistSource({
         storageKey: storageKeyOf(input.asset),
-        pendingRemoteUpload: input.pendingRemoteUpload,
     });
 
     const existingId = input.existingAssetId?.trim();
@@ -65,7 +56,7 @@ export async function persistDirectorLibraryAsset(input: {
             }
             let confirmed = canonical;
             try {
-                await persistWorkspaceAssetLink({ asset: live, signal, source: "uploaded" });
+                await persistWorkspaceAssetLink({ asset: live, signal });
             } catch (error) {
                 if (!(error instanceof WorkspaceAssetMediaPendingError)) throw error;
                 confirmed = false;
@@ -80,7 +71,7 @@ export async function persistDirectorLibraryAsset(input: {
     if (!asset) throw new Error("素材写入本地失败");
     let confirmed = canonical;
     try {
-        await persistWorkspaceAssetLink({ asset, signal, source: "uploaded" });
+        await persistWorkspaceAssetLink({ asset, signal });
     } catch (error) {
         if (!(error instanceof WorkspaceAssetMediaPendingError)) throw error;
         confirmed = false;
@@ -99,14 +90,13 @@ export async function persistDirectorImageUpload(input: {
     onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }): Promise<{ uploaded: UploadedImage; persist: DirectorLibraryPersistResult }> {
     throwIfAborted(input.signal);
-    const uploaded = await uploadImage(input.source, input.onProgress);
+    const uploaded = await uploadImage(input.source, input.onProgress, { signal: input.signal });
     throwIfAborted(input.signal);
     const persist = await persistDirectorLibraryAsset({
         asset: input.toAsset(uploaded),
         signal: input.signal,
         existingAssetId: input.existingAssetId,
         existingPersisted: input.existingPersisted,
-        pendingRemoteUpload: uploaded.pendingRemoteUpload,
     });
     return { uploaded, persist };
 }
@@ -121,14 +111,13 @@ export async function persistDirectorMediaUpload(input: {
     onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }): Promise<{ uploaded: UploadedFile; persist: DirectorLibraryPersistResult }> {
     throwIfAborted(input.signal);
-    const uploaded = await uploadMediaFile(input.source, input.prefix, input.onProgress);
+    const uploaded = await uploadMediaFile(input.source, input.prefix, input.onProgress, { signal: input.signal });
     throwIfAborted(input.signal);
     const persist = await persistDirectorLibraryAsset({
         asset: input.toAsset(uploaded),
         signal: input.signal,
         existingAssetId: input.existingAssetId,
         existingPersisted: input.existingPersisted,
-        pendingRemoteUpload: uploaded.pendingRemoteUpload,
     });
     return { uploaded, persist };
 }

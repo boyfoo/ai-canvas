@@ -6,7 +6,6 @@ import { resolveCanvasRightPanel, useCanvasAssistant, useCanvasAssistantDockable
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { queryGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { generationErrorMessage } from "@/lib/generation-error";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
@@ -140,12 +139,8 @@ function InfiniteCanvasPage() {
     const effectiveConfig = useEffectiveConfig();
     const assets = usePersonalAssetLibrary();
     const assetsHydrated = useAssetStore((state) => state.hydrated);
-    const cleanupAssetImages = useAssetStore((state) => state.cleanupImages);
     const defaultDrawingEngine = DEFAULT_DRAWING_ENGINE;
     const shortDramaEnabled = useUserStore((state) => state.features.shortDramaEnabled);
-    const storageMode = useUserStore((state) => state.storageMode);
-    const user = useUserStore((state) => state.user);
-    const localOnly = isLocalWorkspaceMode() || storageMode === "local" || user?.username === "local" || import.meta.env.VITE_CANVAS_LOCAL_MODE !== "false";
     const storedCanvasProjects = useCanvasStore((state) => state.projects);
     const workspaceCanvases = useMemo(
         () => listCanvasWorkspaceProjectCanvases(storedCanvasProjects, projectId),
@@ -262,7 +257,7 @@ function InfiniteCanvasPage() {
     const { tasks: activeTasks } = useCanvasActiveTasks(projectId, projectLoaded);
     const selectedNodeIdsRef = useRef(selectedNodeIds);
 
-    const { adoptExternalSnapshot, getHistoryCleanupContext, historyPausedRef, historyState, redoCanvas, resetHistory, undoCanvas } = useCanvasHistory({
+    const { adoptExternalSnapshot, historyPausedRef, historyState, redoCanvas, resetHistory, undoCanvas } = useCanvasHistory({
         pageUi,
         projectId,
         projectLoaded,
@@ -282,14 +277,7 @@ function InfiniteCanvasPage() {
         setShowImageInfo,
     });
 
-    const cleanupCanvasFiles = useCallback(
-        (extra?: unknown) => {
-            cleanupAssetImages({ extra, ...getHistoryCleanupContext() });
-        },
-        [cleanupAssetImages, getHistoryCleanupContext],
-    );
-
-    const { loadError, retryLoad, addedSkills, clearCanvasFiles, createAndOpenCanvas, currentProject, deleteCurrentProject, renameCurrentProject, reloadLatestCanvasProject, restoreCanvasProjectVersion, saveCanvasProject, forceSaveCanvasProject, updateProject } = useCanvasProjectLifecycle({
+    const { loadError, retryLoad, addedSkills, createAndOpenCanvas, currentProject, deleteCurrentProject, renameCurrentProject, reloadLatestCanvasProject, restoreCanvasProjectVersion, saveCanvasProject, forceSaveCanvasProject, updateProject } = useCanvasProjectLifecycle({
         adoptNodes,
         projectId,
         projectLoaded,
@@ -318,8 +306,6 @@ function InfiniteCanvasPage() {
         setProjectLoaded,
         resetHistory,
         adoptExternalSnapshot,
-        cleanupAssetImages,
-        cleanupCanvasFiles,
     });
 
     useCanvasLibTvVisualFixtures({
@@ -466,7 +452,7 @@ function InfiniteCanvasPage() {
 
     const workflowInstances = useCanvasWorkflowInstances({
         canvasId: projectId, domainProjectId: currentProject?.projectId, readOnly, nodes, nodesRef, setNodes, connectionsRef, setConnections, getCanvasCenter,
-        persist: () => saveCanvasProject({ requireRemote: false }),
+        persist: saveCanvasProject,
         focusNode: (node) => {
             const k = Math.min(1, (size.width - 96) / node.width, (size.height - 160) / node.height);
             const next = { x: size.width / 2 - (node.position.x + node.width / 2) * k, y: size.height / 2 - (node.position.y + node.height / 2) * k, k };
@@ -486,7 +472,6 @@ function InfiniteCanvasPage() {
         linkedProjectId,
         domainProjectId: currentProject?.projectId,
         projectLoaded,
-        localOnly,
         addedSkills,
         assets,
         nodes,
@@ -702,19 +687,15 @@ function InfiniteCanvasPage() {
     }, [projectId, projectLoaded, recoverDepthCaptureNodes]);
 
     const handleNodesDeleted = useCallback(
-        (removedIds: Set<string>, nextNodes: CanvasNodeData[], removedNodes: CanvasNodeData[]) => {
+        (removedIds: Set<string>) => {
             const clearDeletedId = (current: string | null) => (current && removedIds.has(current) ? null : current);
             clearDeletedNodeIds(removedIds);
             clearDeletedMediaToolNodes(removedIds);
             setRunningNodeId(clearDeletedId);
-            cleanupCanvasFiles({ projectId, nodes: nextNodes, chatSessions: chatSessionsRef.current });
         },
         [
-            cleanupCanvasFiles,
             clearDeletedMediaToolNodes,
             clearDeletedNodeIds,
-            message,
-            projectId,
             setRunningNodeId,
         ],
     );
@@ -1054,7 +1035,7 @@ function InfiniteCanvasPage() {
     const clearCanvas = useCallback(() => {
         const drawingIds = nodesRef.current.flatMap((node) => (node.type === CanvasNodeType.Drawing && node.metadata?.drawingId ? [node.metadata.drawingId] : []));
         if (drawingIds.length) {
-            void Promise.all(drawingIds.map((drawingId) => removeCanvasDrawing(projectId, drawingId))).catch(() => message.warning("画布已清空，但部分本地绘图缓存清理失败"));
+            void Promise.all(drawingIds.map((drawingId) => removeCanvasDrawing(projectId, drawingId))).catch(() => message.warning("部分画板删除失败，请稍后重试"));
         }
         setNodes([]);
         setConnections([]);
@@ -1067,8 +1048,7 @@ function InfiniteCanvasPage() {
         setEmotionNodeId(null);
         setRunningNodeId(null);
         deselectCanvas();
-        clearCanvasFiles();
-    }, [clearCanvasFiles, deselectCanvas, message, nodesRef, projectId, resetForClearCanvas, setEmotionNodeId]);
+    }, [deselectCanvas, message, nodesRef, projectId, resetForClearCanvas, setEmotionNodeId]);
 
     useCanvasKeyboard({
         pageUi,
@@ -1127,7 +1107,6 @@ function InfiniteCanvasPage() {
     } = useCanvasNodeMediaShareActions({
         projectId,
         domainProjectId: currentProject?.projectId,
-        localOnly,
         releaseCopiedNodesPastePriority,
         handleConfigNodeChange,
     });
@@ -1410,7 +1389,6 @@ function InfiniteCanvasPage() {
                                 onDeleteProject={() => projectMenu.requestDeleteCanvas(projectId)}
                                 onSave={() => void saveCanvasProject()}
                                 onForceSave={confirmForceSaveCanvas}
-                                localOnly={localOnly}
                                 libtvChrome={searchParams.get("libtvChrome") === "1"}
                                 libtvReadonlyChrome={searchParams.get("fixture") === "libtv-readonly-dense"}
                                 onImportImage={() => handleUploadRequest()}

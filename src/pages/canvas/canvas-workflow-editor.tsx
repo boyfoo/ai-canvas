@@ -9,8 +9,7 @@ import { abstractWorkflowDefinition, connectWorkflowDraft, isWorkflowOperation, 
 import { listCanvasWorkflowCapabilities } from "@/lib/canvas/workflow-capabilities";
 import { getNodeIcon } from "@/lib/canvas/node-registry";
 import { canvasProcessingRecipe } from "@/lib/canvas/canvas-processing-recipe";
-import { uploadMediaFile } from "@/services/file-storage";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import { saveCanvasWorkflow, updateCanvasWorkflow, validateCanvasWorkflow, type CanvasWorkflow, type WorkflowMediaType, type WorkflowNode, type WorkflowOperation } from "@/services/api/canvas-workflows";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 import { CanvasWorkflowEditorGraph } from "./canvas-workflow-editor-graph";
@@ -130,9 +129,8 @@ export function CanvasWorkflowEditor({ initial, operations, canvasNodes, canvasC
         const nodeId = node.id;
         setUploading(true);
         try {
-            const resource = await uploadMediaFile(file, node.mediaType);
-            const resourceId = resourceIdFromStorageKey(resource.storageKey);
-            if (!resourceId || resource.pendingRemoteUpload) throw new Error("素材尚未保存完成");
+            const { resource } = await storeWorkspaceToolMedia(file, node.mediaType, { fileName: file.name });
+            const resourceId = resource.id;
             if (alive.current) setHistory(current => ({ past: [...current.past, current.current], future: [], current: { ...current.current, definition: { ...current.current.definition, nodes: current.current.definition.nodes.map(item => item.id === nodeId ? { ...item, resourceId, useDefault: true } : item) } } }));
         } catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : "上传失败"); }
         finally { if (alive.current) setUploading(false); }

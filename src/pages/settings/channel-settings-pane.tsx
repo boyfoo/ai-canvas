@@ -14,10 +14,8 @@ import { currentModelConnectionReceipt, useModelConnectionTests } from "@/stores
 import { ModelLogo } from "@/components/model-logo";
 import beefTVAppIcon from "@/assets/app-icon.png";
 import { MODEL_SERVICE_PRESETS, isTopazUpscaleChannel, channelAllowsEmptyAPIKey, modelCatalogSource, modelProviderDefinition, serviceConnectionError, servicePresetFor } from "@/lib/model-service-presets";
-import { workspaceCapabilities } from "@/services/workspace-mode";
 import { localWorkspaceConfig } from "@/lib/user-session";
-import { readModelConfig } from "@/services/model-config-repository";
-import { commitModelConfig, flushModelConfig, getModelConfigPersistenceState, subscribeModelConfigPersistence, type ModelConfigPersistenceState } from "@/services/model-config-repository";
+import { getModelConfigPersistenceState, readModelConfig, requireModelConfigSaved, subscribeModelConfigPersistence, type ModelConfigPersistenceState } from "@/services/model-config-repository";
 import { createChannelCatalogRequests } from "@/services/channel-catalog-requests";
 import { getTransportFailureKind } from "@/services/api/request";
 import { beefAPIConnectionLabel, cancelBeefAPIConnection, disconnectBeefAPIConnection, getBeefAPIConnection, openBeefAPIWallet, startBeefAPIConnection, type BeefAPIConnectionSummary } from "@/services/api/beefapi-connection";
@@ -33,7 +31,6 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
     const { message } = App.useApp();
     const config = useConfigStore((state) => state.config);
     const replaceConfig = useConfigStore((state) => state.replaceConfig);
-    const localMode = workspaceCapabilities().local;
     const persistence = useSyncExternalStore(subscribeModelConfigPersistence, getModelConfigPersistenceState, getModelConfigPersistenceState);
     const [loadingChannelIds, setLoadingChannelIds] = useState<string[]>([]);
     const [serviceEditor, setServiceEditor] = useState<ModelChannel | null | undefined>(undefined);
@@ -161,9 +158,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
             ? latest.channels.map((item) => item.id === channel.id ? channel : item)
             : [...latest.channels, channel];
         updateChannels(channels, latest);
-        await flushModelConfig();
-        const saved = getModelConfigPersistenceState();
-        if (saved.status === "error" || saved.dirty) throw new Error(saved.error || "模型服务尚未保存，请重试");
+        await requireModelConfigSaved();
         setServiceEditor(channel);
         setEditorDirty(false);
         message.success("连接已保存，可在画布中选择模型");
@@ -182,10 +177,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
         const next = withChannels(latest, latest.channels.filter((item) => item.id !== id));
         replaceConfig(next);
         try {
-            await commitModelConfig(next);
-            await flushModelConfig();
-            const saved = getModelConfigPersistenceState();
-            if (saved.status === "error" || saved.dirty) throw new Error(saved.error || "删除尚未保存");
+            await requireModelConfigSaved();
             setDeleteFailures((items) => { const next = { ...items }; delete next[id]; return next; });
             recordChannelDelete({ scope: channel?.scope, before: latest.channels.length, after: next.channels.length });
             message.success("连接已删除并保存");
@@ -224,7 +216,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
                 message.warning(`${latestChannel.name || "当前连接"}的连接配置已改变，已忽略旧的读取结果`);
                 return;
             }
-            if (localMode && isBuiltinBeefAPIChannel(latestChannel)) {
+            if (isBuiltinBeefAPIChannel(latestChannel)) {
                 const server = await readModelConfig();
                 if (!requests.current.current(channel.id, request)) return;
                 const current = useConfigStore.getState().config;
@@ -237,7 +229,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
                     latestConfig,
                 );
             }
-            await flushModelConfig();
+            await requireModelConfigSaved();
             message.success(`${latestChannel.name || "当前连接"}模型列表已更新`);
         } catch (error) {
             if (requests.current.current(channel.id, request)) message.error(channelModelFetchErrorMessage(error));
@@ -285,7 +277,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
             const failed = results.filter((item) => !item.cancelled && !item.result.models.length);
             if (successful.length) {
                 const resultMap = new Map(successful.map((item) => [item.channel.id, item.result] as const));
-                const refreshedManagedBeefAPI = localMode && successful.some((item) => isBuiltinBeefAPIChannel(item.channel));
+                const refreshedManagedBeefAPI = successful.some((item) => isBuiltinBeefAPIChannel(item.channel));
                 const server = refreshedManagedBeefAPI ? await readModelConfig() : null;
                 const current = useConfigStore.getState().config;
                 const nextChannels = current.channels.map((channel) => {
@@ -297,7 +289,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
                 replaceConfig(server ? localWorkspaceConfig(normalizeConfigSnapshot({
                     config: mergeManagedBeefAPICatalog(updated, server.config),
                 }).config) : updated);
-                await flushModelConfig();
+                await requireModelConfigSaved();
                 message.success(`已更新 ${successful.length} 个连接的模型`);
             }
             const warnings = [

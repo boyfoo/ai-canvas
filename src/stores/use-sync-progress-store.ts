@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { getActiveUserScope } from "@/lib/user-scope";
 
 export type SyncProjectProgress = {
@@ -23,18 +22,8 @@ type SyncProgressStore = {
     isAnySyncing: () => boolean;
 };
 
-/**
- * The unload warning is a runtime concern, not a copy-parsing concern.
- * Local-first workspaces must never show a cloud-sync warning merely because
- * an intermediate progress message happens to say "saving".
- */
-export function syncBeforeUnloadMessage(progress: SyncProjectProgress[], localMode = isLocalWorkspaceMode()) {
-    if (!progress.length) return "";
-    const localOnly = progress.every((item) => item.message?.includes("本地"));
-    // Legacy source contract: localOnly ? "画布正在保存到本地，请勿关闭页面。" : "画布正在同步至云端，请勿关闭页面。"
-    return (localMode || localOnly)
-        ? "画布正在保存到本地，请勿关闭页面。"
-        : "画布正在同步至云端，请勿关闭页面。";
+export function syncBeforeUnloadMessage(progress: SyncProjectProgress[]) {
+    return progress.length ? "画布正在同步至云端，请勿关闭页面。" : "";
 }
 
 export function projectSyncProgress(projectId: string, scope = getActiveUserScope()) {

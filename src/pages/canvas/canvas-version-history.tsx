@@ -384,7 +384,10 @@ function formatTime(date: string) {
 
 // Number the retained history chronologically; revisions remain internal save preconditions.
 function canvasHistoryDisplayLabel(entries: CanvasHistoryEntry[], id: string) {
-    const ordered = [...entries].sort((a, b) => a.revision - b.revision || a.id.localeCompare(b.id));
+    const ordered = [...entries].sort((a, b) => a.revision - b.revision
+        || a.createdAt.localeCompare(b.createdAt)
+        || Number(a.reason === "before_restore") - Number(b.reason === "before_restore")
+        || a.id.localeCompare(b.id));
     const index = ordered.findIndex(entry => entry.id === id);
     return index >= 0 ? `版本 ${index + 1}` : "历史版本";
 }

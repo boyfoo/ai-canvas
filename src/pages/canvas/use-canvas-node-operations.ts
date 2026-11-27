@@ -14,7 +14,6 @@ import { canOpenCanvasNodePromptPanel } from "@/lib/canvas/canvas-node-semantics
 import { getCanvasNodeCreationDisabledReason } from "@/lib/canvas/canvas-feature-availability";
 import { CanvasNodeType, type CanvasConnection, type CanvasFolderStyle, type CanvasFolderTheme, type CanvasNodeData, type CanvasNodeMetadata, type CanvasNodeTypeId, type Position } from "@/types/canvas";
 import { cloneCanvasDrawing, removeCanvasDrawing } from "@/lib/canvas/canvas-drawing-storage";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { syncLocalCanvasSnapshot } from "@/services/local-workspace-sync";
 import type { CanvasDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
 import { useEffectiveConfig } from "@/stores/use-config-store";
@@ -412,10 +411,8 @@ export function useCanvasNodeOperations({
             });
         }
         // Persist the exact deletion before an external refresh can restore an older graph.
-        if (isLocalWorkspaceMode()) {
-            void syncLocalCanvasSnapshot(projectId, { nodes: nextNodes, connections: nextConnections })
-                .catch(error => console.error("删除节点后的本地后端同步失败", error));
-        }
+        void syncLocalCanvasSnapshot(projectId, { nodes: nextNodes, connections: nextConnections })
+            .catch(error => console.error("删除节点后同步失败", error));
     }, [pageUi, projectId, message, commitConnections, commitNodes, connectionsRef, nodesRef, onNodesDeleted, selectNodes]);
 
     const deleteNodes = useCallback((ids: Set<string>) => {

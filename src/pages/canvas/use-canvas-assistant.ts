@@ -6,7 +6,6 @@ import { createClientId } from "@/lib/client-id";
 import { ApiError } from "@/services/api/request";
 import { scopedLocalStorage } from "@/lib/user-scope";
 import { flushModelConfig, getModelConfigPersistenceState } from "@/services/model-config-repository";
-import { workspaceCapabilities } from "@/services/workspace-mode";
 import { saveCanvasForAssistant } from "@/services/assistant-canvas-save";
 import {
     activateAssistantSession,
@@ -420,12 +419,10 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged }: Options) {
         run.requestId = requestId;
         rerenderIfActive(targetCanvas);
         try {
-            if (workspaceCapabilities().local) {
-                await saveCanvasForAssistant(targetCanvas);
-                await flushModelConfig();
-                const persistence = getModelConfigPersistenceState();
-                if (persistence.dirty || persistence.status === "error") throw new Error("助手模型还没保存成功，请稍后重试");
-            }
+            await saveCanvasForAssistant(targetCanvas);
+            await flushModelConfig();
+            const persistence = getModelConfigPersistenceState();
+            if (persistence.dirty || persistence.status === "error") throw new Error("助手模型还没保存成功，请稍后重试");
             controller.signal.throwIfAborted();
             const ready = await waitForAssistant(controller.signal);
             setStatus(ready);

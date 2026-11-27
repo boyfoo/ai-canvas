@@ -8,7 +8,8 @@ import { parseBackendGenerationResult } from "@/services/api/generation-task";
 import type { GenerationTask, GenerationTaskOutput } from "@/services/api/task-center";
 import { resolveMediaUrl, type UploadedFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage, type UploadedImage } from "@/services/image-storage";
-import { ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
+import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
+import { isStorageProviderKey } from "@/services/storage-provider";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { applyGenerationConsumerEffect, generationEffectApplied } from "@/services/generation-consumer-dedupe";
@@ -69,11 +70,9 @@ export function videoMetadata(video: UploadedFile): CanvasNodeMetadata {
     };
 }
 
-export function reuseGeneratedMediaStorageKey(storageKey?: string, url?: string) {
-    const existing = storageKey?.trim();
-    if (existing) return existing;
-    const resourceId = ownedResourceIdFromMediaRef(undefined, url);
-    return resourceId ? resourceStorageKey(resourceId) : "";
+function generatedMediaSource(media?: { dataUrl?: string; url?: string; storageKey?: string }) {
+    const resourceId = resourceIdFromStorageKey(media?.storageKey);
+    return media?.dataUrl || media?.url || (resourceId ? resourceFileUrl(resourceId) : "");
 }
 
 export function audioMetadata(audio: UploadedFile): CanvasNodeMetadata {
@@ -138,8 +137,8 @@ export async function buildGenerationTaskNodeResult(node: CanvasNodeData, task: 
 
     if (mode === "image") {
         const image = result.images?.[node.metadata?.taskOutputIndex ?? 0];
-        const imageSource = image?.dataUrl || image?.url || "";
-        const reuseImageKey = reuseGeneratedMediaStorageKey(image?.storageKey, imageSource);
+        const imageSource = generatedMediaSource(image);
+        const reuseImageKey = isStorageProviderKey(image?.storageKey) ? image?.storageKey : undefined;
         if (!imageSource && !reuseImageKey) throw new Error("后端任务没有返回图片");
         if (node.metadata?.emotionEdit && !image?.dataUrl) throw new Error("后端任务没有返回图片");
         let resultDataUrl = image?.dataUrl || imageSource;
@@ -176,8 +175,8 @@ export async function buildGenerationTaskNodeResult(node: CanvasNodeData, task: 
     }
 
     if (mode === "video") {
-        const videoSource = result.video?.dataUrl || result.video?.url || "";
-        const reuseVideoKey = reuseGeneratedMediaStorageKey(result.video?.storageKey, videoSource);
+        const videoSource = generatedMediaSource(result.video);
+        const reuseVideoKey = isStorageProviderKey(result.video?.storageKey) ? result.video?.storageKey : undefined;
         if (!videoSource && !reuseVideoKey) throw new Error("后端任务没有返回视频");
         const video = reuseVideoKey
             ? {
@@ -213,8 +212,8 @@ export async function buildGenerationTaskNodeResult(node: CanvasNodeData, task: 
     }
 
     if (mode === "audio") {
-        const audioSource = result.audio?.dataUrl || result.audio?.url || "";
-        const reuseAudioKey = reuseGeneratedMediaStorageKey(result.audio?.storageKey, audioSource);
+        const audioSource = generatedMediaSource(result.audio);
+        const reuseAudioKey = isStorageProviderKey(result.audio?.storageKey) ? result.audio?.storageKey : undefined;
         if (!audioSource && !reuseAudioKey) throw new Error("后端任务没有返回音频");
         const audio = reuseAudioKey
             ? { url: await mediaIO.resolveMediaUrl(reuseAudioKey, audioSource), storageKey: reuseAudioKey, durationMs: result.audio?.durationMs, bytes: result.audio?.bytes || 0, mimeType: result.audio?.mimeType || "audio/mpeg" }

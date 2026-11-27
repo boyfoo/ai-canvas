@@ -1,8 +1,4 @@
-import { waitForRetryDelay } from "@/lib/retry-delay";
-import { isLocalRuntimeMode } from "@/lib/runtime-mode";
-import { createClientId } from "@/lib/client-id";
 import { http, apiBaseURL, ApiError, type HttpRequestConfig } from "@/services/api/request";
-import { startOperation } from "@/stores/use-operation-progress";
 
 export type RemoteResource = {
     id: string;
@@ -28,11 +24,6 @@ export type RemoteResource = {
     updatedAt: string;
 };
 
-export type AccountFileStorageUsage = {
-    usedBytes: number;
-    totalBytes: number;
-};
-
 export async function prepareResourcePlayback(id: string, config?: HttpRequestConfig) {
     const data = await http.post<{ resource: RemoteResource }>(`/resources/${encodeURIComponent(id)}/playback`, {}, config);
     return data.resource;
@@ -56,38 +47,12 @@ export type ResourceUploadMeta = {
     idempotencyKey?: string;
 };
 
-/**
- * 资源直传失败。
- *
- * `permanent` 是这条边界上唯一重要的信息：媒体直传失败后，调用方默认会把文件留在本机
- * IndexedDB；后端暂时不可用时由本地工作区继续保留素材。
- * 但鉴权失效、越权、请求本身不合法这几类失败重传多少次都是同样结果，把它们也归入
- * "稍后自动同步" 等于向用户撒谎，必须当场抛出。
- */
-export class ResourceUploadError extends Error {
-    readonly status?: number;
-    /** true 表示重试不会自愈，调用方不得降级为本地暂存。 */
-    readonly permanent: boolean;
-
-    constructor(message: string, options: { status?: number; permanent: boolean; cause?: unknown }) {
-        super(message, options.cause === undefined ? undefined : { cause: options.cause });
-        this.name = "ResourceUploadError";
-        this.status = options.status;
-        this.permanent = options.permanent;
-    }
-}
-
 const resourceCache = new Map<string, RemoteResource>();
 const resourceRequests = new Map<string, Promise<RemoteResource>>();
 const missingResourceIds = new Set<string>();
 
 export function resourceStorageKey(id: string) {
     return `resource:${id}`;
-}
-
-export async function getAccountFileStorageUsage() {
-    const data = await http.get<{ usage: AccountFileStorageUsage }>("/resources/storage-usage");
-    return data.usage;
 }
 
 export async function syncResourceToArkPrivateAsset(id: string) {
@@ -139,121 +104,8 @@ function resourceIdFromTrustedLocalFileUrl(url: string) {
     }
 }
 
-// 超过该阈值（与后端单请求 multipart 上限 50MB 一致）的本地媒体走分片上传，避免大视频导入失败。
-const CHUNK_UPLOAD_THRESHOLD = 50 << 20;
-const CHUNK_UPLOAD_RETRIES = 2;
-
-export async function uploadResourceFile(
-    file: Blob,
-    kind: "image" | "video" | "audio" | "file",
-    meta?: ResourceUploadMeta,
-    onProgress?: (uploadedBytes: number, totalBytes: number) => void,
-): Promise<RemoteResource> {
-    const name = meta?.fileName || (file instanceof File ? file.name : `${kind}.${extensionFromMime(file.type, kind)}`);
-    const progress = startOperation(name, { totalBytes: file.size, detail: isLocalRuntimeMode() ? "正在保存到本地资源目录" : "正在准备上传" });
-    const report = (loaded: number, total: number) => { progress.progress(loaded, total); onProgress?.(loaded, total); };
-    // 分片与 multipart 两条路径的失败都要归一成 ResourceUploadError，
-    // 否则调用方只能靠文案猜测该重试还是该报错。
-    try {
-        if (file.size > CHUNK_UPLOAD_THRESHOLD) {
-            const resource = await uploadFileInChunks(file, name, kind, meta, report);
-            rememberResource(resource);
-            progress.done("文件已确认并保存");
-            return resource;
-        }
-        const formData = new FormData();
-        formData.append("kind", kind);
-        formData.append("file", file, name);
-        if (meta?.width) formData.append("width", String(Math.round(meta.width)));
-        if (meta?.height) formData.append("height", String(Math.round(meta.height)));
-        if (meta?.durationMs) formData.append("durationMs", String(Math.round(meta.durationMs)));
-        const data = await http.post<{ resource: RemoteResource }>("/resources", formData, {
-            ...uploadConfig(meta?.idempotencyKey),
-            onUploadProgress: ({ loaded, total }) => {
-                if (total && total > 0) report(Math.min(file.size, file.size * loaded / total), file.size);
-                else progress.progress(loaded);
-            },
-        });
-        rememberResource(data.resource);
-        progress.done("文件已确认并保存");
-        return data.resource;
-    } catch (error) {
-        
-        progress.fail("文件保存未完成，请查看上传提示后重试");
-        throw normalizeUploadError(error);
-    }
-}
-
-// 分片上传：POST 开始会话 → 逐片 PUT 原始二进制（每片 8MB）→ POST 合并落库。
-// 同一次上传重试复用会话，只重传尚未确认完整收到的片。
-async function uploadFileInChunks(file: Blob, name: string, kind: "image" | "video" | "audio" | "file", meta: ResourceUploadMeta | undefined, onProgress?: (uploadedBytes: number, totalBytes: number) => void) {
-    const retryMeta = { ...meta, idempotencyKey: meta?.idempotencyKey || `resource-upload:${createClientId()}` };
-    for (let attempt = 0; attempt < CHUNK_UPLOAD_RETRIES; attempt++) {
-        try {
-            return await runChunkedUpload(file, name, kind, retryMeta, onProgress);
-        } catch (error) {
-            if (error instanceof ResourceUploadError && error.permanent) throw error;
-            if (attempt === CHUNK_UPLOAD_RETRIES - 1) throw error;
-            await prepareChunkRetry(error);
-        }
-    }
-    throw new Error("上传失败");
-}
-
-async function runChunkedUpload(file: Blob, name: string, kind: "image" | "video" | "audio" | "file", meta: ResourceUploadMeta | undefined, onProgress?: (uploadedBytes: number, totalBytes: number) => void) {
-    const session = await http.post<{ uploadId: string; chunkSize: number; chunkCount: number; received?: number[] }>("/resources/uploads", { fileName: name, kind, size: file.size, width: meta?.width, height: meta?.height, durationMs: meta?.durationMs }, uploadConfig(meta?.idempotencyKey));
-    const received = new Set(session.received ?? []);
-    if (!session.uploadId || !Number.isSafeInteger(session.chunkSize) || session.chunkSize <= 0 || session.chunkCount !== Math.ceil(file.size / session.chunkSize) || [...received].some((index) => !Number.isInteger(index) || index < 0 || index >= session.chunkCount)) {
-        throw new ResourceUploadError("上传分片回执无效", { permanent: true });
-    }
-    let uploaded = [...received].reduce((total, index) => total + Math.min(session.chunkSize, file.size - index * session.chunkSize), 0);
-    if (uploaded > 0) onProgress?.(uploaded, file.size);
-    for (let index = 0; index < session.chunkCount; index++) {
-        if (received.has(index)) continue;
-        const start = index * session.chunkSize;
-        const end = Math.min(file.size, start + session.chunkSize);
-        const blob = file.slice(start, end);
-        // raw 二进制直传，与后端按裸 body 逐片落盘对齐（勿设手动 Content-Type，让 axios 处理）。
-        await http.put<{ index: number }>(`/resources/uploads/${encodeURIComponent(session.uploadId)}/chunks/${index}`, blob, {
-            headers: { "Content-Type": "application/octet-stream" },
-            onUploadProgress: onProgress ? ({ loaded }) => onProgress(uploaded + Math.min(loaded, blob.size), file.size) : undefined,
-        });
-        uploaded += blob.size;
-        onProgress?.(uploaded, file.size);
-    }
-    const complete = await http.post<{ resource: RemoteResource }>(`/resources/uploads/${encodeURIComponent(session.uploadId)}/complete`, undefined, uploadConfig());
-    return complete.resource;
-}
-
-async function prepareChunkRetry(error: unknown) {
-    if (error instanceof ApiError && error.retryable && error.retryAfterMs) {
-        await waitForRetryDelay(error.retryAfterMs);
-    }
-}
-
 function rememberResource(resource: RemoteResource) {
     resourceCache.set(resource.id, resource);
-}
-
-// 失败分类直接复用 request() 已经算好的 ApiError.retryable（408/425/429/5xx 可重试），
-// 不在这里另起一套响应码判断，避免两处规则漂移。
-// 差别只有一处：没有拿到任何 HTTP 响应（断网、超时）时 retryable 为 false，
-// 但这种失败恰恰是最该退回本机等待重传的，因此单独按瞬时处理。
-function normalizeUploadError(error: unknown): ResourceUploadError {
-    if (error instanceof ResourceUploadError) return error;
-    // 请求取消不是上传失败，保持原始语义交给调用方。
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    if (error instanceof ApiError) {
-        const status = error.status;
-        const permanent = status !== undefined && !error.retryable;
-        // 即使误超 50MB multipart 上限（后端 http.MaxBytesError），也给出可读中文而非英文裸错。
-        if (status === 400 && /body too large|MaxBytes/i.test(error.message)) {
-            return new ResourceUploadError("文件过大，请使用小于 50MB 的文件或稍后重试", { status, permanent: true, cause: error });
-        }
-        if (status === 413) return new ResourceUploadError("文件过大，无法上传", { status, permanent: true, cause: error });
-        return new ResourceUploadError(error.message || "上传失败", { status, permanent, cause: error });
-    }
-    return new ResourceUploadError(error instanceof Error ? error.message : "上传失败", { permanent: false, cause: error });
 }
 
 export async function importResourceFromUrl(url: string, kind: "image" | "video" | "audio" | "file", meta?: Omit<ResourceUploadMeta, "fileName">) {
@@ -399,16 +251,4 @@ export async function getResourceBlob(storageKey: string, config?: HttpRequestCo
         if ((error instanceof DOMException && error.name === "AbortError")) throw error;
         return null;
     }
-}
-
-function extensionFromMime(mimeType: string, kind: string) {
-    if (mimeType.includes("png")) return "png";
-    if (mimeType.includes("jpeg")) return "jpg";
-    if (mimeType.includes("webp")) return "webp";
-    if (mimeType.includes("gif")) return "gif";
-    if (mimeType.includes("mp4")) return "mp4";
-    if (mimeType.includes("webm")) return "webm";
-    if (mimeType.includes("mpeg")) return "mp3";
-    if (mimeType.includes("wav")) return "wav";
-    return kind === "image" ? "png" : "bin";
 }

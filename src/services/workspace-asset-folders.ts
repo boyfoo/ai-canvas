@@ -1,22 +1,9 @@
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { getActiveUserScope } from "@/lib/user-scope";
-import {
-    createAssetFolder,
-    deleteAssetFolder,
-    listAssetFolders,
-    moveAssetsToFolder,
-    updateAssetFolder,
-    type AssetFolder,
-} from "@/services/api/workspace-data";
-import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import type { AssetFolder } from "@/services/api/workspace-data";
 import { flushAssetStorePersistence, runAssetStoreProjection, useAssetStore } from "@/stores/use-asset-store";
 
 export const WORKSPACE_ASSET_FOLDERS_KEY = "infinite-canvas:asset-folders";
-
-/** Folder name/hierarchy is a SQLite AssetFolder. Browser-local has no Go library, so IDB remains the product path. */
-export function usesWorkspaceAssetFolderApi() {
-    return !usesBrowserLocalResourceStore();
-}
 
 function parseLocalFolders(raw: string | null): AssetFolder[] {
     if (!raw) return [];
@@ -43,23 +30,18 @@ function newLocalFolderId() {
 }
 
 export async function listWorkspaceAssetFolders() {
-    const folders = !usesWorkspaceAssetFolderApi()
-        ? await readLocalFolders(getActiveUserScope())
-        : (await listAssetFolders()).folders;
-    return folders;
+    return readLocalFolders(getActiveUserScope());
 }
 
 export async function createWorkspaceAssetFolder(name: string) {
     const trimmed = name.trim();
     if (!trimmed) throw new Error("请输入分类名称");
-    if (!usesWorkspaceAssetFolderApi()) {
-        const folders = await readLocalFolders(getActiveUserScope());
-        const now = new Date().toISOString();
-        const folder: AssetFolder = { id: newLocalFolderId(), name: trimmed, position: folders.length, createdAt: now, updatedAt: now };
-        await writeLocalFolders(getActiveUserScope(), [...folders, folder]);
-        return folder;
-    }
-    return (await createAssetFolder(trimmed)).folder;
+    const scope = getActiveUserScope();
+    const folders = await readLocalFolders(scope);
+    const now = new Date().toISOString();
+    const folder: AssetFolder = { id: newLocalFolderId(), name: trimmed, position: folders.length, createdAt: now, updatedAt: now };
+    await writeLocalFolders(scope, [...folders, folder]);
+    return folder;
 }
 
 export async function renameWorkspaceAssetFolder(id: string, name: string) {
@@ -67,45 +49,34 @@ export async function renameWorkspaceAssetFolder(id: string, name: string) {
     const trimmed = name.trim();
     if (!folderId) throw new Error("素材分类 ID 不能为空");
     if (!trimmed) throw new Error("请输入分类名称");
-    if (!usesWorkspaceAssetFolderApi()) {
-        const folders = await readLocalFolders(getActiveUserScope());
-        const now = new Date().toISOString();
-        const next = folders.map((folder) => (folder.id === folderId ? { ...folder, name: trimmed, updatedAt: now } : folder));
-        await writeLocalFolders(getActiveUserScope(), next);
-        return next.find((folder) => folder.id === folderId);
-    }
-    return (await updateAssetFolder(folderId, trimmed)).folder;
+    const scope = getActiveUserScope();
+    const folders = await readLocalFolders(scope);
+    const now = new Date().toISOString();
+    const next = folders.map((folder) => (folder.id === folderId ? { ...folder, name: trimmed, updatedAt: now } : folder));
+    await writeLocalFolders(scope, next);
+    return next.find((folder) => folder.id === folderId);
 }
 
 export async function deleteWorkspaceAssetFolder(id: string) {
     const folderId = id.trim();
     if (!folderId) throw new Error("素材分类 ID 不能为空");
-    if (!usesWorkspaceAssetFolderApi()) {
-        const folders = await readLocalFolders(getActiveUserScope());
-        await writeLocalFolders(getActiveUserScope(), folders.filter((folder) => folder.id !== folderId));
-    } else {
-        await deleteAssetFolder(folderId);
-    }
+    const scope = getActiveUserScope();
+    const folders = await readLocalFolders(scope);
+    await writeLocalFolders(scope, folders.filter((folder) => folder.id !== folderId));
+    if (scope !== getActiveUserScope()) return;
     runAssetStoreProjection(() => {
         const store = useAssetStore.getState();
         for (const asset of store.assets) {
             if (asset.folderId === folderId) store.updateAsset(asset.id, { folderId: undefined });
         }
     });
+    await flushAssetStorePersistence();
 }
 
 export async function assignWorkspaceAssetsFolder(assetIds: string[], folderId = "") {
     const ids = assetIds.map((id) => id.trim()).filter(Boolean);
     if (!ids.length) return;
     const nextFolderId = folderId.trim();
-    if (usesWorkspaceAssetFolderApi()) {
-        await moveAssetsToFolder(ids, nextFolderId);
-        runAssetStoreProjection(() => {
-            const store = useAssetStore.getState();
-            for (const id of ids) store.updateAsset(id, { folderId: nextFolderId || undefined });
-        });
-        return;
-    }
     const store = useAssetStore.getState();
     for (const id of ids) store.updateAsset(id, { folderId: nextFolderId || undefined });
     await flushAssetStorePersistence();

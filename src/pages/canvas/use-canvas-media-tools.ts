@@ -61,11 +61,10 @@ import { storeGeneratedVideo } from "@/services/api/video";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
+import { getCloudCanvas } from "@/services/canvas-cloud-client";
 import { syncLocalCanvasSnapshot } from "@/services/local-workspace-sync";
 import { loadLocalCanvasProject, persistCanvasDocument } from "@/services/local-workspace-repository";
-import { http } from "@/services/api/request";
-import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { queryGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { getResourcePlaybackBlob, ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
 import {
@@ -229,25 +228,13 @@ export function useCanvasMediaTools({
                     const project = useCanvasStore.getState().projects.find((item) => item.id === canvasId);
                     return project ? { nodes: project.nodes, connections: project.connections } : undefined;
                 },
-                hasProject: (canvasId) => useCanvasStore.getState().projects.some((item) => item.id === canvasId),
                 openProject: (id) => loadLocalCanvasProject(id),
-                updateProject: (canvasId, patch) => useCanvasStore.getState().updateProject(canvasId, patch),
-                flushPersistence: async () => {
-                    await flushCanvasStorePersistence();
-                },
                 syncSnapshot: (id, patch) => syncLocalCanvasSnapshot(id, patch),
-                readSavedProject: async (canvasId) => {
-                    const { project } = await http.get<{ project: { nodes: CanvasNodeData[] } }>(
-                        `/canvas-projects/${encodeURIComponent(canvasId)}`,
-                        { signal: options?.signal },
-                    );
-                    return project;
-                },
+                readSavedProject: (canvasId) => getCloudCanvas(canvasId, options?.signal),
                 setNodes,
                 getLiveProjectId: () => projectIdRef.current,
                 getLiveNodes: () => nodesRef.current,
                 getLiveConnections: () => connectionsRef.current,
-                isLocalWorkspace: isLocalWorkspaceMode,
                 warn: (text) => { message.warning(text); },
                 error: (text) => { message.error(text); },
             });

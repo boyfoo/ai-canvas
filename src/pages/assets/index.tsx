@@ -8,7 +8,7 @@ import { useNavigate, useSearchParams } from "react-router";
 
 import { CollectionGrid, PageHeader, PaginationBar, WorkspacePage } from "@/components/layout/workspace-page";
 import { ExpandableSearch } from "@/components/layout/expandable-search";
-import { WorkspaceErrorState, WorkspaceLoadingState, WorkspaceState } from "@/components/layout/workspace-state";
+import { WorkspaceState } from "@/components/layout/workspace-state";
 import { AssetMediaPreview } from "@/components/asset-media-preview";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { AssetLibraryCard, AssetLibraryCardMedia } from "@/components/assets/asset-library-card";
@@ -16,7 +16,6 @@ import {
     assetFolderQueryKey,
     assetLibraryQueryKey,
     assetPickerQueryKey,
-    mergeHistoryLibraryAssets,
 } from "@/components/assets/asset-view-session";
 import { Switch } from "@/components/ui/base/switch";
 import { SegmentedControl } from "@/components/ui/base/segmented-control";
@@ -27,21 +26,18 @@ import { mediaFileExtension, sanitizeDownloadFileName } from "@/lib/canvas/canva
 import { cn } from "@/lib/utils";
 
 import { useCopyText } from "@/hooks/use-copy-text";
-import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { ASSET_CATEGORY_OPTIONS, assetCategoryLabel } from "@/lib/asset-category";
-import { resourceStorageLabel, resourceStorageTitle } from "@/lib/canvas/resource-storage-status";
 import { formatBytes, readFileAsDataUrl, readImageMeta } from "@/lib/image-utils";
 import { uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
+import { getActiveStorageProvider, storageProviderURL } from "@/services/storage-provider";
 import { flushAssetStorePersistence, useAssetStore, type Asset, type AssetCategory, type AssetKind, type ImageAsset } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 import { ArkGenerationHistory } from "./ark-generation-history";
 import { GenerationHistoryDetails } from "./generation-history-details";
 import { getBrowserGenerationSubmission, isBrowserGenerationTask } from "@/services/browser-generation-tasks";
 import { startOperation } from "@/stores/use-operation-progress";
-import { assetStorageUsageQueryKey } from "./asset-storage-usage";
-import { loadAssetLibraryPage, localSavedRemotePendingMessage } from "@/services/local-workspace-sync";
-import { isUnsavedWorkspaceAsset, isWorkspaceGeneratedHistoryAsset, usesWorkspaceAssetLibraryApi, WORKSPACE_ASSET_UNLINKED_PROJECT, workspaceAssetAllProjectsCount, workspaceAssetCountSum, workspaceAssetProjectLabel, workspaceAssetProjectOptions, workspaceAssetTraversalTotal } from "@/services/workspace-asset-read";
+import { isWorkspaceGeneratedHistoryAsset, WORKSPACE_ASSET_UNLINKED_PROJECT, workspaceAssetProjectLabel } from "@/services/workspace-asset-read";
 import { deleteWorkspaceAsset, persistWorkspaceAssetChanges, persistWorkspaceAssetLink } from "@/services/workspace-asset-repository";
 import {
     assignWorkspaceAssetsFolder,
@@ -49,10 +45,7 @@ import {
     deleteWorkspaceAssetFolder,
     listWorkspaceAssetFolders,
     renameWorkspaceAssetFolder,
-    usesWorkspaceAssetFolderApi,
 } from "@/services/workspace-asset-folders";
-import { workspaceCapabilities } from "@/services/workspace-mode";
-import { normalizeLocalAsset } from "@/lib/local-workspace-migration";
 import { useUserStore } from "@/stores/use-user-store";
 import type { AssetFolder } from "@/services/api/workspace-data";
 import { uploadWorkspaceAssetFiles } from "@/services/workspace-asset-upload";
@@ -86,11 +79,9 @@ const kindOptions = [
     { label: "音频", value: "audio" },
 ];
 
-const categoryOptions = [{ label: "全部分类", value: "all" }, ...ASSET_CATEGORY_OPTIONS];
 // Bump the preference key so existing installs that persisted list view get
 // the new grid-first default once, while future user choices remain sticky.
 const ASSET_VIEW_MODE_KEY = "infinite-canvas:asset-view-mode:v2";
-const ASSET_HISTORY_PAGE_SIZE = 40;
 type GenerationHistoryKind = "all" | "image" | "video" | "audio";
 type AssetFolderFilter = "all" | "uncategorized" | string;
 type AssetSortOrder = "updated_desc" | "updated_asc" | "name_asc";
@@ -121,22 +112,12 @@ export default function AssetsPage() {
     const addAsset = useAssetStore((state) => state.addAsset);
 
     const updateAsset = useAssetStore((state) => state.updateAsset);
-    const userId = useUserStore((state) => state.user?.id || "");
-    const sessionHydrated = useUserStore((state) => state.hydrated);
-    const localWorkspace = workspaceCapabilities().local;
-    const remoteMode = Boolean(userId) && !localWorkspace;
-    const canonicalReads = usesWorkspaceAssetLibraryApi();
-    const folderApi = usesWorkspaceAssetFolderApi();
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
-    const categoryFilter = "all";
     const [folderFilter, setFolderFilter] = useState<AssetFolderFilter>("all");
     const [projectFilter, setProjectFilter] = useState("all");
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(40);
-    const [historyKind, setHistoryKind] = useState<GenerationHistoryKind>("all");
-    const [historyPage, setHistoryPage] = useState(1);
-    const [historyAssets, setHistoryAssets] = useState<LibraryAsset[]>([]);
     const [assetViewMode, setAssetViewMode] = useState<"grid" | "list">(readAssetViewMode);
     const [filtersOpen, setFiltersOpen] = useState(false);
     const [sortOrder, setSortOrder] = useState<AssetSortOrder>("updated_desc");
@@ -154,7 +135,6 @@ export default function AssetsPage() {
     const [folderDeleteConfirmId, setFolderDeleteConfirmId] = useState<string | null>(null);
     const folderSaveInFlight = useRef(false);
     const skipFolderBlurSave = useRef(false);
-    const [localFolders, setLocalFolders] = useState<AssetFolder[]>([]);
 
     useEffect(() => {
         if (!folderDeleteConfirmId) return;
@@ -176,6 +156,7 @@ export default function AssetsPage() {
     });
 
     const [formKind, setFormKind] = useState<AssetKind>("text");
+    const [coverDraft, setCoverDraft] = useState<{ file: File; previewUrl: string } | null>(null);
     const [imageDraft, setImageDraft] = useState<ImageDraft>(null);
     const [imageFile, setImageFile] = useState<File | null>(null);
     const [imageUploading, setImageUploading] = useState(false);
@@ -183,24 +164,12 @@ export default function AssetsPage() {
     const coverUrl = Form.useWatch("coverUrl", form) || "";
     const title = Form.useWatch("title", form) || "";
     const content = Form.useWatch("content", form) || "";
-    const debouncedKeyword = useDebouncedValue(keyword.trim(), 250);
 
     const foldersQuery = useQuery({
         queryKey: assetFolderQueryKey(),
-        queryFn: () => listWorkspaceAssetFolders(),
-        enabled: folderApi,
+        queryFn: listWorkspaceAssetFolders,
     });
-    useEffect(() => {
-        if (folderApi) return;
-        let active = true;
-        void listWorkspaceAssetFolders().then((folders) => {
-            if (active) setLocalFolders(folders);
-        }).catch(() => {
-            // Ignore malformed local folder metadata; assets remain usable as uncategorized.
-        });
-        return () => { active = false; };
-    }, [folderApi]);
-    const folders = folderApi ? foldersQuery.data || [] : localFolders;
+    const folders = foldersQuery.data || [];
 
     const allLibraryAssets = useMemo(() => assets.filter((asset): asset is LibraryAsset => asset.kind !== "entity"), [assets]);
     const activeAssets = useMemo(() => allLibraryAssets.filter((asset) => asset.status !== "archived"), [allLibraryAssets]);
@@ -220,7 +189,6 @@ export default function AssetsPage() {
     }, [activeAssets]);
     const filteredAssets = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        const recentCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
         return validAssets.filter((asset) => {
             if (projectFilter !== "all" && workspaceAssetProjectLabel(asset) !== projectFilter) return false;
             if (kindFilter !== "all" && asset.kind !== kindFilter) return false;
@@ -230,76 +198,12 @@ export default function AssetsPage() {
             if (!query) return true;
             return assetSearchText(asset).includes(query);
         });
-    }, [validAssets, keyword, kindFilter, categoryFilter, folderFilter, projectFilter]);
+    }, [validAssets, keyword, kindFilter, folderFilter, projectFilter]);
 
-    const assetPageQuery = useQuery({
-        queryKey: assetLibraryQueryKey(page, pageSize, "library", kindFilter, categoryFilter, folderFilter, projectFilter, debouncedKeyword),
-        queryFn: ({ signal }) => loadAssetLibraryPage({
-            page,
-            pageSize,
-            status: "active",
-            kind: kindFilter === "all" ? undefined : kindFilter,
-            category: folderFilter.startsWith("builtin:") ? folderFilter.slice(8) as AssetCategory : undefined,
-            folderId: folderFilter !== "all" && folderFilter !== "uncategorized" && !folderFilter.startsWith("builtin:") ? folderFilter : undefined,
-            uncategorized: folderFilter.startsWith("builtin:"),
-            query: debouncedKeyword || undefined,
-            project: projectFilter === "all" ? undefined : projectFilter,
-            signal,
-        }),
-        enabled: canonicalReads && sessionHydrated,
-        placeholderData: (previousData) => previousData,
-    });
-    // Built-in folders contain only assets without a custom folder. Category
-    // facets alone also include custom-folder assets and would overcount them.
-    const builtinCountsQuery = useQuery({
-        queryKey: [...assetFolderQueryKey(), "builtin-folder-counts"],
-        queryFn: async ({ signal }) => {
-            const counts = await Promise.all((["character", "environment", "prop"] as const).map(async category => {
-                const result = await loadAssetLibraryPage({ page: 1, pageSize: 1, status: "active", category, uncategorized: true, signal });
-                return [category, result.total] as const;
-            }));
-            return Object.fromEntries(counts);
-        },
-        enabled: canonicalReads && sessionHydrated,
-    });
-    const builtinFolderCounts = canonicalReads
-        ? builtinCountsQuery.data || {}
-        : Object.fromEntries((["character", "environment", "prop"] as const).map(category => [category, activeAssets.filter(asset => !asset.folderId && asset.category === category).length]));
-
-    const historyQuery = useQuery({
-        queryKey: assetLibraryQueryKey("history", historyPage, historyKind),
-        queryFn: ({ signal }) => loadAssetLibraryPage({
-            page: historyPage,
-            pageSize: ASSET_HISTORY_PAGE_SIZE,
-            status: "active",
-            generated: true,
-            kind: historyKind === "all" ? undefined : historyKind,
-            signal,
-        }),
-        enabled: canonicalReads && sessionHydrated && sourceTab === "history" && historySource === "local",
-        placeholderData: (previousData) => previousData,
-    });
-    useEffect(() => {
-        if (sourceTab !== "history") {
-            setHistoryKind("all");
-            setHistoryPage(1);
-            setHistoryAssets([]);
-        }
-    }, [sourceTab]);
-    useEffect(() => {
-        if (!canonicalReads || sourceTab !== "history" || !historyQuery.data || historyQuery.isPlaceholderData) return;
-        const next = (historyQuery.data.assets || []).filter((asset): asset is LibraryAsset => asset.kind !== "entity" && asset.status !== "archived");
-        setHistoryAssets((current) => mergeHistoryLibraryAssets(current, next, historyPage));
-    }, [canonicalReads, historyPage, historyQuery.data, historyQuery.isPlaceholderData, sourceTab]);
-
-    const localVisibleAssets = useMemo(() => {
-        const start = (page - 1) * pageSize;
-        return filteredAssets.slice(start, start + pageSize);
-    }, [filteredAssets, page, pageSize]);
-    const remotePageAssets = useMemo(() => (assetPageQuery.data?.assets || []).filter((asset): asset is LibraryAsset => asset.kind !== "entity"), [assetPageQuery.data?.assets]);
-    const remoteTotal = assetPageQuery.data?.total ?? 0;
-    const remoteReady = canonicalReads && assetPageQuery.isSuccess && assetPageQuery.data !== undefined;
-    const visibleAssets = useMemo(() => remoteReady ? remotePageAssets : localVisibleAssets, [remoteReady, remotePageAssets, localVisibleAssets]);
+    const builtinFolderCounts = Object.fromEntries((["character", "environment", "prop"] as const).map(
+        (category) => [category, activeAssets.filter((asset) => !asset.folderId && asset.category === category).length],
+    ));
+    const visibleAssets = useMemo(() => filteredAssets.slice((page - 1) * pageSize, page * pageSize), [filteredAssets, page, pageSize]);
     const orderedVisibleAssets = useMemo(() => {
         const next = [...visibleAssets];
         next.sort((left, right) => {
@@ -312,45 +216,28 @@ export default function AssetsPage() {
     }, [sortOrder, visibleAssets]);
     const visibleAssetIds = useMemo(() => visibleAssets.map((asset) => asset.id), [visibleAssets]);
     const allFilteredSelected = visibleAssetIds.length > 0 && visibleAssetIds.every((id) => selectedIds.includes(id));
-    const totalAssets = canonicalReads && assetPageQuery.isError ? 0 : remoteReady ? remoteTotal : filteredAssets.length;
-    const hasNarrowingFilters = kindFilter !== "all" || folderFilter !== "all" || Boolean(debouncedKeyword) || projectFilter !== "all";
-    const libraryEmpty = remoteReady
-        ? totalAssets === 0 && visibleAssets.length === 0 && !hasNarrowingFilters
-        : validAssets.length === 0 && totalAssets === 0;
-
-    const kindCounts = useMemo(() => assetCountMap(kindOptions, remoteReady ? assetPageQuery.data?.kindCounts : undefined, activeAssets, (asset) => asset.kind), [activeAssets, assetPageQuery.data?.kindCounts, remoteReady]);
-    const categoryCounts = useMemo(() => assetCountMap(categoryOptions, remoteReady ? assetPageQuery.data?.categoryCounts : undefined, activeAssets, (asset) => asset.category || "other"), [activeAssets, assetPageQuery.data?.categoryCounts, remoteReady]);
-    const folderCounts = remoteReady
-        ? assetPageQuery.data?.folderCounts || {}
-        : Object.fromEntries([...new Set(activeAssets.map((asset) => asset.folderId).filter((id): id is string => Boolean(id)))].map((folderId) => [folderId, activeAssets.filter((asset) => asset.folderId === folderId).length]));
-    const allFoldersCount = remoteReady ? workspaceAssetCountSum(folderCounts) : activeAssets.length;
-    const recentCount = remoteReady ? assetPageQuery.data?.recentTotal ?? 0 : activeAssets.filter((asset) => Number.isFinite(new Date(asset.updatedAt).getTime()) && Date.now() - new Date(asset.updatedAt).getTime() <= 30 * 24 * 60 * 60 * 1000).length;
-    const generationHistoryCount = remoteReady ? assetPageQuery.data?.generatedTotal ?? 0 : localGenerationHistoryCount;
-    const remoteProjectCounts = remoteReady ? assetPageQuery.data?.projectCounts : undefined;
-    const projectOptions = remoteProjectCounts ? workspaceAssetProjectOptions(remoteProjectCounts) : localProjectOptions;
-    const allProjectsCount = remoteProjectCounts ? workspaceAssetAllProjectsCount(remoteProjectCounts) : activeAssets.length;
-    const traversalTotal = remoteReady && assetPageQuery.data ? workspaceAssetTraversalTotal(assetPageQuery.data) : filteredAssets.length;
+    const totalAssets = filteredAssets.length;
+    const libraryEmpty = validAssets.length === 0;
+    const kindCounts = useMemo(() => assetCountMap(kindOptions, activeAssets, (asset) => asset.kind), [activeAssets]);
+    const allFoldersCount = activeAssets.length;
+    const recentCount = activeAssets.filter((asset) => Number.isFinite(new Date(asset.updatedAt).getTime()) && Date.now() - new Date(asset.updatedAt).getTime() <= 30 * 24 * 60 * 60 * 1000).length;
+    const generationHistoryCount = localGenerationHistoryCount;
+    const projectOptions = localProjectOptions;
+    const allProjectsCount = activeAssets.length;
 
     useEffect(() => {
-        const maxPage = Math.max(1, Math.ceil(traversalTotal / pageSize));
+        const maxPage = Math.max(1, Math.ceil(totalAssets / pageSize));
         setPage((value) => Math.min(value, maxPage));
-    }, [pageSize, traversalTotal]);
+    }, [pageSize, totalAssets]);
 
     useEffect(() => {
         window.localStorage.setItem(ASSET_VIEW_MODE_KEY, assetViewMode);
     }, [assetViewMode]);
 
     useEffect(() => {
-        const allowed = new Set(visibleAssetIds);
-        if (!canonicalReads) {
-            for (const asset of validAssets) allowed.add(asset.id);
-        } else {
-            for (const asset of assets) {
-                if (isUnsavedWorkspaceAsset(asset)) allowed.add(asset.id);
-            }
-        }
+        const allowed = new Set(validAssets.map((asset) => asset.id));
         setSelectedIds((current) => current.filter((id) => allowed.has(id)));
-    }, [assets, canonicalReads, validAssets, visibleAssetIds]);
+    }, [validAssets]);
 
     const folderSelectOptions = useMemo(() => [
         { label: "不指定分类", value: "" },
@@ -367,17 +254,6 @@ export default function AssetsPage() {
 
     const reflectDeletedAssets = (ids: string[]) => {
         const deletedIds = new Set(ids);
-        queryClient.setQueriesData<Awaited<ReturnType<typeof loadAssetLibraryPage>>>(
-            { queryKey: assetLibraryQueryKey() },
-            (current) => {
-                if (!current || !Array.isArray(current.assets)) return current;
-                const assets = current.assets.filter((asset) => !deletedIds.has(asset.id));
-                const removed = current.assets.length - assets.length;
-                if (!removed) return current;
-                return { ...current, assets, total: Math.max(0, current.total - removed), canonicalTotal: Math.max(0, current.canonicalTotal - removed) };
-            },
-        );
-        setHistoryAssets((current) => current.filter((asset) => !deletedIds.has(asset.id)));
         setSelectedIds((current) => current.filter((id) => !deletedIds.has(id)));
     };
 
@@ -392,7 +268,7 @@ export default function AssetsPage() {
         const hideLoading = message.loading("正在上传素材…", 0);
         try {
             const result = await uploadWorkspaceAssetFiles(files, folderId);
-            if (result.persistenceError) message.warning(localSavedRemotePendingMessage("部分素材已保存在本地", result.persistenceError));
+            if (result.persistenceError) message.error(result.persistenceError instanceof Error ? result.persistenceError.message : "素材目录写入失败");
             else if (result.completed) message.success(`已上传 ${result.completed} 个素材`);
             if (result.failed) message.error(`${result.failed} 个素材上传失败`);
             await invalidateAssetLibrary();
@@ -425,7 +301,6 @@ export default function AssetsPage() {
         try {
             const created = creating ? await createWorkspaceAssetFolder(name) : undefined;
             if (!creating) await renameWorkspaceAssetFolder(folderId, name);
-            if (!folderApi) setLocalFolders(await listWorkspaceAssetFolders());
             await invalidateAssetLibrary();
             const saved = creating ? { mode: "created" as const, folder: created } : { mode: "renamed" as const, folder: undefined };
             setFolderEditor(null);
@@ -449,7 +324,6 @@ export default function AssetsPage() {
     const removeFolder = async (folder: AssetFolder) => {
         try {
             await deleteWorkspaceAssetFolder(folder.id);
-            if (!folderApi) setLocalFolders(await listWorkspaceAssetFolders());
             await flushAssetStorePersistence();
             await invalidateAssetLibrary();
             setFolderDeleteConfirmId(null);
@@ -473,16 +347,8 @@ export default function AssetsPage() {
                     await persistWorkspaceAssetLink({ asset: { ...asset, folderId: undefined, category: folderId.slice(8) as AssetCategory } as Asset, category: folderId.slice(8) as AssetCategory, folderId: ""});
                 }
             } else { await assignWorkspaceAssetsFolder(assetIds, folderId); }
-            if (!folderApi) await persistWorkspaceAssetChanges();
+            await persistWorkspaceAssetChanges();
             await flushAssetStorePersistence();
-            const movedIds = new Set(assetIds);
-            const builtin = folderId.startsWith("builtin:");
-            const remainsVisible = folderFilter === "all" || folderFilter === folderId || (folderFilter === "uncategorized" && !folderId);
-            queryClient.setQueryData<Awaited<ReturnType<typeof loadAssetLibraryPage>>>(assetLibraryQueryKey(page, pageSize, "library", kindFilter, categoryFilter, folderFilter, projectFilter, debouncedKeyword), current => {
-                if (!current) return current;
-                const assets = current.assets.flatMap(item => !movedIds.has(item.id) ? [item] : remainsVisible ? [{ ...item, folderId: builtin ? undefined : folderId || undefined, category: builtin ? folderId.slice(8) as AssetCategory : item.category }] : []);
-                return { ...current, assets, total: Math.max(0, current.total - (current.assets.length - assets.length)) };
-            });
             await invalidateAssetLibrary();
             setSelectedIds([]);
             message.success(`已移动 ${assetIds.length} 个素材`);
@@ -493,6 +359,7 @@ export default function AssetsPage() {
 
     const openCreate = () => {
         setEditingAsset(null);
+        setCoverDraft(null);
         setImageDraft(null);
         setImageFile(null);
         setImageUploading(false);
@@ -508,7 +375,6 @@ export default function AssetsPage() {
         try {
             updateAsset(asset.id, { title });
             await persistWorkspaceAssetLink({ asset: { ...asset, title } as Asset });
-            queryClient.setQueriesData<Awaited<ReturnType<typeof loadAssetLibraryPage>>>({ queryKey: assetLibraryQueryKey() }, current => current && Array.isArray(current.assets) ? { ...current, assets: current.assets.map(item => item.id === asset.id ? { ...item, title } : item) } : current);
             await invalidateAssetLibrary();
         } catch (error) {
             message.error(error instanceof Error ? error.message : "重命名失败");
@@ -519,18 +385,33 @@ export default function AssetsPage() {
     const saveAsset = async () => {
         const values = await form.validateFields();
         let imageData = imageDraft;
-        if (values.kind === "image" && imageFile) {
+        if (values.kind !== "text" && !imageData) {
+            message.error("请选择图片文件");
+            return;
+        }
+        let savedCoverUrl = values.coverUrl?.trim() || "";
+        const coverFile = coverDraft && savedCoverUrl === coverDraft.previewUrl ? coverDraft.file : null;
+        const mainFile = values.kind === "image" ? imageFile : null;
+        if (mainFile || coverFile) {
             setImageUploading(true);
             setImageUploadProgress({ phase: "uploading", percent: 0 });
+            const onProgress = (loaded: number, total: number) => {
+                setImageUploadProgress(loaded >= total ? { phase: "confirming" } : { phase: "uploading", percent: Math.floor(loaded / total * 100) });
+            };
             try {
-                const image = await uploadImage(imageFile, (loaded, total) => {
-                    setImageUploadProgress(loaded >= total ? { phase: "confirming" } : { phase: "uploading", percent: Math.floor(loaded / total * 100) });
-                });
-                setImageUploadProgress({ phase: "confirming" });
-                imageData = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
-                setImageDraft(imageData);
-                setImageFile(null);
-                void queryClient.invalidateQueries({ queryKey: assetStorageUsageQueryKey });
+                const provider = getActiveStorageProvider();
+                if (mainFile) {
+                    const image = await uploadImage(mainFile, onProgress, { provider });
+                    imageData = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
+                    setImageDraft(imageData);
+                    setImageFile(null);
+                }
+                if (coverFile) {
+                    setImageUploadProgress({ phase: "uploading", percent: 0 });
+                    savedCoverUrl = (await uploadImage(coverFile, onProgress, { provider })).url;
+                    form.setFieldValue("coverUrl", savedCoverUrl);
+                    setCoverDraft(null);
+                }
             } catch (error) {
                 message.error(error instanceof Error ? error.message : "图片上传失败，请重试");
                 return;
@@ -546,7 +427,7 @@ export default function AssetsPage() {
             folderId: values.folderId?.startsWith("builtin:") ? undefined : values.folderId || undefined,
             status: editingAsset?.status || ("confirmed" as const),
             primaryVersionId: editingAsset?.primaryVersionId,
-            coverUrl: values.coverUrl?.trim() || (values.kind === "image" && imageData ? imageData.dataUrl : ""),
+            coverUrl: savedCoverUrl || (values.kind === "image" && imageData ? imageData.dataUrl : ""),
             tags: values.tags || [],
             source: values.source?.trim(),
             note: values.note?.trim(),
@@ -554,11 +435,6 @@ export default function AssetsPage() {
             portraitCertified: values.portraitCertified || undefined,
             metadata: editingAsset?.metadata || { source: "manual" },
         };
-
-        if (values.kind !== "text" && !imageData) {
-            message.error("请选择图片文件");
-            return;
-        }
 
         try {
             if (values.kind === "text") {
@@ -573,16 +449,20 @@ export default function AssetsPage() {
             message.success(editingAsset ? "素材已更新" : "素材已保存");
             setIsAssetOpen(false);
         } catch (error) {
-            message.warning(localSavedRemotePendingMessage(editingAsset ? "素材已在本地更新" : "素材已在本地保存", error));
-            setIsAssetOpen(false);
+            message.error(error instanceof Error ? error.message : "素材目录写入失败");
         }
     };
 
 
     const readCoverFile = async (file?: File) => {
-        if (!file) return;
-        const dataUrl = await readFileAsDataUrl(file);
-        form.setFieldValue("coverUrl", dataUrl);
+        if (!file?.type.startsWith("image/") || imageUploading) return;
+        try {
+            const previewUrl = await readFileAsDataUrl(file);
+            setCoverDraft({ file, previewUrl });
+            form.setFieldValue("coverUrl", previewUrl);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "读取封面失败，请重试");
+        }
     };
 
     const readImageFile = async (file?: File) => {
@@ -593,7 +473,6 @@ export default function AssetsPage() {
             setImageFile(file);
             const draft = { dataUrl, storageKey: "", width: meta.width, height: meta.height, bytes: file.size, mimeType: file.type || meta.mimeType };
             setImageDraft(draft);
-            if (!form.getFieldValue("coverUrl")) form.setFieldValue("coverUrl", dataUrl);
             if (!form.getFieldValue("title")) form.setFieldValue("title", file.name);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "读取图片失败，请重试");
@@ -614,19 +493,10 @@ export default function AssetsPage() {
                 metadata: { source: "manual" },
             });
             await persistWorkspaceAssetChanges();
-            void queryClient.invalidateQueries({ queryKey: assetStorageUsageQueryKey });
             await invalidateAssetLibrary();
-            // Hosted mode may retry the remote copy; local mode intentionally keeps
-            // the browser fallback local and does not expose a cloud-upload warning.
-            if (uploaded.pendingRemoteUpload) {
-                // The local workspace must never surface a cloud-sync promise, even
-                // if an upload result was created before the session mode finished
-                // hydrating. Hosted mode keeps the retry wording.
-                message.warning(localWorkspace ? "3D 模型已保存在本机" : `3D 模型已保存在本机，等待远端同步${uploaded.remoteUploadError ? `：${uploaded.remoteUploadError}` : ""}`);
-            }
-            else message.success("3D 模型已保存");
+            message.success("3D 模型已保存");
         } catch (error) {
-            message.warning(localSavedRemotePendingMessage("3D 模型已在本地保存", error));
+            message.error(error instanceof Error ? error.message : "3D 模型上传失败");
         }
     };
 
@@ -665,20 +535,15 @@ export default function AssetsPage() {
                 delete payload.id;
                 delete payload.createdAt;
                 delete payload.updatedAt;
-                addAsset((localWorkspace ? normalizeLocalAsset(payload) : payload) as Parameters<typeof addAsset>[0]);
+                addAsset(payload as Parameters<typeof addAsset>[0]);
             });
-            await flushAssetStorePersistence();
+            await persistWorkspaceAssetChanges();
             const imported = importedAssets.length;
-            try {
-                await persistWorkspaceAssetChanges();
-            } catch (error) {
-                message.warning(localSavedRemotePendingMessage("素材已在本地导入", error));
-            }
             message.success(`已导入 ${imported} 个素材`);
             progress.done("已导入 " + imported + " 个素材");
         } catch (error) {
             progress.fail("素材包导入未完成，请查看错误后重试");
-            message.error("导入失败，请选择有效的素材压缩包");
+            message.error(error instanceof Error ? error.message : "素材包导入失败");
         } finally {
             if (assetInputRef.current) assetInputRef.current.value = "";
         }
@@ -686,7 +551,7 @@ export default function AssetsPage() {
 
     const deleteHistoryAsset = async (asset: LibraryAsset) => {
         try {
-            await deleteWorkspaceAsset(asset.id);
+            await deleteWorkspaceAsset(asset.id, { removeProviderFile: true });
             reflectDeletedAssets([asset.id]);
             await refreshDeletedAssets();
             return true;
@@ -701,7 +566,7 @@ export default function AssetsPage() {
         deleteInFlight.current = true;
         setDeletePending(true);
         try {
-            await deleteWorkspaceAsset(deletingAsset.id);
+            await deleteWorkspaceAsset(deletingAsset.id, { removeProviderFile: true });
             reflectDeletedAssets([deletingAsset.id]);
             await refreshDeletedAssets();
             message.success("素材已彻底删除");
@@ -729,7 +594,7 @@ export default function AssetsPage() {
         try {
             for (const asset of deleting) {
                 try {
-                    await deleteWorkspaceAsset(asset.id);
+                    await deleteWorkspaceAsset(asset.id, { removeProviderFile: true });
                     deletedIds.push(asset.id);
                 } catch (error) {
                     failures.push(`${asset.title || "未命名素材"}：${error instanceof Error ? error.message : "删除失败"}`);
@@ -781,59 +646,18 @@ export default function AssetsPage() {
         if (historySource === "ark") {
             return <ArkGenerationHistory onBack={() => navigate("/assets")} sourceSwitcher={sourceSwitcher} sourceNavigation={sourceNavigation} />;
         }
-        const localHistoryAssets = activeAssets;
-        const localGenerated = localHistoryAssets.filter(isWorkspaceGeneratedHistoryAsset);
-        const visibleHistoryAssets = canonicalReads ? historyAssets : localHistoryAssets;
-        const generatedKindCounts = canonicalReads
-            ? historyQuery.data?.generatedKindCounts || {}
-            : localGenerated.reduce<Record<string, number>>((counts, asset) => {
-                counts[asset.kind] = (counts[asset.kind] || 0) + 1;
-                return counts;
-            }, {});
-        const generatedTotal = canonicalReads ? historyQuery.data?.generatedTotal ?? 0 : localGenerated.length;
-        if (canonicalReads && historyQuery.isError && historyPage <= 1 && !historyAssets.length) {
-            return (
-                <WorkspacePage grid className="library-page assets-library-page canvas-library-page generation-history-page">
-                    <div className="studio-band assets-library-hero"><PageHeader title="生成历史" actions={sourceSwitcher} /></div>
-                    <WorkspaceErrorState title="生成历史读取失败" description="请稍后重试。" actionLabel="重试" onRetry={() => void historyQuery.refetch()} />
-                    {sourceNavigation}
-                </WorkspacePage>
-            );
-        }
-        if (canonicalReads && !historyQuery.isSuccess && historyPage <= 1 && !historyAssets.length) {
-            return (
-                <WorkspacePage grid className="library-page assets-library-page canvas-library-page generation-history-page">
-                    <div className="studio-band assets-library-hero"><PageHeader title="生成历史" actions={sourceSwitcher} /></div>
-                    <WorkspaceLoadingState label="正在读取生成历史" detail="按页读取已保存的素材。" />
-                    {sourceNavigation}
-                </WorkspacePage>
-            );
-        }
+        const generated = activeAssets.filter(isWorkspaceGeneratedHistoryAsset);
+        const generatedKindCounts = generated.reduce<Record<string, number>>((counts, asset) => {
+            counts[asset.kind] = (counts[asset.kind] || 0) + 1;
+            return counts;
+        }, {});
         return (
             <GenerationHistorySurface
                 sourceSwitcher={sourceSwitcher}
                 sourceNavigation={sourceNavigation}
-                assets={visibleHistoryAssets}
-                generatedTotal={generatedTotal}
+                assets={activeAssets}
+                generatedTotal={generated.length}
                 generatedKindCounts={generatedKindCounts}
-                kind={canonicalReads ? historyKind : undefined}
-                hasMore={canonicalReads ? Boolean(historyQuery.data?.canonicalHasMore ?? historyQuery.data?.hasMore) : false}
-                loadingMore={canonicalReads && historyQuery.isFetching}
-                loadMoreError={Boolean(canonicalReads && historyQuery.isError && historyPage > 1)}
-                onKindChange={canonicalReads ? (next) => {
-                    setHistoryKind(next);
-                    setHistoryPage(1);
-                    setHistoryAssets([]);
-                } : undefined}
-                onLoadMore={canonicalReads ? () => {
-                    if (historyQuery.isFetching) return;
-                    if (historyQuery.isError) {
-                        void historyQuery.refetch();
-                        return;
-                    }
-                    if (historyQuery.isPlaceholderData) return;
-                    setHistoryPage((current) => current + 1);
-                } : undefined}
                 onDownload={downloadImage}
                 onDelete={deleteHistoryAsset}
             />
@@ -984,7 +808,7 @@ export default function AssetsPage() {
                                                     />
                                                 ) : (
                                                     <button type="button" aria-pressed={folderFilter === folder.id} className={`assets-filter-item min-w-0 flex-1 ${folderFilter === folder.id ? "is-active" : ""}`} onClick={() => { setFolderFilter(folder.id); setPage(1); }}>
-                                                        <span className="assets-filter-item-label min-w-0 truncate">{folder.name}</span><span className="assets-filter-count">{remoteReady ? folderCounts[folder.id] ?? 0 : activeAssets.filter((asset) => asset.folderId === folder.id).length}</span>
+                                                        <span className="assets-filter-item-label min-w-0 truncate">{folder.name}</span><span className="assets-filter-count">{activeAssets.filter((asset) => asset.folderId === folder.id).length}</span>
                                                     </button>
                                                 )}
                                                 {folderDeleteConfirmId === folder.id ? (
@@ -1016,7 +840,7 @@ export default function AssetsPage() {
                                             <span className="assets-filter-item-label">全部项目</span><span className="assets-filter-count">{allProjectsCount}</span>
                                         </button>
                                         {projectOptions.map((project) => {
-                                            const count = remoteProjectCounts ? remoteProjectCounts[project] ?? 0 : activeAssets.filter((asset) => workspaceAssetProjectLabel(asset) === project).length;
+                                            const count = activeAssets.filter((asset) => workspaceAssetProjectLabel(asset) === project).length;
                                             return <button key={project} type="button" aria-pressed={projectFilter === project} className={`assets-filter-item ${projectFilter === project ? "is-active" : ""}`} onClick={() => { setProjectFilter(project); setPage(1); }}><span className="assets-filter-item-label truncate">{project}</span><span className="assets-filter-count">{count}</span></button>;
                                         })}
                                     </div>
@@ -1038,11 +862,7 @@ export default function AssetsPage() {
                                     onMoveToFolder={(folderId) => void moveSelectedAssetsToFolder(selectedAssets.map((asset) => asset.id), folderId)}
                                 />
                             ) : null}
-                            {canonicalReads && assetPageQuery.isError ? (
-                                <WorkspaceErrorState compact title="素材读取失败" description="请稍后重试。" actionLabel="重试" onRetry={() => void assetPageQuery.refetch()} />
-                            ) : canonicalReads && !remoteReady ? (
-                                <WorkspaceLoadingState label="正在读取素材" detail="正在加载已保存的素材。" />
-                            ) : libraryEmpty ? (
+                            {libraryEmpty ? (
                                 <AssetsEmptyState onImport={() => assetUploadInputRef.current?.click()} />
                             ) : (
                                 <>
@@ -1074,7 +894,7 @@ export default function AssetsPage() {
                                     <PaginationBar
                                         current={page}
                                         pageSize={pageSize}
-                                        total={traversalTotal}
+                                        total={totalAssets}
                                         pageSizeOptions={[40, 80, 120]}
                                         onChange={(nextPage, nextPageSize) => {
                                             setPage(nextPageSize !== pageSize ? 1 : nextPage);
@@ -1154,7 +974,7 @@ export default function AssetsPage() {
                             <Form.Item label="图片内容" required>
                                 <div className="rounded-lg border border-dashed border-stone-300 p-4 dark:border-stone-700">
                                     <Button disabled={imageUploading} icon={<Upload className="size-4" />} onClick={() => imageInputRef.current?.click()}>
-                                        {imageUploading ? (remoteMode ? "正在上传图片" : "正在保存图片") : "选择图片文件"}
+                                        {imageUploading ? "正在上传图片" : "选择图片文件"}
                                     </Button>
                                     {imageFile ? (
                                         <Tag color="gold" className="ml-3">
@@ -1162,8 +982,8 @@ export default function AssetsPage() {
                                         </Tag>
                                     ) : null}
                                     {imageDraft ? (
-                                        <Typography.Text type="secondary" className="ml-3 text-xs" title={resourceStorageTitle(imageDraft.storageKey)}>
-                                            {imageDraft.width}x{imageDraft.height} · {formatBytes(imageDraft.bytes)} · {resourceStorageLabel(imageDraft.storageKey)}
+                                        <Typography.Text type="secondary" className="ml-3 text-xs">
+                                            {imageDraft.width}x{imageDraft.height} · {formatBytes(imageDraft.bytes)} · {storageProviderURL(imageDraft.storageKey) ? "已上传" : "待上传"}
                                         </Typography.Text>
                                     ) : (
                                         <Typography.Text type="secondary" className="ml-3 text-xs">
@@ -1185,7 +1005,7 @@ export default function AssetsPage() {
                                     {imageUploading && imageUploadProgress ? (
                                         <div className="asset-preview-uploading-panel">
                                             <div className="asset-preview-uploading-copy">
-                                                <span>{imageUploadProgress.phase === "confirming" ? "正在确认资源" : remoteMode ? "正在上传到云端" : "正在保存到本地"}</span>
+                                                <span>{imageUploadProgress.phase === "confirming" ? "正在确认资源" : "正在保存文件"}</span>
                                                 {typeof imageUploadProgress.percent === "number" ? <strong>{imageUploadProgress.percent}%</strong> : null}
                                             </div>
                                             <Progress percent={imageUploadProgress.percent} showInfo={false} size="small" status="active" />
@@ -2026,15 +1846,11 @@ function readAssetViewMode(): "grid" | "list" {
     return window.localStorage.getItem(ASSET_VIEW_MODE_KEY) === "list" ? "list" : "grid";
 }
 
-function assetCountMap<T extends { label: string; value: string }>(options: T[], remote: Record<string, number> | undefined, fallback: LibraryAsset[], valueOf: (asset: LibraryAsset) => string) {
-    const result = new Map<string, number>();
-    options.forEach((option) => {
-        // 列表只展示 LibraryAsset（entity 角色卡被排除）；"全部"计数只能累加选项里声明的类型，
-        // 否则远端 facets 里的 entity 会计入"全部"，出现计数 30 但列表为空的矛盾。
-        if (remote) result.set(option.value, option.value === "all" ? options.reduce((sum, item) => item.value === "all" ? sum : sum + (remote[item.value] || 0), 0) : remote[option.value] || 0);
-        else result.set(option.value, option.value === "all" ? fallback.length : fallback.filter((asset) => valueOf(asset) === option.value).length);
-    });
-    return result;
+function assetCountMap<T extends { label: string; value: string }>(options: T[], assets: LibraryAsset[], valueOf: (asset: LibraryAsset) => string) {
+    return new Map(options.map((option) => [
+        option.value,
+        option.value === "all" ? assets.length : assets.filter((asset) => valueOf(asset) === option.value).length,
+    ]));
 }
 
 function formatAssetClock(durationMs?: number) {

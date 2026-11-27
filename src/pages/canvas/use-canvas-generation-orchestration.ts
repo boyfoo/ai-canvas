@@ -10,7 +10,6 @@ import { persistCanvasDocument } from "@/services/local-workspace-repository";
 import { cancelGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { canvasTaskConfirmation } from "./canvas-task-confirmation";
 import { ensureCanvasNodeAsset, hydrateBackendGeneratedOutputs, materializeGenerationTaskAssets } from "@/services/project-asset-sync";
-import { getActiveStorageProvider } from "@/services/storage-provider";
 import type { Skill } from "@/services/api/skills";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -43,7 +42,6 @@ type UseCanvasGenerationOrchestrationOptions = {
     /** 执行器 / 重试 / 历史插入的素材归属，沿用当前画布项目 id。 */
     domainProjectId?: string;
     projectLoaded: boolean;
-    localOnly: boolean;
     addedSkills: Skill[];
     assets: Asset[];
     nodes: CanvasNodeData[];
@@ -62,7 +60,6 @@ export function useCanvasGenerationOrchestration({
     linkedProjectId,
     domainProjectId,
     projectLoaded,
-    localOnly,
     addedSkills,
     assets,
     nodes,
@@ -99,7 +96,6 @@ export function useCanvasGenerationOrchestration({
         taskDetailLogs,
     } = useCanvasGeneration({
         projectId,
-        domainProjectId: linkedProjectId,
         projectLoaded,
         nodes,
         nodesRef,
@@ -129,7 +125,6 @@ export function useCanvasGenerationOrchestration({
         nodes,
         nodesRef,
         setNodes,
-        handleGenerateNode,
     });
 
     const {
@@ -220,7 +215,7 @@ export function useCanvasGenerationOrchestration({
             modal.confirm({
                 ...canvasTaskConfirmation,
                 title: deliveryOnly ? "停止取回结果？" : "取消生成任务？",
-                content: deliveryOnly ? "已生成的结果会保留，之后可以继续取回。" : localOnly ? "任务会立即停止本地执行。" : "任务会立即停止本地执行；如果已经提交到上游，系统会继续核对取消结果和积分状态。",
+                content: deliveryOnly ? "已生成的结果会保留，之后可以继续取回。" : "任务会立即停止本地执行；如果已经提交到上游，系统会继续核对取消结果和积分状态。",
                 okText: deliveryOnly ? "停止取回" : "取消任务",
                 cancelText: "继续等待",
                 onOk: async () => {
@@ -241,7 +236,7 @@ export function useCanvasGenerationOrchestration({
                 },
             });
         },
-        [bindGenerationTask, lifetime, localOnly, message, modal, nodesRef, projectId, queryClient, setTaskDetail],
+        [bindGenerationTask, lifetime, message, modal, nodesRef, projectId, queryClient, setTaskDetail],
     );
 
     const insertGenerationHistoryTask = useCallback(
@@ -249,7 +244,7 @@ export function useCanvasGenerationOrchestration({
             if (!insertingHistory.current.tryEnter()) return;
             const owner = lifetime.capture(projectId);
             try {
-                const materialized = getActiveStorageProvider() ? await materializeGenerationTaskAssets(task) : task;
+                const materialized = await materializeGenerationTaskAssets(task);
                 if (materialized === task) await hydrateBackendGeneratedOutputs(task);
                 await runOwnedCanvasHistoryInsert({
                     owner,

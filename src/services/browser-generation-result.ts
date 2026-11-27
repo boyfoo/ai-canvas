@@ -4,7 +4,7 @@ import { getActiveUserScope } from "@/lib/user-scope";
 import { queryBrowserGenerationTask, updateBrowserTaskResult } from "@/services/browser-generation-tasks";
 import { storeGenerationArtifactWithProvider } from "@/services/generation-artifact-sink";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
-import { getActiveStorageProvider, type StorageProvider } from "@/services/storage-provider";
+import { getActiveStorageProvider, storageProviderForUpload, type StorageProvider } from "@/services/storage-provider";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import type { BackendGenerationResult } from "@/services/api/generation-task";
@@ -12,16 +12,16 @@ import type { bindBackendCanvasGenerationResult } from "@/services/canvas-genera
 
 type VideoLastFrame = NonNullable<NonNullable<BackendGenerationResult["video"]>["lastFrame"]>;
 
-async function persistVideoLastFrame(frame: VideoLastFrame, taskId: string, canvasId: string | undefined, scope: string, provider: StorageProvider | null, assertCurrent: () => void, signal?: AbortSignal): Promise<VideoLastFrame> {
+async function persistVideoLastFrame(frame: VideoLastFrame, taskId: string, canvasId: string | undefined, scope: string, provider: StorageProvider, assertCurrent: () => void, signal?: AbortSignal): Promise<VideoLastFrame> {
     const effectKey = `materialize:${taskId}:last-frame`;
     const existing = useAssetStore.getState().assets.find((asset) => asset.kind === "image" && asset.metadata?.generationEffectKey === effectKey);
     if (existing?.kind === "image") return { ...existing.data, assetId: existing.id };
     const source = { url: frame.url || frame.dataUrl, storageKey: frame.storageKey, mimeType: frame.mimeType || "image/jpeg" };
-    const stored = provider ? await storeGenerationArtifactWithProvider({ source, effectKey, scope, mediaType: "image", provider, signal }) : undefined;
-    const url = stored?.url ?? source.url;
+    const stored = await storeGenerationArtifactWithProvider({ source, effectKey, scope, mediaType: "image", provider, signal });
+    const url = stored.url;
     const { width, height } = await readImageMeta(url, signal);
     assertCurrent();
-    const data = { dataUrl: url, storageKey: stored?.storageKey ?? frame.storageKey, width, height, bytes: stored?.bytes ?? frame.bytes ?? 0, mimeType: stored?.mimeType ?? source.mimeType };
+    const data = { dataUrl: url, storageKey: stored.storageKey, width, height, bytes: stored.bytes, mimeType: stored.mimeType };
     const assetId = await useAssetStore.getState().addGenerationAsset(effectKey, {
         kind: "image", title: "方舟视频尾帧", coverUrl: url, tags: ["生成", "尾帧"], status: "confirmed", source: "画布生成",
         metadata: { taskId, canvasId, generationEffectKey: effectKey, role: "last_frame" },
@@ -57,21 +57,18 @@ export async function materializeBrowserGenerationResult(input: {
         if (!url) throw new Error("任务没有返回视频链接");
         input.onSaving?.();
         const effectKey = `materialize:${task.id}:0`;
-        const provider = task.resultState === "READY" ? null : getActiveStorageProvider();
+        const provider = storageProviderForUpload();
         const assertPersistCurrent = () => {
             assertCurrent();
-            if (task.resultState !== "READY" && getActiveStorageProvider() !== provider) throw new Error("存储提供者已更改，请继续取回原任务");
+            if (getActiveStorageProvider() !== provider) throw new Error("存储提供者已更改，请继续取回原任务");
         };
         const existing = useAssetStore.getState().assets.find((asset) => asset.kind === "video" && asset.metadata?.generationEffectKey === effectKey);
         const stored = existing?.kind === "video"
             ? existing.data
-            : provider
-              ? await storeGenerationArtifactWithProvider({ source: { url, mimeType }, effectKey, scope, mediaType: "video", provider, signal: input.signal })
-              : undefined;
+            : await storeGenerationArtifactWithProvider({ source: { url, storageKey: result.video.storageKey, mimeType }, effectKey, scope, mediaType: "video", provider, signal: input.signal });
         assertPersistCurrent();
-        // 启用存储提供者时先落盘再发布结果。默认情况下保留服务商链接直显。
-        const storedUrl = stored?.url ?? url;
-        result.video = { ...result.video, dataUrl: storedUrl, url: storedUrl, storageKey: stored?.storageKey ?? result.video.storageKey, bytes: stored?.bytes ?? result.video.bytes, mimeType: stored?.mimeType ?? mimeType };
+        const storedUrl = stored.url;
+        result.video = { ...result.video, dataUrl: storedUrl, url: storedUrl, storageKey: stored.storageKey, bytes: stored.bytes, mimeType: stored.mimeType };
         if (result.video.lastFrame && !result.video.lastFrame.assetId) {
             result.video.lastFrame = await persistVideoLastFrame(result.video.lastFrame, task.id, input.canvasId, scope, provider, assertPersistCurrent, input.signal);
             assertPersistCurrent();
