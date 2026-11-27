@@ -1,4 +1,3 @@
-import { hydrateBackendGeneratedOutputs } from "@/services/project-asset-sync";
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { App } from "antd";
@@ -10,7 +9,8 @@ import { promoteLegacyBatchTableSize } from "@/lib/canvas/canvas-batch-table";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
 import { cancelGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { canvasTaskConfirmation } from "./canvas-task-confirmation";
-import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { ensureCanvasNodeAsset, hydrateBackendGeneratedOutputs, materializeGenerationTaskAssets } from "@/services/project-asset-sync";
+import { getActiveStorageProvider } from "@/services/storage-provider";
 import type { Skill } from "@/services/api/skills";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -249,12 +249,13 @@ export function useCanvasGenerationOrchestration({
             if (!insertingHistory.current.tryEnter()) return;
             const owner = lifetime.capture(projectId);
             try {
-                await hydrateBackendGeneratedOutputs(task);
+                const materialized = getActiveStorageProvider() ? await materializeGenerationTaskAssets(task) : task;
+                if (materialized === task) await hydrateBackendGeneratedOutputs(task);
                 await runOwnedCanvasHistoryInsert({
                     owner,
                     getLiveCanvasId: () => projectIdRef.current,
                     getLiveLifetime: () => lifetime.current(),
-                    task,
+                    task: materialized,
                     projectId: owner.canvasId,
                     domainProjectId,
                     center: getCanvasCenter(),

@@ -12,8 +12,6 @@ import {
     isTopazUpscaleChannel,
     modelCatalogRequestURL,
     modelProviderDefinition,
-    channelReferenceMediaKinds,
-    channelSupportsReferenceAssetOrigin,
     channelSupportsPrivateAssetSync,
     serviceConnectionError,
     serviceModelProfile,
@@ -24,9 +22,8 @@ import { modelParameterError } from "@/lib/generation-parameters";
 import { serviceCredentialGuide } from "@/lib/service-credentials";
 import type { ModelProtocolDefinition } from "@/lib/model-protocols";
 import { seedancePortraitLabel } from "@/lib/seedance-portrait";
-import { buildApiUrl, createModelChannel, isBuiltinBeefAPIChannel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { createModelChannel, isBuiltinBeefAPIChannel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 import { ChannelModelSettings } from "./channel-model-settings";
-import { ReferenceMediaTransportFields } from "./reference-media-transport-fields";
 import { getTransportFailureKind } from "@/services/api/request";
 import { ModelDirectTestModal } from "./model-direct-test-modal";
 import "./model-service-editor.css";
@@ -60,7 +57,6 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
     const presetCatalog = provider.catalogSource === "preset";
     const managed = isBuiltinBeefAPIChannel(draft) || draft.scope === "system";
     const topaz = isTopazUpscaleChannel(draft);
-    const referenceKinds = channelReferenceMediaKinds(draft);
 
     useEffect(() => {
         alive.current = true;
@@ -206,7 +202,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
         setManualName("");
         setManualCapability(undefined);
         setManualFamily(undefined);
-        if (!profile.protocol) setNotice("请在模型详情的接入设置中选择请求协议。");
+        if (!profile.protocol) setNotice("请编辑刚添加的模型，选择请求协议。");
     };
     const save = async () => {
         if (!validateConnection()) return;
@@ -351,15 +347,6 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                         label: "高级连接设置",
                                                         children: (
                                                             <div>
-                                                                {channelSupportsReferenceAssetOrigin(draft) && <>
-                                                                <Form.Item label="素材服务地址" tooltip="向支持此配置的任务服务指定素材源站，例如 https://assets.example.com。当前浏览器直连不使用此项；它不是 Files 上传地址，可留空。">
-                                                                    <Input
-                                                                        aria-label="素材服务地址"
-                                                                        value={draft.referenceAssetOrigin || ""}
-                                                                        onChange={(event) => patch({ referenceAssetOrigin: event.target.value })}
-                                                                    />
-                                                                </Form.Item>
-                                                                </>}
                                                                 {servicePresetFor(draft) === "compatible" && (
                                                                     <Form.Item label="目录接口格式" tooltip="选择读取模型目录时使用的接口与鉴权格式，也参与默认协议推导。实际生成请求仍按每个模型选定的协议执行。">
                                                                         <Select
@@ -374,6 +361,15 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                                     </Form.Item>
                                                                 )}
                                                                 <ChannelHeadersEditor value={draft.headers} onChange={(headers) => patch({ headers })} />
+                                                                {channelSupportsPrivateAssetSync(draft) && (
+                                                                    <Form.Item label="自动同步可信素材" tooltip="用于原方舟生成通道，需要对应执行服务支持。请确认拥有素材使用权。">
+                                                                        <Switch
+                                                                            aria-label="自动同步可信素材"
+                                                                            checked={draft.syncPrivateAssets !== false}
+                                                                            onChange={(syncPrivateAssets) => patch({ syncPrivateAssets })}
+                                                                        />
+                                                                    </Form.Item>
+                                                                )}
                                                             </div>
                                                         ),
                                                     },
@@ -390,10 +386,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                             children: (
                                 <div className="model-service-models">
                                     <div className="model-service-catalog-header">
-                                        <div>
-                                            <h3>已启用模型</h3>
-                                            <p>选择模型后，可查看能力并调整参数默认值。</p>
-                                        </div>
+                                        <h3>已启用模型</h3>
                                         {!topaz && (
                                             <Button loading={busy} disabled={protocolLoading || saving} onClick={() => void fetchModels()}>
                                                 {presetCatalog ? "选择预置模型" : "刷新目录"}
@@ -488,8 +481,9 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                     ) : (
                                         <ChannelModelSettings
                                             channel={draft}
-                                            onChange={(update) => {
-                                                setDraft((current) => ({ ...current, modelProfiles: update(current.modelProfiles || []) }));
+                                            protocols={protocols}
+                                            onChange={(profile) => {
+                                                setDraft((current) => ({ ...current, modelProfiles: [...(current.modelProfiles || []).filter((item) => item.model !== profile.model), profile] }));
                                                 setDirty(true);
                                                 setError("");
                                             }}
@@ -502,47 +496,6 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                 </div>
                             ),
                         },
-                        ...(!topaz && !managed && referenceKinds.length > 0
-                            ? [
-                                  {
-                                      key: "media",
-                                      label: "素材传输",
-                                      children: (
-                                          <div className="model-service-fields">
-                                              <ReferenceMediaTransportFields
-                                                  kinds={referenceKinds}
-                                                  filesAPI={provider.filesAPI}
-                                                  filesAPIURL={provider.filesAPI ? buildApiUrl(draft.baseUrl, "/files") : undefined}
-                                                  value={draft.referenceMediaTransport}
-                                                  onChange={(referenceMediaTransport) => patch({ referenceMediaTransport })}
-                                              />
-                                              {channelSupportsPrivateAssetSync(draft) && (
-                                                  <div className="mt-5 space-y-2">
-                                                      <label className="flex items-center justify-between gap-3 text-xs">
-                                                              <span>自动同步可信素材（确认拥有使用权） <Tag color="purple" className="!m-0">提供商扩展</Tag></span>
-                                                          <Switch
-                                                              aria-label="自动同步可信素材"
-                                                              checked={draft.syncPrivateAssets !== false}
-                                                              onChange={(syncPrivateAssets) => patch({ syncPrivateAssets })}
-                                                          />
-                                                      </label>
-                                                      <p className="text-xs leading-5 text-foreground/50">
-                                                          用于原方舟生成通道的可信素材处理，需要对应执行服务支持。
-                                                      </p>
-                                                  </div>
-                                              )}
-                                              <Alert
-                                                  className="mt-5"
-                                                  type="info"
-                                                  showIcon
-                                                  title="这里只设置生成时的发送方式"
-                                                  description="导入素材仍保存在本地素材库；各模型只会使用实际支持的传输方式。"
-                                              />
-                                          </div>
-                                      ),
-                                  },
-                              ]
-                            : []),
                     ]}
                 />
             </div>

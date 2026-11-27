@@ -3,6 +3,18 @@
 
 const PROBE_TIMEOUT_MS = 8000;
 
+const MEDIA_MIME_BY_EXTENSION: Record<string, string> = {
+    mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mkv: "video/x-matroska", m4v: "video/x-m4v", avi: "video/x-msvideo",
+    mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/opus", flac: "audio/flac", aac: "audio/aac", weba: "audio/webm",
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", avif: "image/avif", bmp: "image/bmp", svg: "image/svg+xml",
+    glb: "model/gltf-binary", gltf: "model/gltf+json", txt: "text/plain", md: "text/markdown", markdown: "text/markdown",
+};
+
+export function mediaMimeTypeFromName(name: string) {
+    const extension = /\.([a-z0-9]+)$/iu.exec(name.split(/[?#]/u, 1)[0])?.[1].toLowerCase();
+    return extension && Object.hasOwn(MEDIA_MIME_BY_EXTENSION, extension) ? MEDIA_MIME_BY_EXTENSION[extension] : "";
+}
+
 function isProbeable(file: File): boolean {
     return /^video\//.test(file.type) || /^audio\//.test(file.type);
 }

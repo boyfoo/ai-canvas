@@ -1,0 +1,69 @@
+{
+  "model": "minimax-h3-max-style-vhs",
+  "kind": "video",
+  "allowSuffix": false,
+  "protocol": "newapi-channel-2",
+  "inlineMedia": true,
+  "maxReferences": {
+    "image": 1,
+    "video": 0,
+    "audio": 0
+  },
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用一张图片指定视频首帧。"
+    }
+  ],
+  "resolutions": [
+    "768p"
+  ],
+  "ratios": [
+    "16:9",
+    "9:16",
+    "1:1",
+    "21:9",
+    "4:3",
+    "3:4"
+  ],
+  "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5
+  },
+  "h3": {
+    "duration": {
+      "min": 5,
+      "max": 15,
+      "step": 1,
+      "default": 5
+    },
+    "style": "VHS",
+    "damage_level": {
+      "default": "medium",
+      "options": [
+        {
+          "value": "light",
+          "label": "轻度"
+        },
+        {
+          "value": "medium",
+          "label": "中度"
+        },
+        {
+          "value": "heavy",
+          "label": "重度"
+        }
+      ]
+    }
+  },
+  "video": {
+    "settingsHelp": "视频比例随首帧图片。可调整磁带磨损程度。"
+  }
+}

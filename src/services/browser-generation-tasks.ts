@@ -3,7 +3,6 @@ import { createClientId } from "@/lib/client-id";
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { getActiveUserScope, scopedStorageKey } from "@/lib/user-scope";
 import { browserVideoProvider } from "@/services/providers/ark-video-provider";
-import { ArkFileReferenceError } from "@/services/providers/ark-file-reference";
 import { channelConnectionSignature, resolveModelChannel, useConfigStore, type ModelChannel } from "@/stores/use-config-store";
 import type { BackendGenerationResult, BackendGenerationTaskOptions } from "@/services/api/generation-task";
 import type { GenerationTask, TaskLog } from "@/services/api/task-center";
@@ -28,8 +27,8 @@ const queries = new Map<string, Promise<GenerationTask>>();
 const unsavedConnections = new Map<string, ModelChannel>();
 const now = () => dayjs().format("YYYY-MM-DD HH:mm:ss");
 const prefix = (scope?: string) => `${scopedStorageKey("infinite-canvas:provider-tasks", scope)}:`;
-const key = (id: string) => `${prefix()}${id}`;
-const operationLock = (operationId: string) => `${prefix()}operation:${operationId}`;
+const key = (id: string, scope?: string) => `${prefix(scope)}${id}`;
+const operationLock = (operationId: string, scope = getActiveUserScope()) => `${prefix(scope)}operation:${operationId}`;
 export const isBrowserGenerationTask = (id: string) => id.startsWith("browser-task-");
 
 const SUBMISSION_PARAMETER_KEYS = [
@@ -107,15 +106,15 @@ export async function listBrowserGenerationSubmissions(channel: ModelChannel, pr
 function notify(task: GenerationTask, event = "canvas:task-updated") {
     window.dispatchEvent(new CustomEvent(event, { detail: { task } }));
 }
-async function read(id: string) {
-    const record = await store.getItem<BrowserTaskRecord>(key(id));
+async function read(id: string, scope?: string) {
+    const record = await store.getItem<BrowserTaskRecord>(key(id, scope));
     if (!record) throw new Error("浏览器中没有找到该任务记录");
     return record;
 }
-async function write(record: BrowserTaskRecord) {
+async function write(record: BrowserTaskRecord, scope = getActiveUserScope()) {
     record.task.updatedAt = now();
-    await store.setItem(key(record.task.id), record);
-    notify(record.task);
+    await store.setItem(key(record.task.id, scope), record);
+    if (getActiveUserScope() === scope) notify(record.task);
     return record.task;
 }
 function connection(record: BrowserTaskRecord): ModelChannel {
@@ -131,13 +130,19 @@ export function usesBrowserVideoProvider(options: Pick<BackendGenerationTaskOpti
 }
 
 export async function createBrowserGenerationTask(options: BackendGenerationTaskOptions): Promise<GenerationTask> {
+    const scope = getActiveUserScope();
+    const assertScope = () => {
+        if (getActiveUserScope() !== scope) throw new DOMException("工作区已切换", "AbortError");
+    };
     const channel = resolveModelChannel(options.config, options.config.model);
     const provider = browserVideoProvider(channel.provider_id);
     if (!provider || options.mode !== "video") throw new Error("该提供商仅支持浏览器视频生成");
     const operationId = options.clientOperationId || createClientId();
     // 同一个操作标识只允许提交一次；跨标签页也使用浏览器锁协调。
-    return navigator.locks.request(operationLock(operationId), async () => {
+    return navigator.locks.request(operationLock(operationId, scope), async () => {
+        assertScope();
         const existing = (await listBrowserGenerationTasks()).find(task => task.clientOperationId === operationId);
+        assertScope();
         if (existing) return existing;
         const metadata = options.metadata || {};
         const record: BrowserTaskRecord = {
@@ -152,47 +157,54 @@ export async function createBrowserGenerationTask(options: BackendGenerationTask
         };
         const savedConnection = useConfigStore.getState().config.channels.find(item => item.id === channel.id);
         if (!savedConnection || channelConnectionSignature(savedConnection) !== channelConnectionSignature(channel)) unsavedConnections.set(record.task.id, structuredClone(channel));
-        await write(record); notify(record.task, "canvas:task-created"); options.onTaskUpdate?.(record.task);
+        const save = async (event?: string) => {
+            await write(record, scope);
+            if (getActiveUserScope() !== scope) return;
+            if (event) notify(record.task, event);
+            options.onTaskUpdate?.(record.task);
+        };
+        await save("canvas:task-created");
         let submitted = false;
         try {
-            record.request = await provider.prepare(options, (label, loadedBytes, totalBytes) => {
-                options.onTaskUpdate?.({ ...record.task, referenceProgress: { label, phase: loadedBytes >= totalBytes && totalBytes > 0 ? "processing" : "transferring", loadedBytes, totalBytes, bytesPerSecond: 0, startedAt: Date.now(), updatedAt: Date.now() } });
-            });
+            assertScope();
+            record.request = await provider.prepare(options);
+            assertScope();
             const { content: _content, ...parameters } = record.request;
             record.task.inputJson = JSON.stringify({ mode: "video", prompt: options.prompt, parameters });
             if (options.signal?.aborted) throw new DOMException("已停止等待", "AbortError");
             record.task = { ...record.task, status: "running", stage: "submitting", startedAt: now() };
-            await write(record);
+            await save();
+            assertScope();
+            options.signal?.throwIfAborted();
             submitted = true;
             record.task.providerRequestId = await provider.submit(channel, record.request, options.signal);
             record.task.stage = "queued"; record.task.status = "queued";
             // 不长期保存输入中的临时下载链接或 Base64 素材；重试由画布重新构建。
             delete record.request;
-            await write(record); options.onTaskUpdate?.(record.task);
-            return record.task;
+            await save();
         } catch (error) {
             const status = error && typeof error === "object" && "status" in error ? Number(error.status) : 0;
             const uncertain = submitted && !(status >= 400 && status < 500 && status !== 408);
-            const referenceFailure = error instanceof ArkFileReferenceError ? error : undefined;
             record.task = {
                 ...record.task,
                 status: uncertain ? "running" : "failed",
                 stage: uncertain ? "submission_unknown" : "failed",
-                errorCode: uncertain ? "submission_uncertain" : referenceFailure ? "input_inaccessible" : submitted ? "provider_submission_failed" : "provider_preparation_failed",
+                errorCode: uncertain ? "submission_uncertain" : submitted ? "provider_submission_failed" : "provider_preparation_failed",
                 error: uncertain ? "方舟提交结果未确认，请先在方舟控制台查询；此任务不会自动重复提交" : error instanceof Error ? error.message : submitted ? "视频提交失败" : "生成素材准备失败，本次尚未提交生成",
-                ...(referenceFailure ? { failureDiagnostics: referenceFailure.failureDiagnostics } : {}),
             };
             if (uncertain) record.task.outcome = { phase: "retrievable", regenerate: "blocked", reason: "submission_unknown" };
             delete record.request;
-            await write(record); options.onTaskUpdate?.(record.task);
-            if (referenceFailure) throw referenceFailure;
+            await save();
             throw new Error(record.task.error, { cause: error });
         }
+        assertScope();
+        return record.task;
     });
 }
 
 export async function listBrowserGenerationTasks(): Promise<GenerationTask[]> {
-    const keys = (await store.keys()).filter(item => item.startsWith(prefix()));
+    const taskPrefix = prefix();
+    const keys = (await store.keys()).filter(item => item.startsWith(taskPrefix));
     const records = await Promise.all(keys.map(item => store.getItem<BrowserTaskRecord>(item)));
     return records.flatMap(record => record ? [record.task] : []);
 }
@@ -213,10 +225,13 @@ export async function promoteBrowserGenerationDraft(task_id: string): Promise<Ge
 }
 
 export function queryBrowserGenerationTask(id: string, signal?: AbortSignal): Promise<GenerationTask> {
+    const scope = getActiveUserScope();
+    const queryKey = key(id, scope);
     // 带取消信号的观察独立执行，避免一个等待者取消其他观察者。
-    if (!signal && queries.has(id)) return queries.get(id)!;
+    if (!signal && queries.has(queryKey)) return queries.get(queryKey)!;
     const promise = navigator.locks.request(`browser-task:${id}`, { signal }, async () => {
-        const record = await read(id);
+        const record = await read(id, scope);
+        assertSubmissionScope(scope, signal);
         if (["failed", "cancelled"].includes(record.task.status) || (record.task.status === "succeeded" && record.task.resultState === "READY")) return record.task;
         if (!record.task.providerRequestId) {
             const held = (await navigator.locks.query()).held || [];
@@ -225,7 +240,7 @@ export function queryBrowserGenerationTask(id: string, signal?: AbortSignal): Pr
                 record.task.status = "failed"; record.task.stage = "failed";
                 record.task.error = "页面在准备素材时已关闭，本次尚未提交生成任务";
                 delete record.request;
-                return write(record);
+                return write(record, scope);
             }
             if (record.task.stage === "submitting" && preparing) return record.task;
             if (record.task.stage === "submission_unknown" || record.task.stage === "submitting") {
@@ -233,11 +248,12 @@ export function queryBrowserGenerationTask(id: string, signal?: AbortSignal): Pr
                 record.task.error = "提交结果未确认，请在方舟控制台确认任务 ID 后，通过任务详情关联原任务";
                 record.task.outcome = { phase: "retrievable", regenerate: "blocked", reason: "submission_unknown" };
                 delete record.request;
-                return write(record);
+                return write(record, scope);
             }
             return record.task;
         }
         const observed = await browserVideoProvider(record.provider_id)!.query(connection(record), record.task.providerRequestId, signal);
+        assertSubmissionScope(scope, signal);
         record.task = { ...record.task, status: observed.status, stage: observed.status, error: observed.error, errorCode: observed.error_code };
         if (observed.status === "succeeded") {
             if (!observed.video_url || !/^https?:\/\//.test(observed.video_url)) throw new Error("方舟已完成任务，但没有返回视频地址");
@@ -253,9 +269,9 @@ export function queryBrowserGenerationTask(id: string, signal?: AbortSignal): Pr
             record.task.resultState = "PENDING_MATERIALIZATION";
         }
         if (["succeeded", "failed", "cancelled"].includes(observed.status)) record.task.completedAt = now();
-        return write(record);
+        return write(record, scope);
     });
-    if (!signal) { queries.set(id, promise); void promise.finally(() => queries.delete(id)).catch(() => undefined); }
+    if (!signal) { queries.set(queryKey, promise); void promise.finally(() => queries.delete(queryKey)).catch(() => undefined); }
     return promise;
 }
 
@@ -301,12 +317,15 @@ export async function browserTaskLogs(id: string): Promise<TaskLog[]> {
     const { task } = await read(id);
     return [{ id: `${id}:state`, taskId: id, level: task.error ? "warn" : "info", stage: task.stage || task.status, provenance: task.providerRequestId ? "provider_observation" : "task_state", createdAt: task.updatedAt, summary: task.error || `方舟任务 ${task.providerRequestId || "尚未确认"}：${task.status}` }];
 }
-export async function updateBrowserTaskResult(id: string, resultJson: string, asset_id: string) {
-    return navigator.locks.request(`browser-task:${id}`, async () => {
-        const record = await read(id);
-        record.task.resultJson = resultJson; record.task.resultState = "READY";
+export async function updateBrowserTaskResult(id: string, result: BackendGenerationResult, assetId: string, signal?: AbortSignal) {
+    const scope = getActiveUserScope();
+    return navigator.locks.request(`browser-task:${id}`, { signal }, async () => {
+        const record = await read(id, scope);
+        assertSubmissionScope(scope, signal);
+        record.task.resultJson = JSON.stringify(result); record.task.resultState = "READY";
+        record.task.previewUrl = result.video?.url || result.video?.dataUrl;
         record.task.outcome = { phase: "ready", regenerate: "allowed", reason: "result_ready" };
-        record.task.outputs = [{ outputIndex: 0, mediaType: "video", materializedAssetId: asset_id }];
-        return write(record);
+        record.task.outputs = [{ outputIndex: 0, mediaType: "video", materializedAssetId: assetId }];
+        return write(record, scope);
     });
 }

@@ -3,7 +3,8 @@ import { recoverUpscaleTask } from "@/services/api/media-upscale";
 import { bindBackendCanvasGenerationResult } from "@/services/canvas-generation-consumer";
 import { waitForGenerationTask } from "@/services/api/task-center";
 import { getImageBlob } from "@/services/image-storage";
-import { uploadResourceFile } from "@/services/api/resources";
+import { storageProviderURL } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 import { confirmDepthComponents } from "@/components/depth-components-panel";
@@ -256,11 +257,14 @@ export function useCanvasMediaTools({
         }
     }, [connectionsRef, domainProjectId, message, nodesRef, projectId, setNodes]);
 
-    const prepareUpscaleResource = useCallback(async (node: CanvasNodeData) => {
+    const prepareMediaToolResource = useCallback(async (node: CanvasNodeData) => {
         const existing = ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content);
         if (existing) return existing;
         const key = node.metadata?.storageKey || "";
         const video = node.type === CanvasNodeType.Video;
+        const kind = video ? "video" : "image";
+        const meta = { width: node.metadata?.naturalWidth, height: node.metadata?.naturalHeight, durationMs: node.metadata?.durationMs };
+        if (storageProviderURL(key)) return (await storeWorkspaceToolMedia(key, kind, meta)).resource.id;
         let blob = key ? await (video ? getMediaBlob(key) : getImageBlob(key)) : null;
         if (!blob) {
             const url = video ? await resolveMediaUrl(key, node.metadata?.content) : await resolveImageUrl(key, node.metadata?.content);
@@ -269,8 +273,7 @@ export function useCanvasMediaTools({
             if (!response.ok) throw new Error("读取原素材失败");
             blob = await response.blob();
         }
-        const resource = await uploadResourceFile(blob, video ? "video" : "image", { width: node.metadata?.naturalWidth, height: node.metadata?.naturalHeight });
-        return resource.id;
+        return (await storeWorkspaceToolMedia(blob, kind, meta)).resource.id;
     }, []);
 
     const observeAIUpscale = useCallback((task: GenerationTask, targetNodeId: string) => {
@@ -448,13 +451,15 @@ export function useCanvasMediaTools({
     }, [beginMediaOperation, pageUi, projectId, persistMediaNodes, setConnections, setNodes]);
 
     const depthCaptureNode = useCallback(async (node: CanvasNodeData) => {
-        const resourceId = ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content);
-        if (!resourceId) {
-            message.error("请先等待视频保存到本地资源库，再进行深度动作捕捉");
+        if (!node.metadata?.storageKey && !node.metadata?.content) {
+            message.error("请先添加视频，再进行深度动作捕捉");
             return;
         }
+        let resourceId: string;
         try {
             if (!await confirmDepthComponents(modal)) return;
+            if (projectIdRef.current !== projectId || !nodesRef.current.some(item => item.id === node.id)) return;
+            resourceId = await prepareMediaToolResource(node);
             if (projectIdRef.current !== projectId || !nodesRef.current.some(item => item.id === node.id)) return;
         } catch (error) { message.error(generationErrorMessage(error)); return; }
         const originalProjectId = projectId;
@@ -545,7 +550,7 @@ export function useCanvasMediaTools({
         } finally {
             depthObserversRef.current.delete(observer);
         }
-    }, [pageUi, message, modal, nodesRef, connectionsRef, projectId, setConnections, setNodes]);
+    }, [pageUi, message, modal, nodesRef, connectionsRef, projectId, setConnections, setNodes, prepareMediaToolResource]);
 
     const retryDepthCaptureNode = useCallback(async (node: CanvasNodeData) => {
         // A known task is recovered before considering a new execution.
@@ -570,15 +575,17 @@ export function useCanvasMediaTools({
         }
         const sourceNodeId = node.metadata?.depthSourceNodeId;
         const sourceNode = sourceNodeId ? nodesRef.current.find((item) => item.id === sourceNodeId) : undefined;
-        const resourceId = sourceNode ? ownedResourceIdFromMediaRef(sourceNode.metadata?.storageKey, sourceNode.metadata?.content) : undefined;
-        if (!sourceNode || !resourceId) {
+        if (!sourceNode || (!sourceNode.metadata?.storageKey && !sourceNode.metadata?.content)) {
             const details = "原始视频已丢失，无法重新生成深度动作参考";
             setNodes((current) => current.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails: details } } : item));
             message.error(details);
             return;
         }
+        let resourceId: string;
         try {
             if (!await confirmDepthComponents(modal)) return;
+            if (projectIdRef.current !== projectId || !nodesRef.current.some(item => item.id === node.id)) return;
+            resourceId = await prepareMediaToolResource(sourceNode);
             if (projectIdRef.current !== projectId || !nodesRef.current.some(item => item.id === node.id)) return;
         } catch (error) { message.error(generationErrorMessage(error)); return; }
         const originalProjectId = projectId;
@@ -665,7 +672,7 @@ export function useCanvasMediaTools({
         } finally {
             depthObserversRef.current.delete(observer);
         }
-    }, [message, modal, nodesRef, connectionsRef, projectId, setNodes]);
+    }, [message, modal, nodesRef, connectionsRef, projectId, setNodes, prepareMediaToolResource]);
 
     const recoverDepthCaptureNodes = useCallback((signal: AbortSignal) => {
         recoverOwnedDepthCaptureNodes({
@@ -1494,7 +1501,7 @@ export function useCanvasMediaTools({
 
     return {
         clearDeletedNodes,
-        prepareUpscaleResource,
+        prepareUpscaleResource: prepareMediaToolResource,
         recoverAIUpscale,
         observeAIUpscale,
         angleNodeId,

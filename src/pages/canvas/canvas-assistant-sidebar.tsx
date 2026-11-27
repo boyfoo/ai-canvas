@@ -58,8 +58,9 @@ export function CanvasAssistantSidebar(props: Props) {
     const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
     const [selectedSkills, setSelectedSkills] = useState<AssistantSkillSelection[]>([]);
     const [uploads, setUploads] = useState<{ id: string; file: File; busy: boolean; error?: string }[]>([]);
+    const [preparingCanvasReference, setPreparingCanvasReference] = useState(false);
     const attachmentCount = useRef(0);
-    attachmentCount.current = attachments.length + uploads.length;
+    attachmentCount.current = attachments.length + uploads.length + Number(preparingCanvasReference);
     const [inputError, setInputError] = useState("");
     const [draftLoaded, setDraftLoaded] = useState(false);
     const [draftReadAttempt, setDraftReadAttempt] = useState(0);
@@ -84,7 +85,7 @@ export function CanvasAssistantSidebar(props: Props) {
 
     useEffect(() => {
         const generation = ++inputGeneration.current;
-        setDraftLoaded(false); setLoadedDraftIdentity(null); setDraft(""); setAttachments([]); setSelectedSkills([]); setResultSelection(null); setUploads([]); setInputError(""); setAvailableSkills([]); setSkillsOpen(false); setSkillInstallOpen(false); setReferencePickerOpen(false);
+        setDraftLoaded(false); setLoadedDraftIdentity(null); setDraft(""); setAttachments([]); setSelectedSkills([]); setResultSelection(null); setUploads([]); setPreparingCanvasReference(false); setInputError(""); setAvailableSkills([]); setSkillsOpen(false); setSkillInstallOpen(false); setReferencePickerOpen(false);
         void readAssistantInputDraft(assistant.canvasId).then(saved => {
             if (generation !== inputGeneration.current) return;
             if (saved) { setDraft(saved.text || ""); setAttachments(saved.attachments || []); setSelectedSkills(saved.skills || []); setResultSelection(saved.resultSelection ?? null); }
@@ -149,6 +150,24 @@ export function CanvasAssistantSidebar(props: Props) {
     const composerDisabled = readOnly || !inputReady;
     const composerReason = readOnly ? "这个画布是只读的，不能让助手改动。" : !draftLoaded ? "正在读取未发送内容…" : loadedDraftIdentity !== draftIdentity ? "未能读取草稿，请重新读取后继续。" : undefined;
     const attachedIds = [...new Set([...(selectionAttached ? selectedNodeIds : []), ...resultNodeIds])];
+    const addCanvasReference = async (reference: (typeof mediaReferences)[number]) => {
+        if (composerDisabled || preparingCanvasReference) return;
+        if (attachmentCount.current >= 8) { setInputError("一次最多添加 8 份参考素材"); return; }
+        const generation = inputGeneration.current;
+        attachmentCount.current++;
+        setPreparingCanvasReference(true);
+        setInputError("");
+        try {
+            const attachment = await attachmentFromCanvasReference(reference);
+            if (generation !== inputGeneration.current) return;
+            setAttachments(items => [...items, attachment]);
+            setReferencePickerOpen(false);
+        } catch (error) {
+            if (generation === inputGeneration.current) setInputError(error instanceof Error ? error.message : "无法添加素材");
+        } finally {
+            if (generation === inputGeneration.current) setPreparingCanvasReference(false);
+        }
+    };
     const prepareResultCheck = useCallback((nodeIds: string[]) => {
         if (!inputReady || readOnly || assistant.streaming || assistant.sessionBusy || !assistant.sessionId) return;
         setDraft(current => appendAssistantDraft(current, ASSISTANT_CHECK_RESULTS_PROMPT));
@@ -157,7 +176,7 @@ export function CanvasAssistantSidebar(props: Props) {
 
     const send = useCallback(() => {
         const text = draft;
-        if ((!text.trim() && !attachments.length) || readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity || uploads.length || attachments.some(item => attachmentRangeError(item)) || assistant.awaitingReceipt || assistant.sessionBusy || assistant.supplementBusy || (assistant.streaming && !assistant.canSupplement)) return;
+        if ((!text.trim() && !attachments.length) || readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity || uploads.length || preparingCanvasReference || attachments.some(item => attachmentRangeError(item)) || assistant.awaitingReceipt || assistant.sessionBusy || assistant.supplementBusy || (assistant.streaming && !assistant.canSupplement)) return;
         followLatestRef.current = true;
         setDraft("");
         setResultSelection(null);
@@ -167,7 +186,7 @@ export function CanvasAssistantSidebar(props: Props) {
         const assetReferences = [...new Set([...referencedAssetIdsInPrompt(text), ...attachments.flatMap(item => item.assetId ? [item.assetId] : [])])]
             .map((id) => ({ kind: "asset" as const, id }));
         void assistant.send(text, assistant.streaming ? [] : attachedIds, assetReferences, { attachments, skills: selectedSkills });
-    }, [assistant, attachedIds, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, readOnly, selectedSkills, uploads.length]);
+    }, [assistant, attachedIds, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, preparingCanvasReference, readOnly, selectedSkills, uploads.length]);
 
     const startResize = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
         event.preventDefault();
@@ -334,7 +353,7 @@ export function CanvasAssistantSidebar(props: Props) {
                 canSupplement={assistant.canSupplement}
                 supplementBusy={assistant.supplementBusy}
                 hasAttachments={inputReady && attachments.length > 0}
-                inputBusy={!draftLoaded || loadedDraftIdentity !== draftIdentity || assistant.awaitingReceipt || uploads.length > 0 || attachments.some(item => Boolean(attachmentRangeError(item)))}
+                inputBusy={!draftLoaded || loadedDraftIdentity !== draftIdentity || assistant.awaitingReceipt || uploads.length > 0 || preparingCanvasReference || attachments.some(item => Boolean(attachmentRangeError(item)))}
                 onFiles={addFiles}
                 onOpenReferences={() => { setReferencePickerOpen(value => !value); setSkillsOpen(false); }}
                 onOpenSkills={() => { setSkillsOpen(value => !value); setReferencePickerOpen(false); void loadSkills(); }}
@@ -346,7 +365,14 @@ export function CanvasAssistantSidebar(props: Props) {
                     {draftLoaded && loadedDraftIdentity !== draftIdentity ? <Button size="small" onClick={() => setDraftReadAttempt(value => value + 1)}>重新读取草稿</Button> : null}
                     {(inputReady ? selectedSkills : []).map(skill => <span className="canvas-assistant-chip" key={skill.skillId}>技能：{skill.skillName || skill.skillId} · {skill.version || skill.versionId}<button aria-label={`移除技能 ${skill.skillName || skill.skillId}`} onClick={() => setSelectedSkills(items => items.filter(item => item.skillId !== skill.skillId))}><X size={12} /></button></span>)}
                     {skillsOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="已安装技能">{skillsLoading ? <span>正在读取技能…</span> : skillsError ? <><span role="status">{skillsError}</span><Button size="small" onClick={() => void loadSkills()}>重新读取</Button></> : availableSkills.length ? availableSkills.map(skill => <button key={skill.skillId} type="button" aria-pressed={selectedSkills.some(item => item.skillId === skill.skillId)} onClick={() => setSelectedSkills(items => items.some(item => item.skillId === skill.skillId) ? items.filter(item => item.skillId !== skill.skillId) : [...items, { skillId: skill.skillId, versionId: skill.versionId, contentHash: skill.contentHash, skillName: skill.skillName, version: skill.version }])}>{skill.skillName} · {skill.version}</button>) : <span>还没有已安装的技能。</span>}<Button size="small" disabled={readOnly} onClick={() => { setSkillInstallGeneration(inputGeneration.current); setSkillInstallOpen(true); }}>安装技能</Button></div> : null}
-                    {referencePickerOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="画布参考素材">{mediaReferences.length ? mediaReferences.map(reference => <button type="button" key={reference.id} onClick={() => { try { if (attachmentCount.current >= 8) throw new Error("一次最多添加 8 份参考素材"); const item = attachmentFromCanvasReference(reference); attachmentCount.current++; setAttachments(items => [...items, item]); setReferencePickerOpen(false); } catch (error) { setInputError(error instanceof Error ? error.message : "无法添加素材"); } }}>{reference.title || reference.label}</button>) : <span className="canvas-assistant-meta">当前画布暂无可用素材</span>}</div> : null}
+                    {referencePickerOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="画布参考素材">
+                        {preparingCanvasReference && <span className="canvas-assistant-meta" role="status">正在准备素材…</span>}
+                        {mediaReferences.length ? mediaReferences.map(reference => (
+                            <button type="button" key={reference.id} disabled={preparingCanvasReference || readOnly} onClick={() => void addCanvasReference(reference)}>
+                                {reference.title || reference.label}
+                            </button>
+                        )) : <span className="canvas-assistant-meta">当前画布暂无可用素材</span>}
+                    </div> : null}
                 </>}
             />
             <SkillInstallModal open={skillInstallOpen} onClose={() => setSkillInstallOpen(false)} onInstalled={skill => {

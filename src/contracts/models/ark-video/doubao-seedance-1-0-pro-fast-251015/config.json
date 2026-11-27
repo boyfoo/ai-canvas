@@ -1,0 +1,145 @@
+{
+    "model": "doubao-seedance-1-0-pro-fast-251015",
+    "name": "Seedance 1.0 Pro Fast",
+    "family": "seedance10fast",
+    "order": 6,
+    "video": {
+        "ratios": [
+            "16:9",
+            "9:16",
+            "1:1",
+            "4:3",
+            "3:4",
+            "21:9",
+            "adaptive"
+        ],
+        "defaultRatio": "16:9",
+        "resolutions": [
+            "480p",
+            "720p",
+            "1080p"
+        ],
+        "defaultResolution": "1080p",
+        "duration": {
+            "selection": "range",
+            "min": 2,
+            "max": 12,
+            "step": 1,
+            "default": 6
+        },
+        "generateAudio": {
+            "supported": false,
+            "default": false
+        },
+        "watermark": {
+            "supported": true,
+            "default": false
+        },
+        "references": {
+            "promptMaxChars": 0,
+            "promptMaxUtf16Units": 0,
+            "minImages": 0,
+            "maxImages": 1,
+            "maxImageBytes": 31457280,
+            "maxVideos": 0,
+            "maxVideoBytes": 209715200,
+            "maxVideoDurationSeconds": 15,
+            "minVideoDurationSeconds": 2,
+            "maxAudios": 0,
+            "maxAudioBytes": 15728640,
+            "maxAudioDurationSeconds": 15,
+            "minAudioDurationSeconds": 2
+        },
+        "taskTypeConstraints": false,
+        "audioOnlyInput": false,
+        "defaultOperation": "reference_to_video"
+    },
+    "reference_mode": "none",
+    "frame_count": 1,
+    "operations": [
+        {
+            "value": "reference_to_video",
+            "label": "参考生成",
+            "help": "直接输入文字生成视频。使用图片时请选择首帧或首尾帧模式。"
+        },
+        {
+            "value": "image_to_video",
+            "label": "首帧生视频",
+            "help": "使用一张首帧图片生成视频，不能混用视频或音频。"
+        }
+    ],
+    "parameters": [
+        {
+            "key": "return_last_frame",
+            "label": "返回尾帧",
+            "type": "boolean",
+            "recommended": false
+        },
+        {
+            "key": "frames",
+            "label": "输出帧数",
+            "type": "number",
+            "min": 29,
+            "max": 289,
+            "step": 4,
+            "adapter": "frames",
+            "help": "可选 29、33…289 帧（24 帧/秒）。填写后按帧数生成；清空后按秒数生成。"
+        },
+        {
+            "key": "seed",
+            "label": "随机种子",
+            "type": "number",
+            "min": -1,
+            "max": 2147483647,
+            "step": 1,
+            "help": "-1 表示随机。"
+        },
+        {
+            "key": "camera_fixed",
+            "label": "固定镜头",
+            "type": "boolean",
+            "recommended": false,
+            "operations": [
+                "reference_to_video"
+            ],
+            "help": "仅用于参考生成中的纯文字输入。"
+        },
+        {
+            "key": "service_tier",
+            "label": "服务等级",
+            "type": "select",
+            "options": [
+                {
+                    "value": "default",
+                    "label": "标准"
+                },
+                {
+                    "value": "flex",
+                    "label": "离线推理"
+                }
+            ]
+        },
+        {
+            "key": "callback_url",
+            "label": "状态回调地址",
+            "type": "text",
+            "adapter": "http_callback",
+            "help": "可选。方舟向此服务地址发送 POST 通知；浏览器仍轮询任务状态，无需填写本页面地址。"
+        },
+        {
+            "key": "execution_expires_after",
+            "label": "任务有效期（秒）",
+            "type": "number",
+            "min": 3600,
+            "max": 259200,
+            "step": 1
+        },
+        {
+            "key": "safety_identifier",
+            "label": "安全标识",
+            "type": "text",
+            "maxLength": 64,
+            "adapter": "safety_identifier"
+        }
+    ]
+}

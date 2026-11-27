@@ -1,21 +1,19 @@
 import { arkVideoModelDefinition, ARK_VIDEO_PROTOCOL } from "@/lib/ark-video-models";
 import { generationParameterInput, providerRequestParameters, videoGenerationSettings } from "@/lib/generation-parameters";
-import { resolveVideoRatioValue } from "@/lib/model-capabilities";
+import { resolveVideoRatioValue, videoResolutionRequest } from "@/lib/model-capabilities";
 import { resolveVideoOperation, providerVideoOperations } from "@/lib/generation-operations";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
 import { normalizeSeedanceRatio, normalizeSeedanceResolution } from "@/lib/seedance-video";
 import { createChannelTransport } from "@/services/api/channel-transport";
+import { ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
 import { assertVideoCapability } from "@/services/api/video-validation";
-import { isReferenceHTTPSLink, uploadReferenceLinks, type ReferenceLinkRequest } from "@/services/api/reference-link-replacement";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { getImageBlob } from "@/services/image-storage";
-import { getMediaBlob } from "@/services/file-storage";
+import { readGenerationReferenceBlob } from "@/services/generation-reference-source";
+import { getActiveStorageProvider, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
 import { buildApiUrl, modelOptionName, resolveModelChannel, type ModelChannel } from "@/stores/use-config-store";
 import type { BackendGenerationTaskOptions } from "@/services/api/generation-task";
 import type { ReferenceImage } from "@/types/image";
 import type { GenerationOperationDefinition } from "@/lib/generation-parameter-types";
 import { resolveVideoFrameIds } from "@/lib/video-frame-selection";
-import { uploadArkFile } from "./ark-file-reference";
 
 export type VideoProviderObservation = {
     id: string;
@@ -51,46 +49,47 @@ async function dataUrl(blob: Blob, signal?: AbortSignal): Promise<string> {
     });
 }
 
-async function referenceSource(media: { name: string; url?: string; dataUrl?: string; storageKey?: string; arkAssetId?: string }, kind: "image" | "video" | "audio", channel: ModelChannel, signal?: AbortSignal, progress?: (label: string, loaded: number, total: number) => void, method = "auto", replacement?: string) {
-    if (kind === "image" && media.arkAssetId) return `asset://${media.arkAssetId}`;
-    const value = media.url || media.dataUrl || "";
-    const remote = sourceUrl(value);
-    if (remote) return remote;
-    if (replacement && isReferenceHTTPSLink(replacement)) return replacement;
-    if (method === "url" || method === "link") throw new Error(`请为参考素材 ${media.name} 提供有效的 HTTPS 链接`);
-    let blob = media.storageKey ? await (kind === "image" ? getImageBlob(media.storageKey) : getMediaBlob(media.storageKey)) : null;
-    if (!blob && /^(blob:|data:)/.test(value)) {
-        const response = await fetch(value, { signal });
-        if (!response.ok) throw new Error(`无法读取参考素材：${media.name}`);
-        blob = await response.blob();
+async function referenceSource(media: { name: string; url?: string; dataUrl?: string; storageKey?: string; arkAssetId?: string }, kind: "image" | "video" | "audio", maxBytes: number, provider: StorageProvider | null, signal?: AbortSignal) {
+    if (kind === "image" && media.arkAssetId) {
+        if (!/^[A-Za-z0-9_-]+$/.test(media.arkAssetId)) throw new Error(`方舟素材 ID 无效：${media.name}`);
+        return `asset://${media.arkAssetId}`;
     }
-    if (!blob) throw new Error(`参考素材不可读取：${media.name}，请重新导入素材`);
-    if (method === "ark-files" || (method === "auto" && kind === "video")) return uploadArkFile(channel, blob, media.name, kind, signal, progress);
-    if (kind === "video") throw new Error("方舟视频参考素材需要 Files API、对象存储或公网链接，请修改视频传输方式");
-    if (blob.size > (kind === "image" ? 30 : 15) * 1024 * 1024) throw new Error(`参考${kind === "image" ? "图片" : "音频"}过大`);
+    const storedURL = storageProviderURL(media.storageKey);
+    if (storedURL) return storedURL;
+    const source = media.url || media.dataUrl || "";
+    const resourceId = ownedResourceIdFromMediaRef(media.storageKey, source);
+    const remote = resourceId ? "" : sourceUrl(source);
+    if (remote) return remote;
+    if (!provider && kind === "video") throw new Error(`参考视频「${media.name}」需要公网地址。请在「存储设置」启用存储提供者，或导入公网视频链接。`);
+    const blob = await readGenerationReferenceBlob(media, kind, signal);
+    if (maxBytes > 0 && blob.size > maxBytes) throw new Error(`参考素材「${media.name}」超过当前模型的文件大小限制`);
+    if (provider) {
+        const key = media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined);
+        return (await storeProviderFile(blob, { provider, key, filename: media.name, signal })).url;
+    }
     return dataUrl(blob, signal);
 }
 
 /** 首尾帧按节点显式选择排序；参考模式保留素材顺序，不能把参考图误发成首帧。 */
 function arkImageInputs(images: ReferenceImage[], mode: GenerationOperationDefinition | undefined, metadata: BackendGenerationTaskOptions["metadata"]) {
-    const indexed = images.map((image, index) => ({ image, index }));
-    if (mode?.referenceMode !== "frames") return indexed.map(item => ({ ...item, role: "reference_image" }));
+    if (mode?.referenceMode !== "frames") return images.map(image => ({ image, role: "reference_image" }));
     const selected = (value: unknown, label: string) => {
         if (!value) return undefined;
-        const item = indexed.find(item => item.image.id === value);
-        if (!item) throw new Error(`所选${label}图片不可用，请重新选择`);
-        return item;
+        const image = images.find(item => item.id === value);
+        if (!image) throw new Error(`所选${label}图片不可用，请重新选择`);
+        return image;
     };
-    const frames = resolveVideoFrameIds(indexed.map((item) => item.image.id), metadata, mode.frameCount === 2);
+    const frames = resolveVideoFrameIds(images.map(image => image.id), metadata, mode.frameCount === 2);
     const first = selected(frames.first, "首帧");
     if (!first) throw new Error("首帧模式需要首帧图片；只指定尾帧时，请补充首帧或取消尾帧指定");
     const tail = selected(frames.last, "尾帧");
-    return [{ ...first, role: "first_frame" }, ...(tail ? [{ ...tail, role: "last_frame" }] : [])];
+    return [{ image: first, role: "first_frame" }, ...(tail ? [{ image: tail, role: "last_frame" }] : [])];
 }
 
-export async function prepareArkVideo(options: BackendGenerationTaskOptions, progress?: (label: string, loaded: number, total: number) => void): Promise<Record<string, unknown>> {
+export async function prepareArkVideo(options: BackendGenerationTaskOptions): Promise<Record<string, unknown>> {
     if (options.mode !== "video") throw new Error("火山方舟(视频版)仅支持视频生成");
     const { config, signal } = options;
+    const provider = getActiveStorageProvider();
     const channel = resolveModelChannel(config, config.model);
     if (!channel.apiKey.trim()) throw new Error("请填写方舟 API Key");
     const model = modelOptionName(config.model);
@@ -110,38 +109,33 @@ export async function prepareArkVideo(options: BackendGenerationTaskOptions, pro
     const extra = providerRequestParameters(channel, profile, requested, parameterInput);
     const { config: effectiveConfig, profile: capabilities, parameters } = videoGenerationSettings({ ...config, providerOptions: { [ARK_VIDEO_PROTOCOL]: extra } }, parameterInput);
     if (draftTaskId) {
-        if (definition.family !== "seedance25" || !/^cgt-[A-Za-z0-9_-]+$/.test(String(draftTaskId))) throw new Error("样片转正式需要 Seedance 2.5 和有效的 cgt- 样片任务 ID");
+        const resolution = definition.draft_promotion_resolution;
+        if (!resolution || !/^cgt-[A-Za-z0-9_-]+$/.test(String(draftTaskId))) throw new Error("请使用支持样片转正式的模型和有效的样片任务 ID");
         const original = await createChannelTransport(channel, "video").get<{ model?: string; draft?: boolean; status?: string }>(buildApiUrl(channel.baseUrl, `/contents/generations/tasks/${encodeURIComponent(String(draftTaskId))}`), { signal, timeout_ms: 20_000, validate_payload: false });
         if (!original.draft || original.status !== "succeeded" || original.model !== model) throw new Error("请使用同一个模型下已成功完成的样片任务");
-        return { model, content: [{ type: "draft_task", draft_task: { id: String(draftTaskId) } }], resolution: "1080p", watermark: config.videoWatermark === "true", ...extra };
+        return { model, content: [{ type: "draft_task", draft_task: { id: String(draftTaskId) } }], resolution, watermark: config.videoWatermark === "true", ...extra };
     }
     if (!capabilities.operations.includes(operation)) throw new Error("当前模型不支持所选视频生成方式");
     const mode = providerVideoOperations(config)?.find(item => item.value === operation);
     const imageInputs = arkImageInputs(images, mode, options.metadata);
     assertVideoCapability(capabilities, images, videos, audios, effectiveConfig.videoSeconds, { operation });
-    const referenceRequests: ReferenceLinkRequest[] = [];
-    for (const [kind, media] of [["image", images], ["video", videos], ["audio", audios]] as const) {
-        const method = channel.referenceMediaTransport?.[kind];
-        if (method !== "url" && method !== "link") continue;
-        media.forEach((item, index) => {
-            if (sourceUrl(item.url || ("dataUrl" in item ? String(item.dataUrl) : "")) || ("arkAssetId" in item && item.arkAssetId)) return;
-            referenceRequests.push({ key: `${kind}:${index}`, label: `${{ image: "图片", video: "视频", audio: "音频" }[kind]} ${index + 1}`, name: item.name, resourceID: resourceIdFromStorageKey(item.storageKey) || undefined, upload: method === "url" });
-        });
-    }
-    const links = referenceRequests.length ? options.resolveReferenceLinks ? await options.resolveReferenceLinks(referenceRequests, signal) : await uploadReferenceLinks(referenceRequests, signal) : {};
-    if (!links) throw new DOMException("已取消素材链接配置", "AbortError");
-    const resolution = normalizeSeedanceResolution(effectiveConfig.vquality);
-    const wireResolution = resolution === "2160p" ? "4k" : resolution;
-    if (!capabilities.resolutions.some(value => normalizeSeedanceResolution(value) === resolution)) throw new Error("当前模型不支持所选视频分辨率");
+    const { maxImageBytes, maxVideoBytes, maxAudioBytes } = capabilities.references;
+    const resolution = videoResolutionRequest(capabilities, normalizeSeedanceResolution(effectiveConfig.vquality));
+    if (!resolution) throw new Error("当前模型不支持所选视频分辨率");
     const content: Record<string, unknown>[] = [];
     const prompt = [mode?.promptPrefix, options.prompt.trim()].filter(Boolean).join("\n");
     if (prompt) content.push({ type: "text", text: prompt });
-    for (const { image, index, role } of imageInputs) content.push({ type: "image_url", image_url: { url: await referenceSource(image, "image", channel, signal, progress, channel.referenceMediaTransport?.image, links[`image:${index}`]) }, role });
-    for (const [index, video] of videos.entries()) content.push({ type: "video_url", video_url: { url: await referenceSource(video, "video", channel, signal, progress, channel.referenceMediaTransport?.video, links[`video:${index}`]) }, role: "reference_video" });
-    for (const [index, audio] of audios.entries()) content.push({ type: "audio_url", audio_url: { url: await referenceSource(audio, "audio", channel, signal, progress, channel.referenceMediaTransport?.audio, links[`audio:${index}`]) }, role: "reference_audio" });
+    const imageSources = new Map<ReferenceImage, string>();
+    for (const { image, role } of imageInputs) {
+        const url = imageSources.get(image) ?? await referenceSource(image, "image", maxImageBytes, provider, signal);
+        imageSources.set(image, url);
+        content.push({ type: "image_url", image_url: { url }, role });
+    }
+    for (const video of videos) content.push({ type: "video_url", video_url: { url: await referenceSource(video, "video", maxVideoBytes, provider, signal) }, role: "reference_video" });
+    for (const audio of audios) content.push({ type: "audio_url", audio_url: { url: await referenceSource(audio, "audio", maxAudioBytes, provider, signal) }, role: "reference_audio" });
     if (!content.length) throw new Error("请填写提示词或添加参考素材");
-    const ratio = resolveVideoRatioValue(capabilities, normalizeSeedanceRatio(effectiveConfig.size));
-    const body: Record<string, unknown> = { model, content, resolution: wireResolution, ratio, ...extra };
+    const ratio = resolveVideoRatioValue(capabilities, normalizeSeedanceRatio(effectiveConfig.size, capabilities.ratios));
+    const body: Record<string, unknown> = { model, content, resolution, ratio, ...extra };
     if (parameters?.common.some(field => field.key === "videoSeconds" && !field.hidden)) body.duration = Number(effectiveConfig.videoSeconds);
     if (capabilities.watermark.supported) body.watermark = effectiveConfig.videoWatermark === "true";
     if (capabilities.generateAudio.supported) body.generate_audio = effectiveConfig.videoGenerateAudio === "true";

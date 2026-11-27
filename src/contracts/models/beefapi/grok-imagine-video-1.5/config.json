@@ -1,0 +1,46 @@
+{
+  "model": "grok-imagine-video-1.5",
+  "kind": "video",
+  "allowSuffix": false,
+  "protocol": "newapi",
+  "inlineMedia": true,
+  "maxReferences": {
+    "image": 1,
+    "video": 0,
+    "audio": 0
+  },
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用参考图片生成视频。"
+    }
+  ],
+  "resolutions": [
+    "480p",
+    "720p",
+    "1080p"
+  ],
+  "referenceResolution": "720p",
+  "ratios": [
+    "1:1",
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3"
+  ],
+  "duration": {
+    "min": 1,
+    "max": 15,
+    "default": 6
+  },
+  "maxImageDuration": 10,
+  "generateAudio": true
+}

@@ -20,7 +20,6 @@ export type ProviderDefinition = {
     fixedProtocol?: string;
     families?: Array<{ value: string; label: string }>;
     createProfile?: (model: string, family?: string) => NonNullable<ModelChannel["modelProfiles"]>[number];
-    filesAPI?: boolean;
     privateAssets?: boolean;
     presetCatalog?: () => ChannelModelCatalogItem[];
     diagnosticPath?: string;
@@ -31,7 +30,7 @@ export const MODEL_SERVICE_PRESETS: ProviderDefinition[] = [
     { id: "openai", name: "OpenAI", subtitle: "文本 · 图片", icon: "OpenAI", baseUrl: "https://api.openai.com/v1", apiFormat: "openai", catalogSource: "remote", generationExecution: "task-service", protocols: { text: "openai-response", image: "openai-image", video: "newapi", audio: "openai-audio" } },
     { id: "gemini", name: "Google Gemini", subtitle: "文本 · 图片", icon: "Gemini", baseUrl: "https://generativelanguage.googleapis.com", apiFormat: "gemini", catalogSource: "remote", generationExecution: "task-service", protocols: { text: "gemini-generate-content", image: "gemini-image", video: "gemini-veo" } },
     { id: "ark", name: "火山方舟", subtitle: "文本 · 图片 · 视频", icon: "Volcengine", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "openai", catalogSource: "remote", generationExecution: "task-service", privateAssets: true, diagnosticPath: "/contents/generations/tasks", protocols: { text: "chat-completion", image: "volcengine-ark-image", video: "volcengine-ark-video" } },
-    { id: "ark-video", name: "火山方舟(视频版)", subtitle: "Seedance 视频 · 浏览器直连", icon: "Volcengine", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "openai", catalogSource: "preset", generationExecution: "browser", protocols: { video: "volcengine-ark-video" }, fixedProtocol: "volcengine-ark-video", families: ARK_VIDEO_MODELS.map(item => ({ value: item.family, label: item.name })), createProfile: arkVideoModelProfile, presetCatalog: arkVideoModelCatalog, filesAPI: true, diagnosticPath: "/contents/generations/tasks" },
+    { id: "ark-video", name: "火山方舟(视频版)", subtitle: "Seedance 视频 · 浏览器直连", icon: "Volcengine", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "openai", catalogSource: "preset", generationExecution: "browser", protocols: { video: "volcengine-ark-video" }, fixedProtocol: "volcengine-ark-video", families: ARK_VIDEO_MODELS.map(item => ({ value: item.family, label: item.name })), createProfile: arkVideoModelProfile, presetCatalog: arkVideoModelCatalog, diagnosticPath: "/contents/generations/tasks" },
 ];
 export type ModelServicePresetId = typeof MODEL_SERVICE_PRESETS[number]["id"];
 export const CAPABILITY_LABELS: Record<ModelCapability, string> = { text: "文本", image: "图片", video: "视频", audio: "音频" };
@@ -58,25 +57,6 @@ export function modelProviderDefinition(channel: ModelChannel): ProviderDefiniti
 export function providerPresetModelProfile(channel: ModelChannel, model: string) {
     const provider = modelProviderDefinition(channel);
     return provider.createProfile && provider.presetCatalog?.().some(item => item.id === model) ? provider.createProfile(model) : undefined;
-}
-
-export function channelReferenceMediaKinds(channel: ModelChannel): Array<"image" | "video" | "audio"> {
-    const kinds = new Set<"image" | "video" | "audio">();
-    for (const profile of channel.modelProfiles || []) {
-        if (!channel.models.includes(profile.model) || !profile.protocol) continue;
-        if ((profile.videoCapabilitiesVersion || profile.imageCapabilitiesVersion) && !profile.capabilityConfig) continue;
-        const capabilities = profile.capabilityConfig || defaultModelCapabilityConfig(profile.protocol, profile.model);
-        const references = profile.capability === "video" ? capabilities.video?.references : profile.capability === "image" ? capabilities.image?.references : profile.capability === "text" ? capabilities.text?.references : undefined;
-        if (!references) continue;
-        if (references.maxImages > 0) kinds.add("image");
-        if ("maxVideos" in references && typeof references.maxVideos === "number" && references.maxVideos > 0) kinds.add("video");
-        if ("maxAudios" in references && typeof references.maxAudios === "number" && references.maxAudios > 0) kinds.add("audio");
-    }
-    return (["image", "video", "audio"] as const).filter(kind => kinds.has(kind));
-}
-
-export function channelSupportsReferenceAssetOrigin(channel: ModelChannel): boolean {
-    return modelProviderDefinition(channel).generationExecution === "task-service" && hasCanvasBackend() && channelReferenceMediaKinds(channel).length > 0;
 }
 
 export function channelSupportsPrivateAssetSync(channel: ModelChannel, model?: string): boolean {
@@ -131,12 +111,6 @@ export function channelAllowsEmptyAPIKey(channel: Pick<ModelChannel, "models" | 
 }
 
 export function serviceConnectionError(channel: ModelChannel, options?: { protocols?: ModelProtocolDefinition[]; requireCredential?: boolean }): string {
-    if (channelSupportsReferenceAssetOrigin(channel) && channel.referenceAssetOrigin?.trim()) {
-        try {
-            const origin = new URL(channel.referenceAssetOrigin.trim());
-            if (!["https:", "http:"].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash || origin.pathname !== "/") return "素材服务地址只填写源站，不包含路径、账号或查询参数。公网请使用 HTTPS；本机、局域网或 CGNAT 可使用 HTTP 和端口";
-        } catch { return "请填写完整的素材服务地址"; }
-    }
     try {
         const url = new URL(channel.baseUrl.trim());
         if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return "请填写不含账号、查询参数或片段的 HTTP(S) 服务地址";

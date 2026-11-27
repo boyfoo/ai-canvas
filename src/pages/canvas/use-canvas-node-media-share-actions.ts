@@ -6,6 +6,8 @@ import { imageMetadata } from "@/lib/canvas/canvas-generation-task-sync";
 import { resourceFileUrl, resourceIdFromStorageKey, syncResourceToArkPrivateAsset } from "@/services/api/resources";
 import { uploadImage } from "@/services/image-storage";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { storageProviderURL } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
 import { copyImageToSystemClipboard } from "./canvas-project-clipboard";
 
@@ -35,7 +37,7 @@ export function useCanvasNodeMediaShareActions({
             releaseCopiedNodesPastePriority();
             const content = node?.metadata?.content?.trim();
             const resourceId = resourceIdFromStorageKey(node?.metadata?.storageKey);
-            const copySource = content || (node?.type === CanvasNodeType.Image && resourceId ? resourceFileUrl(resourceId) : "");
+            const copySource = storageProviderURL(node?.metadata?.storageKey) || content || (node?.type === CanvasNodeType.Image && resourceId ? resourceFileUrl(resourceId) : "");
             if (!node || !copySource) {
                 copyingNodeContentRef.current = false;
                 message.warning("没有可复制的内容");
@@ -82,7 +84,7 @@ export function useCanvasNodeMediaShareActions({
                 const storageKey = node?.metadata?.storageKey;
                 const content = node?.metadata?.content?.trim();
                 const resourceId = resourceIdFromStorageKey(storageKey);
-                const mediaPath = content && !content.startsWith("data:") && !content.startsWith("blob:") ? content : resourceId ? resourceFileUrl(resourceId) : "";
+                const mediaPath = storageProviderURL(storageKey) || (content && !content.startsWith("data:") && !content.startsWith("blob:") ? content : resourceId ? resourceFileUrl(resourceId) : "");
                 const mediaURL = mediaPath ? new URL(mediaPath, window.location.href).toString() : "";
                 if (!mediaURL) throw new Error("当前媒体只有本地内容，没有可复制的地址");
                 if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(mediaURL);
@@ -108,13 +110,15 @@ export function useCanvasNodeMediaShareActions({
             try {
                 let resourceID = resourceIdFromStorageKey(node.metadata.storageKey);
                 let persistedNode = node;
-                if (!resourceID) {
+                if (!resourceID && !storageProviderURL(node.metadata.storageKey)) {
                     const uploaded = await uploadImage(node.metadata.content);
                     resourceID = resourceIdFromStorageKey(uploaded.storageKey);
-                    if (!resourceID) throw new Error(localOnly ? "图片未能保存到本地素材库，请重试" : "图片未能保存到系统素材库，请检查对象存储配置后重试");
                     handleConfigNodeChange(node.id, imageMetadata(uploaded));
                     persistedNode = { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded) } };
                 }
+                const storageKey = persistedNode.metadata?.storageKey;
+                if (!resourceID && storageKey && storageProviderURL(storageKey)) resourceID = (await storeWorkspaceToolMedia(storageKey, "image")).resource.id;
+                if (!resourceID) throw new Error(localOnly ? "图片未能保存到本地素材库，请重试" : "图片未能保存到系统素材库，请检查存储设置后重试");
                 const asset = await ensureCanvasNodeAsset({ canvasId: projectId, domainProjectId, node: persistedNode, source: "canvas-manual" });
                 handleConfigNodeChange(node.id, { assetId: asset.assetId });
                 await syncResourceToArkPrivateAsset(resourceID);

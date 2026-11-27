@@ -13,13 +13,14 @@ import { http } from "@/services/api/request";
 import { startOperation } from "@/stores/use-operation-progress";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { storageProviderURL } from "@/services/storage-provider";
 
 export const ARCHIVE_STORAGE_KEY_PATTERN = /^(image|video|audio|file|resource|model|video-reference|audio-reference):/;
 
 export function isArchiveStorageKey(value: string) {
     const key = value.trim();
     if (!key || key.startsWith("data:") || key.startsWith("blob:")) return false;
-    return ARCHIVE_STORAGE_KEY_PATTERN.test(key);
+    return ARCHIVE_STORAGE_KEY_PATTERN.test(key) || Boolean(storageProviderURL(key));
 }
 
 export type CanvasExportProgress = { phase: "loading" | "media" | "drawings" | "packing" | "saving"; completed?: number; total?: number };

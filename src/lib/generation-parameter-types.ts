@@ -1,6 +1,6 @@
 import type { ModelChannel } from "@/stores/use-config-store";
 
-/** 输入来自当前节点；省略 operation/references 表示正在编辑模型默认值。 */
+/** 输入来自当前节点；计算模型初始参数时可以省略 operation/references。 */
 export type GenerationParameterInput = {
     generation?: Record<string, string | undefined>;
     operation?: string;
@@ -14,7 +14,7 @@ export type ProviderParameterContext = GenerationParameterInput & {
 
 /**
  * 提供商参数契约：只声明当前执行通道确实已接入的字段。
- * fields 作为设置页、画布、可编辑请求参数白名单及校验的数据源，禁止在 UI 里判断提供商 ID。
+ * fields 供画布、请求字段白名单及校验共用。UI 通过契约读取当前模型的参数。
  * 由模式派生的内部请求字段放在 operations.requestOptions，不再重复暴露成用户配置。
  * 字段 key 使用服务商原始 snake_case；通用字段仍使用应用内的配置键。
  */

@@ -1,6 +1,7 @@
 import { probeMediaMetadata, probeMediaUrlMetadata, type MediaMetadata } from "@/lib/media-metadata";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { getMediaBlob } from "@/services/file-storage";
+import { storageProviderURL } from "@/services/storage-provider";
 import { getResource, ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
@@ -16,6 +17,8 @@ type ReferenceMetadataSource =
 
 /** 来源决定读取方式；媒体 MIME 决定使用 video 还是 audio，不能用画布节点的显示尺寸代替原片尺寸。 */
 function referenceMetadataSource(media: ReferenceAudio | ReferenceVideo): ReferenceMetadataSource | undefined {
+    const storedURL = storageProviderURL(media.storageKey);
+    if (storedURL) return { kind: "remote_url", url: storedURL };
     const resourceId = ownedResourceIdFromMediaRef(media.storageKey, media.url);
     if (resourceId) return { kind: "resource", resourceId, storageKey: resourceStorageKey(resourceId) };
     if (media.storageKey) return { kind: "local_file", storageKey: media.storageKey };

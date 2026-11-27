@@ -1,5 +1,5 @@
-import { beefAPIVideoContract, isBeefAPIEndpoint } from "./beefapi-video-contracts";
-import { h3ReferenceMode, h3VideoOperation, isH3Model, isH3Style } from "./h3-video";
+import { isBeefAPIEndpoint } from "./beefapi-video-contracts";
+import { h3ModelConfig, h3ReferenceMode, h3VideoOperation } from "./h3-video";
 import { modelCapabilityConfigFor } from "./model-capabilities";
 import { providerVideoOperations } from "./generation-operations";
 import { seedanceSettingsConstraints, type SeedanceSettingsConstraints } from "./seedance-task-constraints";
@@ -22,7 +22,7 @@ export function videoSettingsConstraints(
     const first = metadata?.videoStartFrameNodeId;
     const last = metadata?.videoEndFrameNodeId;
     const resolved = resolveModelRequestConfig(config, config.model);
-    const h3 = isBeefAPIEndpoint(resolved.baseUrl) && beefAPIVideoContract(model) && isH3Model(model);
+    const h3 = isBeefAPIEndpoint(resolved.baseUrl) && h3ModelConfig(model);
     if (h3) {
         // Canvas submission resolves the operation before building the provider payload.
         const counts = { imageCount, videoCount, audioCount };
@@ -31,10 +31,10 @@ export function videoSettingsConstraints(
         if (input.characterCount) {
             // A card can expand into several views and change the submission mode.
             const ratioHelp = first || last
-                ? model === "minimax-h3-max"
+                ? h3.reference_frames
                     ? "首尾帧生成不能混用角色参考图；H3 Max 多素材参考生成可组合关键帧与角色参考图，使用所选比例。"
                     : "角色卡带参考图时，不能与指定的首尾帧同时使用。请移除角色卡，或取消首尾帧指定后再生成。"
-                : isH3Style(model)
+                : h3.style
                     ? "角色卡带参考图时，视频比例由参考图决定；所选比例只在没有参考图时生效。"
                     : "首尾帧生成时，比例随实际参考图；多素材参考生成使用所选比例。";
             return { ratioHelp };

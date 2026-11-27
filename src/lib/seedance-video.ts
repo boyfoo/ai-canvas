@@ -1,5 +1,5 @@
-import { modelOptionName, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
-import { VIDEO_DURATION_OPTIONS } from "@/lib/video-generation-options";
+import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { VIDEO_DURATION_OPTIONS, videoAspectDimensions } from "@/lib/video-generation-options";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
@@ -7,16 +7,6 @@ export const seedanceResolutionOptions = [
     { value: "480p", label: "480P" },
     { value: "720p", label: "720P" },
     { value: "1080p", label: "1080P" },
-] as const;
-
-export const seedanceRatioOptions = [
-    { value: "16:9", label: "横屏" },
-    { value: "9:16", label: "竖屏" },
-    { value: "1:1", label: "方形" },
-    { value: "4:3", label: "标准横屏" },
-    { value: "3:4", label: "标准竖屏" },
-    { value: "21:9", label: "宽银幕" },
-    { value: "adaptive", label: "自适应" },
 ] as const;
 
 export const seedanceDurationOptions = VIDEO_DURATION_OPTIONS;
@@ -49,6 +39,7 @@ const seedancePixels = {
 } as const;
 
 export function isSeedanceVideoConfig(config: AiConfig | Pick<AiConfig, "model" | "videoModel" | "baseUrl">) {
+    if ("channels" in config && resolveModelChannel(config, config.model || config.videoModel).provider_id === "ark-video") return true;
     const requestConfig = "channels" in config ? resolveModelRequestConfig(config, config.model || config.videoModel) : config;
     // Agent Plan 图片与视频共用 /api/plan/v3；按协议排除图片，避免 Seedream 误判为 Seedance。
     if ("interfaceType" in requestConfig) {
@@ -82,23 +73,13 @@ export function normalizeResolutionToken(value: string) {
     return token;
 }
 
-export function normalizeSeedanceDuration(value: string) {
-    const trimmed = String(value ?? "").trim();
-    if (trimmed === "-1") return -1;
-    const seconds = Number(trimmed);
-    if (!Number.isFinite(seconds) || seconds <= 0) return 5;
-    return Math.floor(seconds);
-}
-
-export function normalizeSeedanceRatio(value: string) {
+export function normalizeSeedanceRatio(value: string, configuredRatios?: readonly string[]) {
+    if (configuredRatios?.includes(value)) return value;
     if (!value || value === "auto" || value === "adaptive") return "adaptive";
-    if (seedanceRatioOptions.some((item) => item.value === value)) return value;
-    const match = value.match(/^(\d+)x(\d+)$/);
-    if (!match) return "adaptive";
-    const width = Number(match[1]);
-    const height = Number(match[2]);
-    if (!width || !height) return "adaptive";
-    const ratio = width / height;
+    const dimensions = videoAspectDimensions(value);
+    if (!dimensions) return "adaptive";
+    if (value.includes(":")) return value;
+    const ratio = dimensions.width / dimensions.height;
     const options = [
         ["16:9", 16 / 9],
         ["4:3", 4 / 3],

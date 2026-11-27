@@ -13,6 +13,8 @@ import { CanvasPresetPicker, type CanvasPromptPreset } from "./canvas-preset-pic
 import type { CanvasGenerationMode, CanvasNodeMetadata, CanvasWorkspaceMode } from "@/types/canvas";
 import { CanvasH3ReferenceOrder } from "./canvas-h3-reference-order";
 import { isH3Style } from "@/lib/h3-video";
+import { videoModelConfigFor } from "@/lib/video-model-config";
+import { useEffectiveConfig } from "@/stores/use-config-store";
 import { CanvasPromptFontControl } from "./canvas-prompt-font-control";
 import { DEFAULT_PROMPT_FONT_SIZE, useCreationPreferencesStore } from "@/stores/use-creation-preferences-store";
 
@@ -52,6 +54,7 @@ type ComposerCandidate =
 export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]|@(图片|视频|音频|文本|角色|绘图)(\d+)/g;
 
 export function CanvasConfigComposer({ value, inputs, skillReferences = [], generationMode, metadata, model="", onChange, onMetadataChange, onClose, workspaceMode = "professional", providerReferenceMode, videoFrameSlots }: CanvasConfigComposerProps) {
+    const config = useEffectiveConfig();
     const theme = canvasThemes[useActiveTheme()];
     const promptFontSize = useCreationPreferencesStore((state) => state.preferences.promptFontSize ?? DEFAULT_PROMPT_FONT_SIZE);
     const promptTextStyle = { fontSize: promptFontSize, lineHeight: 1.5 };
@@ -192,7 +195,7 @@ export function CanvasConfigComposer({ value, inputs, skillReferences = [], gene
                     <CanvasVideoPromptTools
                         metadata={metadata}
                         endFrameSupported={!isH3Style(model)}
-                        referenceLabel={workflowVideoReferenceMode?"工作流参考":"参考生成"}
+                        referenceLabel={workflowVideoReferenceMode ? "工作流参考" : videoModelConfigFor({ ...config, model })?.operations.find(({ value }) => value === "reference_to_video")?.label ?? "参考素材"}
                         frameOptions={videoFrameOptions}
                         referenceMode={workflowVideoReferenceMode || model.split("::").at(-1)==="minimax-h3" && metadata?.videoEditOperation==="reference_to_video" ? "all" : "frames"}
                         referenceSummary={{

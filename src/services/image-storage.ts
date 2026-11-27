@@ -1,10 +1,12 @@
 import { nanoid } from "nanoid";
 import { readImageMeta } from "@/lib/image-utils";
+import { mediaMimeTypeFromName } from "@/lib/media-metadata";
 import { IMAGE_FILES_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { importResourceFromUrl, isResourceUrl, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
 import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
+import { getActiveStorageProvider, getStorageProviderBlob, isStorageProviderKey, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { startOperation } from "@/stores/use-operation-progress";
 
@@ -28,12 +30,15 @@ export type UploadedImage = {
 const store = localForageInstance(IMAGE_FILES_STORE_NAME);
 const objectUrls = new Map<string, string>();
 
-export async function uploadImage(input: string | Blob, onProgress?: (uploadedBytes: number, totalBytes: number) => void): Promise<UploadedImage> {
+export type MediaUploadOptions = { provider?: StorageProvider | null; signal?: AbortSignal };
+
+export async function uploadImage(input: string | Blob, onProgress?: (uploadedBytes: number, totalBytes: number) => void, options: MediaUploadOptions = {}): Promise<UploadedImage> {
+    const provider = options.provider === undefined ? getActiveStorageProvider() : options.provider;
     // 同一个逻辑上传在本地资源服务不可用后会退回 IndexedDB。
     // 提前生成稳定 key，确保恢复路径仍能定位同一份本地媒体。
     const storageKey = `image:${getActiveUserScope()}:${nanoid()}`;
     const localRuntime = isLocalRuntimeMode();
-    if (!localRuntime && typeof input === "string" && shouldImportRemoteImage(input)) {
+    if (!provider && !localRuntime && typeof input === "string" && shouldImportRemoteImage(input)) {
         try {
             const resource = await importResourceFromUrl(input, "image", { idempotencyKey: storageKey });
             return {
@@ -48,10 +53,24 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
             // Keep the browser-side path as a fallback for CORS-enabled HTTPS images.
         }
     }
-    const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
+    let blob: Blob;
+    if (typeof input === "string") {
+        const response = await fetch(input, { signal: options.signal });
+        if (!response.ok) throw new Error(`无法读取图片（HTTP ${response.status}）`);
+        blob = await response.blob();
+    } else {
+        blob = input;
+    }
+    const filename = input instanceof File ? input.name : typeof input === "string" ? input : undefined;
+    if (provider) blob = await normalizeImageBlob(blob, filename);
     const previewUrl = URL.createObjectURL(blob);
     try {
-        const meta = await readImageMeta(previewUrl);
+        const meta = await readImageMeta(previewUrl, options.signal);
+        if (provider) {
+            const stored = await storeProviderFile(blob, { key: storageKey, filename, onProgress, provider, signal: options.signal });
+            URL.revokeObjectURL(previewUrl);
+            return { ...stored, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
+        }
         if (usesBrowserLocalResourceStore()) {
             const progress = startOperation(input instanceof File ? input.name : "保存图片", { totalBytes: blob.size, detail: "正在保存图片到本机" });
             try { await store.setItem(storageKey, blob); progress.done("图片已保存到本机"); }
@@ -100,6 +119,8 @@ function shouldImportRemoteImage(input: string) {
 
 export async function resolveImageUrl(storageKey?: string, fallback = "", options?: { cacheMiss?: boolean }) {
     if (!storageKey) return fallback;
+    const providerUrl = storageProviderURL(storageKey);
+    if (providerUrl) return providerUrl;
     const resourceId = resourceIdFromStorageKey(storageKey);
     if (resourceId) {
         const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
@@ -120,11 +141,13 @@ export async function resolveImageUrl(storageKey?: string, fallback = "", option
 }
 
 export async function getImageBlob(storageKey: string) {
+    if (isStorageProviderKey(storageKey)) return getStorageProviderBlob(storageKey);
     if (resourceIdFromStorageKey(storageKey)) return getCachedResourceBlob(storageKey);
     return store.getItem<Blob>(storageKey);
 }
 
 export async function setImageBlob(storageKey: string, blob: Blob) {
+    if (isStorageProviderKey(storageKey)) throw new Error("请将文件重新导入当前存储提供者");
     if (resourceIdFromStorageKey(storageKey)) return primeResourceBlobCache(storageKey, blob);
     await store.setItem(storageKey, blob);
     const url = URL.createObjectURL(blob);
@@ -148,7 +171,7 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
 export async function deleteStoredImages(keys: Iterable<string>) {
     await Promise.all(
         Array.from(new Set(keys)).map(async (key) => {
-            if (resourceIdFromStorageKey(key)) return;
+            if (resourceIdFromStorageKey(key) || isStorageProviderKey(key)) return;
             const url = objectUrls.get(key);
             if (url) URL.revokeObjectURL(url);
             objectUrls.delete(key);
@@ -169,7 +192,7 @@ export async function cleanupUnusedImages(usedData: unknown, scope = getActiveUs
 
 export function collectImageStorageKeys(value: unknown, keys = new Set<string>()) {
     if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && (value.storageKey.startsWith("image:") || value.storageKey.startsWith("generation-image:") || resourceIdFromStorageKey(value.storageKey))) keys.add(value.storageKey);
+    if ("storageKey" in value && typeof value.storageKey === "string" && (value.storageKey.startsWith("image:") || value.storageKey.startsWith("generation-image:") || resourceIdFromStorageKey(value.storageKey) || isStorageProviderKey(value.storageKey))) keys.add(value.storageKey);
     Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectImageStorageKeys(child, keys)) : collectImageStorageKeys(item, keys)));
     return keys;
 }
@@ -186,8 +209,8 @@ function blobToDataUrl(blob: Blob) {
 async function normalizeImageBlob(blob: Blob, sourceName = "") {
     if (blob.type.startsWith("image/")) return blob;
     const bytes = new Uint8Array(await blob.slice(0, 32).arrayBuffer());
-    const mimeType = detectImageMimeType(bytes) || imageMimeTypeFromName(sourceName);
-    if (!mimeType) throw new Error("无法识别参考图片格式，请重新上传 PNG、JPEG、WebP 或 GIF 图片");
+    const mimeType = detectImageMimeType(bytes) || mediaMimeTypeFromName(sourceName);
+    if (!mimeType.startsWith("image/")) throw new Error("无法识别图片格式，请重新上传图片文件");
     return blob.slice(0, blob.size, mimeType);
 }
 
@@ -197,15 +220,5 @@ function detectImageMimeType(bytes: Uint8Array) {
     if (bytes.length >= 6 && String.fromCharCode(...bytes.slice(0, 6)).startsWith("GIF8")) return "image/gif";
     if (bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
     if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
-    return "";
-}
-
-function imageMimeTypeFromName(value: string) {
-    const path = value.toLowerCase().split(/[?#]/)[0];
-    if (path.endsWith(".png")) return "image/png";
-    if (path.endsWith(".jpg") || path.endsWith(".jpeg")) return "image/jpeg";
-    if (path.endsWith(".webp")) return "image/webp";
-    if (path.endsWith(".gif")) return "image/gif";
-    if (path.endsWith(".bmp")) return "image/bmp";
     return "";
 }

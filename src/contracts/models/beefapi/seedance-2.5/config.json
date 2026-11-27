@@ -1,0 +1,29 @@
+{
+  "model": "seedance-2.5",
+  "kind": "video",
+  "allowSuffix": true,
+  "protocol": "newapi",
+  "inlineMedia": true,
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用参考图片生成视频。"
+    },
+    {
+      "value": "reference_to_video",
+      "label": "全模态参考",
+      "help": "组合图片、视频或音频作为参考素材。"
+    },
+    {
+      "value": "audio_to_video",
+      "label": "音频生视频",
+      "help": "使用音频生成视频。"
+    }
+  ]
+}

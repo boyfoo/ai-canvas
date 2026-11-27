@@ -266,7 +266,7 @@ export async function applyMaterializedGenerationTaskResultToNodes(nodes: Canvas
     }
     const asset = useAssetStore.getState().assets.find((candidate) => candidate.id === output.materializedAssetId);
     if (!asset) throw new Error("生成任务输出素材不存在");
-    const result = parseBackendGenerationResult(task);
+    const result = task.resultJson ? parseBackendGenerationResult(task) : {};
     if (asset.kind === "image") {
         const images = [...(result.images || [])];
         images[output.outputIndex] = {

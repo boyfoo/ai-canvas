@@ -1,0 +1,145 @@
+{
+    "model": "doubao-seedance-2-0-mini-260615",
+    "name": "Seedance 2.0 Mini",
+    "family": "seedance20mini",
+    "order": 4,
+    "video": {
+        "ratios": [
+            "16:9",
+            "9:16",
+            "1:1",
+            "4:3",
+            "3:4",
+            "21:9",
+            "adaptive"
+        ],
+        "defaultRatio": "adaptive",
+        "resolutions": [
+            "480p",
+            "720p"
+        ],
+        "defaultResolution": "720p",
+        "duration": {
+            "selection": "range",
+            "min": 4,
+            "max": 15,
+            "step": 1,
+            "default": 6,
+            "values": [
+                -1
+            ]
+        },
+        "generateAudio": {
+            "supported": true,
+            "default": true
+        },
+        "watermark": {
+            "supported": true,
+            "default": false
+        },
+        "references": {
+            "promptMaxChars": 0,
+            "promptMaxUtf16Units": 0,
+            "minImages": 0,
+            "maxImages": 9,
+            "maxImageBytes": 31457280,
+            "maxVideos": 3,
+            "maxVideoBytes": 209715200,
+            "maxVideoDurationSeconds": 15,
+            "minVideoDurationSeconds": 2,
+            "maxAudios": 3,
+            "maxAudioBytes": 15728640,
+            "maxAudioDurationSeconds": 15,
+            "minAudioDurationSeconds": 2,
+            "minImageWidth": 300,
+            "maxImageWidth": 6000,
+            "minImageHeight": 300,
+            "maxImageHeight": 6000,
+            "minImageAspect": 0.4,
+            "maxImageAspect": 2.5,
+            "maxVideoTotalDurationSeconds": 15,
+            "minVideoWidth": 300,
+            "maxVideoWidth": 6000,
+            "minVideoHeight": 300,
+            "maxVideoHeight": 6000,
+            "minVideoAspect": 0.4,
+            "maxVideoAspect": 2.5,
+            "minVideoPixels": 407696,
+            "maxVideoPixels": 8295044,
+            "maxAudioTotalDurationSeconds": 15
+        },
+        "taskTypeConstraints": false,
+        "audioOnlyInput": false,
+        "defaultOperation": "reference_to_video"
+    },
+    "reference_mode": "all",
+    "frame_count": 2,
+    "operations": [
+        {
+            "value": "reference_to_video",
+            "label": "参考生成",
+            "help": "可只输入文字，也可组合图片、视频、音频生成新视频。音频需搭配图片或视频。"
+        },
+        {
+            "value": "image_to_video",
+            "label": "首帧 / 首尾帧",
+            "help": "一张图作为首帧，两张图分别作为首尾帧。不能混用视频或音频。"
+        },
+        {
+            "value": "inpaint",
+            "label": "视频编辑",
+            "help": "连接要修改的视频，在提示词中描述画面或声音的修改目标。可同时添加参考图片或音频。"
+        },
+        {
+            "value": "extend",
+            "label": "视频延长",
+            "help": "连接要延长的视频，说明向前或向后延长及新增内容。"
+        }
+    ],
+    "parameters": [
+        {
+            "key": "return_last_frame",
+            "label": "返回尾帧",
+            "type": "boolean",
+            "recommended": false
+        },
+        {
+            "key": "tools",
+            "label": "联网搜索",
+            "type": "boolean",
+            "recommended": false,
+            "adapter": "web_search"
+        },
+        {
+            "key": "priority",
+            "label": "任务优先级",
+            "type": "number",
+            "min": 0,
+            "max": 9,
+            "step": 1,
+            "help": "同一 Endpoint 内，数值越大优先级越高。"
+        },
+        {
+            "key": "callback_url",
+            "label": "状态回调地址",
+            "type": "text",
+            "adapter": "http_callback",
+            "help": "可选。方舟向此服务地址发送 POST 通知；浏览器仍轮询任务状态，无需填写本页面地址。"
+        },
+        {
+            "key": "execution_expires_after",
+            "label": "任务有效期（秒）",
+            "type": "number",
+            "min": 3600,
+            "max": 259200,
+            "step": 1
+        },
+        {
+            "key": "safety_identifier",
+            "label": "安全标识",
+            "type": "text",
+            "maxLength": 64,
+            "adapter": "safety_identifier"
+        }
+    ]
+}

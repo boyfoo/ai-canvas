@@ -1,6 +1,6 @@
 import type { ModelCapabilityConfig } from "@/lib/model-capabilities";
 import type { ProviderGenerationParameters } from "@/lib/generation-parameter-types";
-import { ARK_VIDEO_MODELS, applyArkVideoCapabilities } from "./ark-video-capabilities";
+import { arkVideoModelConfigFor, applyArkVideoCapabilities } from "./ark-video-capabilities";
 import { arkVideoGenerationParameters } from "./ark-video-parameters";
 
 export interface ProviderGenerationDefinition {
@@ -14,7 +14,7 @@ export interface ProviderGenerationDefinition {
 const GENERATION_PROVIDERS: Record<string, ProviderGenerationDefinition> = {
     "ark-video": {
         parameters: arkVideoGenerationParameters,
-        capabilities: (base, model, family) => applyArkVideoCapabilities(base, model, ARK_VIDEO_MODELS.find((item) => item.id === model)?.family || family),
+        capabilities: (base, model, family) => applyArkVideoCapabilities(base, model, arkVideoModelConfigFor(model, family)?.family),
     },
 };
 

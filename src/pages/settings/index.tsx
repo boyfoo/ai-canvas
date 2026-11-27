@@ -9,7 +9,7 @@ import { ChannelSettingsPane, channelValidationError, focusInvalidChannelField, 
 import { ModelDefaultGrid } from "./model-default-grid";
 import DiagnosticsPanel from "./diagnostics-panel";
 import { DepthComponentsPanel } from "@/components/depth-components-panel";
-import { ReferenceStoragePane } from "./reference-storage-pane";
+import { StorageProviderPane } from "./storage-provider-pane";
 import { PageHeader } from "@/components/layout/workspace-page";
 
 type ConfigSectionKey = "channels" | "models" | "storage" | "diagnostics";
@@ -90,7 +90,7 @@ export default function SettingsPage() {
             <SettingsPane>
                 <PageHeader title="存储设置" />
                 <div className="storage-settings-sections">
-                    <ReferenceStoragePane />
+                    <StorageProviderPane />
                     <section className="settings-section storage-settings-block space-y-4" aria-label="深度捕捉组件">
                         <div className="settings-pane-header"><h2>深度捕捉组件</h2></div>
                         <DepthComponentsPanel />
@@ -103,7 +103,7 @@ export default function SettingsPage() {
                 <div className="settings-pane-header">
                     <div className="min-w-0">
                         <h2>默认模型</h2>
-                        <p>应用级设置：选择新建内容及助手默认使用哪个模型。单个模型的参数默认值在连接管理的模型详情中设置。</p>
+                        <p>选择新建内容和助手默认使用的模型。</p>
                     </div>
                 </div>
                 <div className="settings-section">

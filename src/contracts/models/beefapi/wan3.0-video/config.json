@@ -1,0 +1,25 @@
+{
+  "model": "wan3.0-video",
+  "kind": "video",
+  "allowSuffix": false,
+  "protocol": "newapi-channel-2",
+  "inlineMedia": false,
+  "requiresHTTPReferences": true,
+  "maxReferences": {
+    "image": 1,
+    "video": 0,
+    "audio": 0
+  },
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用一张参考图片生成视频。"
+    }
+  ]
+}

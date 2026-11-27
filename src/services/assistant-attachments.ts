@@ -4,10 +4,12 @@ import { parseAssetRecord } from "@/lib/asset-record";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { readUploadImageSize } from "@/lib/canvas/canvas-file-upload";
 import { probeMediaMetadata, type MediaMetadata } from "@/lib/media-metadata";
-import { ownedResourceIdFromMediaRef, resourceFileUrl, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import { putWorkspaceAsset } from "@/services/api/workspace-data";
 import { runAssetStoreProjection, useAssetStore } from "@/stores/use-asset-store";
 import { mergeWorkspaceAssetReceipt } from "@/services/workspace-asset-repository";
+import { storageProviderURL } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { AssistantAttachment, AssistantAttachmentPurpose, AssistantSkillSelection } from "@/services/api/agent-assistant";
 
@@ -38,14 +40,14 @@ export async function uploadAssistantAttachment(file: File, identity = nanoid())
     const kind = attachmentKind(file.type);
     if (!kind) throw new Error("请选择图片、视频或音频文件");
     const metadata: MediaMetadata | undefined = kind === "image" ? await readUploadImageSize(file) : await probeMediaMetadata(file);
-    const resource = await uploadResourceFile(file, kind, { ...metadata, fileName: file.name, idempotencyKey: `assistant:${identity}` });
+    const { resource, storageKey, url } = await storeWorkspaceToolMedia(file, kind, { ...metadata, fileName: file.name, idempotencyKey: `assistant:${identity}` });
     if (!resource.id || resource.status !== "ready") throw new Error("素材文件尚未保存成功，请重试上传");
-    const url = resourceFileUrl(resource.id), now = new Date().toISOString();
+    const now = new Date().toISOString();
     const positive = (value?: number) => value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
     const durationMs = positive(resource.durationMs) ?? metadata?.durationMs;
     const asset = parseAssetRecord({ id: identity, kind, title: file.name, coverUrl: kind === "image" ? url : "", category: "material", tags: [], status: "confirmed",
         source: "创作助手", createdAt: now, updatedAt: now,
-        data: { ...(kind === "image" ? { dataUrl: url } : { url }), storageKey: resourceStorageKey(resource.id),
+        data: { ...(kind === "image" ? { dataUrl: url } : { url }), storageKey,
             width: metadata?.width ?? positive(resource.width) ?? 0, height: metadata?.height ?? positive(resource.height) ?? 0,
             durationMs, bytes: resource.size || file.size, mimeType: resource.mimeType || file.type },
     });
@@ -60,11 +62,14 @@ export async function uploadAssistantAttachment(file: File, identity = nanoid())
     }));
     return { resourceId: resource.id, assetId: identity, kind, name: file.name, mimeType: resource.mimeType || file.type, bytes: resource.size || file.size, durationMs, purpose: "analysis" };
 }
-export function attachmentFromCanvasReference(reference: CanvasResourceReference): AssistantAttachment {
+export async function attachmentFromCanvasReference(reference: CanvasResourceReference): Promise<AssistantAttachment> {
     if (!["image", "video", "audio"].includes(reference.kind)) throw new Error("请选择图片、视频或音频素材");
-    const resourceId = ownedResourceIdFromMediaRef(reference.storageKey, reference.mediaUrl || reference.previewUrl);
+    const kind = reference.kind as AssistantAttachment["kind"];
+    const resourceId = reference.storageKey && storageProviderURL(reference.storageKey)
+        ? (await storeWorkspaceToolMedia(reference.storageKey, kind)).resource.id
+        : ownedResourceIdFromMediaRef(reference.storageKey, reference.mediaUrl || reference.previewUrl);
     if (!resourceId) throw new Error("这个素材还没有保存到工作区，请先保存素材");
-    return { resourceId, kind: reference.kind as AssistantAttachment["kind"], name: reference.title || reference.label, mimeType: "", bytes: 0,
+    return { resourceId, kind, name: reference.title || reference.label, mimeType: "", bytes: 0,
         purpose: "analysis", ...(reference.assetId ? { assetId: reference.assetId } : { nodeId: reference.nodeId }) };
 }
 const drafts = localforage.createInstance({ name: "beeftv-assistant-input", storeName: "drafts" });

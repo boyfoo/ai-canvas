@@ -9,9 +9,10 @@ import {
 } from "@/lib/localforage-storage";
 import { deleteCanvasDrawing, getCanvasDrawing, putCanvasDrawing, type CanvasDrawingRecord } from "@/services/api/workspace-data";
 import { ApiError, http } from "@/services/api/request";
-import { resourceFileUrl, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { resourceFileUrl, resourceStorageKey } from "@/services/api/resources";
 import { imageToDataUrl } from "@/services/image-storage";
-import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { getActiveStorageProvider, getStorageProviderBlob, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia, usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 
 export type CanvasDrawingSnapshot = {
     version: 2;
@@ -22,6 +23,7 @@ export type CanvasDrawingSnapshot = {
     shapeCount: number;
     pageCount: number;
     previewResourceId?: string;
+    previewStorageKey?: string;
     renderResourceId?: string;
     origin?: "canonical" | "draft" | "browser";
     canonicalMissing?: boolean;
@@ -119,6 +121,7 @@ function documentFields(snapshot: CanvasDrawingSnapshot): CanvasDrawingSnapshot 
         shapeCount: snapshot.shapeCount,
         pageCount: snapshot.pageCount,
         previewResourceId: snapshot.previewResourceId,
+        previewStorageKey: snapshot.previewStorageKey,
         renderResourceId: snapshot.renderResourceId,
     };
 }
@@ -400,6 +403,8 @@ async function readGenerationRender(key: string, envelope: DrawingCacheEnvelope)
 }
 
 function liveRenderPublication(render: CanvasDrawingRenderDraft): CanvasDrawingRenderDraft {
+    const providerUrl = storageProviderURL(render.storageKey);
+    if (providerUrl) return { ...render, url: providerUrl };
     const resourceId = resourceIdFromRender(render);
     return {
         ...render,
@@ -524,6 +529,8 @@ export async function saveCanvasDrawing(
     render?: CanvasDrawingRenderDraft | null,
 ) {
     const key = drawingKey(projectId, drawingId, getActiveUserScope());
+    const browserLocal = usesBrowserLocalResourceStore();
+    const provider = browserLocal ? getActiveStorageProvider() : null;
     const summary = summarizeCanvasDrawing(engine, snapshot);
     if (stageBarrierForTests) {
         await readEnvelope(key);
@@ -532,17 +539,32 @@ export async function saveCanvasDrawing(
     const staged = await withEnvelopeLock(key, async () => {
         const envelope = await migrateLegacyPublishedBlobsUnlocked(key);
         const generation = nextDraftGeneration(envelope);
+        let previewStorageKey = previous?.previewStorageKey ?? envelope.draft?.document.previewStorageKey ?? envelope.committed?.previewStorageKey;
+        if (preview === null) previewStorageKey = undefined;
+        if (preview) {
+            previewStorageKey = provider
+                ? (await storeProviderFile(preview, { key: `canvas-drawing-preview:sha256:${await contentDigest(preview)}`, filename: `${drawingId}-preview.png`, provider })).storageKey
+                : undefined;
+        }
+        let stagedRender = render;
+        if (provider && render && !storageProviderURL(render.storageKey)) {
+            const stored = preview === render.blob && previewStorageKey
+                ? { storageKey: previewStorageKey, url: storageProviderURL(previewStorageKey) }
+                : await storeProviderFile(render.blob, { key: `canvas-drawing-render:sha256:${await contentDigest(render.blob)}`, filename: `${drawingId}-render.png`, provider });
+            stagedRender = { ...render, ...stored };
+        }
         const updatedAt = new Date().toISOString();
         const casRevision = envelope.committed?.revision ?? 0;
         const draftDocument: CanvasDrawingSnapshot = {
             version: 2,
             engine,
             snapshot,
-            revision: usesBrowserLocalResourceStore() ? (previous?.revision || envelope.draft?.document.revision || envelope.committed?.revision || 0) + 1 : casRevision,
+            revision: browserLocal ? (previous?.revision || envelope.draft?.document.revision || envelope.committed?.revision || 0) + 1 : casRevision,
             updatedAt,
             shapeCount: summary.shapeCount,
             pageCount: Math.min(summary.pageCount, 1),
             previewResourceId: previous?.previewResourceId ?? envelope.committed?.previewResourceId,
+            previewStorageKey,
             renderResourceId: previous?.renderResourceId ?? envelope.committed?.renderResourceId,
         };
         const previousGeneration = envelope.draft?.generation;
@@ -573,11 +595,11 @@ export async function saveCanvasDrawing(
                 : await drawingRenderStore.getItem(key);
             if (inheritedRender) await drawingRenderStore.setItem(generationBlobKey(key, generation), inheritedRender);
         }
-        await writeDraftBlobs(key, generation, preview, render, draftDocument, true);
+        await writeDraftBlobs(key, generation, preview, stagedRender, draftDocument, true);
         return { generation, written, draftDocument };
     });
 
-    if (usesBrowserLocalResourceStore()) {
+    if (browserLocal) {
         const written = await withEnvelopeLock(key, async () => {
             const acked = await writeEnvelopeUnlocked(key, {
                 version: 3,
@@ -698,7 +720,11 @@ export async function loadCanvasDrawingPreview(projectId: string, drawingId: str
     if (envelope.draft) {
         return readGenerationPreview(key, envelope);
     }
-    if (usesBrowserLocalResourceStore()) return drawingPreviewStore.getItem(key);
+    if (usesBrowserLocalResourceStore()) {
+        const cached = await drawingPreviewStore.getItem(key);
+        const providerKey = envelope.committed?.previewStorageKey;
+        return cached || (providerKey ? getStorageProviderBlob(providerKey) : null);
+    }
     const saved = await loadCanvasDrawing(projectId, drawingId);
     if (!saved) return null;
     return drawingPreviewStore.getItem(key);
@@ -842,10 +868,11 @@ async function persistCanvasDrawingToBackend(
     if (preview) {
         if (digestDelayForTests) await digestDelayForTests();
         const digest = await contentDigest(preview);
-        previewResourceId = (await uploadResourceFile(preview, "image", {
+        const { resource } = await storeWorkspaceToolMedia(preview, "image", {
             fileName: `${drawingId}-preview.png`,
             idempotencyKey: `canvas-drawing-preview:sha256:${digest}`,
-        })).id;
+        });
+        previewResourceId = resource.id;
     } else if (preview === null) {
         previewResourceId = "";
     }
@@ -853,7 +880,7 @@ async function persistCanvasDrawingToBackend(
     if (render) {
         if (digestDelayForTests) await digestDelayForTests();
         const digest = await contentDigest(render.blob);
-        const resource = await uploadResourceFile(render.blob, "image", {
+        const { resource, storageKey } = await storeWorkspaceToolMedia(storageProviderURL(render.storageKey) ? render.storageKey! : render.blob, "image", {
             fileName: `${drawingId}-render.png`,
             width: render.width,
             height: render.height,
@@ -866,7 +893,7 @@ async function persistCanvasDrawingToBackend(
             height: render.height,
             mimeType: render.mimeType,
             background: render.background,
-            storageKey: render.storageKey || resourceStorageKey(resource.id),
+            storageKey,
         };
     } else if (render === null) {
         renderRecord = { resourceId: "" };

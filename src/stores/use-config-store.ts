@@ -17,7 +17,6 @@ import { seedancePortraitLabel, seedancePortraitModel, type VideoPriceQuote } fr
 export type ApiCallFormat = "openai" | "gemini" | "claude";
 export type ChannelInterfaceType = ModelProtocol;
 export type ChannelHeader = { name: string; value: string };
-export type ReferenceMediaTransport = Partial<Record<"image" | "video" | "audio", "auto" | "inline" | "url" | "link" | "ark-files">>;
 export type RunningHubCapability = "image" | "video" | "audio";
 export type RunningHubWorkflowKind = "workflow" | "app";
 
@@ -355,11 +354,9 @@ export type ModelChannel = {
     publicAlias?: string;
     sortOrder?: number;
     baseUrl: string;
-    referenceAssetOrigin?: string;
     apiKey: string;
     secretKey?: string;
     headers?: ChannelHeader[];
-    referenceMediaTransport?: ReferenceMediaTransport;
     syncPrivateAssets?: boolean;
     apiFormat: ApiCallFormat;
     interfaceType?: ChannelInterfaceType;
@@ -862,6 +859,7 @@ function beefApiVideoCapabilityConfig(model: string, protocol: ModelProtocol, cu
     if (!limits) return profile;
     const resolved = profile || defaultModelCapabilityConfig(protocol, model);
     if (!resolved.video) return resolved;
+    const operations = contract.operations.map(({ value }) => value);
     return { ...resolved, video: { ...resolved.video,
         resolutions: contract.resolutions || resolved.video.resolutions,
         defaultResolution: contract.resolutions?.includes(resolved.video.defaultResolution) ? resolved.video.defaultResolution : contract.resolutions?.[0] || resolved.video.defaultResolution,
@@ -870,8 +868,8 @@ function beefApiVideoCapabilityConfig(model: string, protocol: ModelProtocol, cu
         duration: contract.duration ? { ...resolved.video.duration, selection: "range", min: contract.duration.min, max: contract.duration.max, default: contract.duration.default } : resolved.video.duration,
         generateAudio: contract.generateAudio ? { ...resolved.video.generateAudio, supported: true } : resolved.video.generateAudio,
         references: { ...resolved.video.references, maxImages: Math.min(resolved.video.references.maxImages, limits.image ?? Infinity), maxVideos: Math.min(resolved.video.references.maxVideos, limits.video ?? Infinity), maxAudios: Math.min(resolved.video.references.maxAudios, limits.audio ?? Infinity) },
-        operations: contract.operations || resolved.video.operations,
-        defaultOperation: contract.operations?.includes(resolved.video.defaultOperation) ? resolved.video.defaultOperation : contract.operations?.[0] || resolved.video.defaultOperation,
+        operations,
+        defaultOperation: operations.includes(resolved.video.defaultOperation) ? resolved.video.defaultOperation : operations[0] || resolved.video.defaultOperation,
     } };
 }
 
@@ -998,8 +996,6 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
         name: channel?.name?.trim() || "新渠道",
         sortOrder: channel?.sortOrder ?? 0,
         baseUrl: providedBaseUrl || (interfaceType ? defaultBaseUrlForChannelInterface(interfaceType) : defaultBaseUrlForApiFormat(apiFormat)),
-        referenceAssetOrigin: channel?.referenceAssetOrigin?.trim() || undefined,
-        referenceMediaTransport: channel?.referenceMediaTransport,
         syncPrivateAssets: channel?.syncPrivateAssets,
         apiKey: channel?.apiKey || "",
         secretKey: channel?.secretKey || "",
@@ -1108,7 +1104,7 @@ export function logicalModelIDForConfig(config: AiConfig) {
 }
 
 export function channelConnectionSignature(channel: ModelChannel) {
-    return [channel.provider_id || "", channel.baseUrl.trim(), channel.referenceAssetOrigin?.trim() || "", channel.apiKey.trim(), channel.secretKey?.trim() || "", channel.apiFormat, channel.interfaceType || "auto", JSON.stringify(channel.headers || []), JSON.stringify(channel.referenceMediaTransport || {}), String(channel.syncPrivateAssets)].join("\n");
+    return [channel.provider_id || "", channel.baseUrl.trim(), channel.apiKey.trim(), channel.secretKey?.trim() || "", channel.apiFormat, channel.interfaceType || "auto", JSON.stringify(channel.headers || []), String(channel.syncPrivateAssets)].join("\n");
 }
 
 export function resolveModelRequestConfig(config: AiConfig, value: string) {
@@ -1126,8 +1122,6 @@ export function resolveModelRequestConfig(config: AiConfig, value: string) {
         ...config,
         model,
         baseUrl: channel.baseUrl,
-        referenceAssetOrigin: channel.referenceAssetOrigin,
-        referenceMediaTransport: channel.scope === "system" ? undefined : channel.referenceMediaTransport,
         apiKey: channel.credentialRef ? "" : channel.apiKey,
         secretKey: channel.credentialRef ? "" : channel.secretKey,
         headers: channel.headers,

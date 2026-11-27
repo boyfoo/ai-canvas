@@ -42,7 +42,6 @@ export async function runBackendCanvasGenerationTask(
         clientOperationId,
         retryOf,
         attemptGroupId,
-        resolveReferenceLinks,
     }: {
         projectId: string;
         nodeId: string;
@@ -59,7 +58,6 @@ export async function runBackendCanvasGenerationTask(
         clientOperationId?: string;
         retryOf?: string;
         attemptGroupId?: string;
-        resolveReferenceLinks?: import("@/services/api/reference-link-replacement").ResolveReferenceLinks;
     },
     dependencies?: GenerationTaskDependencies,
 ) {
@@ -80,7 +78,6 @@ export async function runBackendCanvasGenerationTask(
             clientOperationId,
             retryOf,
             attemptGroupId,
-            resolveReferenceLinks,
         },
         dependencies,
     );

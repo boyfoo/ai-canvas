@@ -6,6 +6,8 @@ import type { ModelInputSummary } from "@/lib/model-selection";
 import type { ProviderParameterContext } from "@/lib/generation-parameter-types";
 import type { CanvasNodeMetadata, CanvasVideoEditOperation } from "@/types/canvas";
 import { resolveVideoFrameIds } from "@/lib/video-frame-selection";
+import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { videoModelConfigFor } from "@/lib/video-model-config";
 
 function operationContext(config: AiConfig, input: ModelInputSummary | undefined, operation?: string, model = config.model) {
     const channel = resolveModelChannel(config, model);
@@ -25,6 +27,14 @@ function operationContext(config: AiConfig, input: ModelInputSummary | undefined
 export function providerVideoOperations(config: AiConfig, input?: ModelInputSummary, model = config.model) {
     const state = operationContext(config, input, undefined, model);
     return state?.contract.operations?.(state.context);
+}
+
+export function configuredVideoModes(config: AiConfig) {
+    const model = videoModelConfigFor(config);
+    if (!model) return [];
+    const capability = modelCapabilityConfigFor(config, config.model || config.videoModel);
+    if (capability.videoCapabilitiesUnavailable) return [];
+    return model.operations.filter(({ value }) => capability.video?.operations.includes(value));
 }
 
 export function inferVideoOperation(input: ModelInputSummary) {

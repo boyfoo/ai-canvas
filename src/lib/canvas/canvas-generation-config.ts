@@ -3,7 +3,7 @@ import { resolveAudioSpeechSettings } from "@/lib/audio-generation";
 import { normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
 import { isH3Model, h3VideoOperation } from "@/lib/h3-video";
 import { seedancePortraitModel } from "@/lib/seedance-portrait";
-import { SEEDREAM_GENERATION_DEFAULTS, seedreamFamily } from "@/lib/seedream-image";
+import { seedreamGenerationDefaults } from "@/lib/seedream-image";
 import { workflowFieldCurrentValue, workflowFieldHasStoredValue, workflowFieldKey, workflowFieldRandomKey, workflowFieldSubmissionValue, workflowOutputSizeValue, workflowVideoFieldsFromJson } from "@/lib/model-capabilities";
 import { modelRequestOptions, resolveCompatibleModel, resolveModelGenerationDefaults, type ModelGenerationDefaults, type ModelInputSummary, type ModelRequirements } from "@/lib/model-selection";
 import { mediaGeneratorMetadata } from "@/lib/canvas/canvas-node-semantics";
@@ -183,7 +183,8 @@ export function generationModelMetadata(config: AiConfig, model: string, mode: C
     const profile = channel.modelProfiles?.find(item => item.model === modelOptionName(model));
     const common = resolveModelGenerationDefaults(config, model, mode === "image" || mode === "video" ? mode : undefined);
     const audio = mode === "audio" ? resolveAudioSpeechSettings(model, profile?.generationDefaults || {}) : {};
-    const seedream = mode === "image" && seedreamFamily(model) ? { ...SEEDREAM_GENERATION_DEFAULTS, ...profile?.generationDefaults } : undefined;
+    const seedreamDefaults = mode === "image" ? seedreamGenerationDefaults(model) : undefined;
+    const seedream = seedreamDefaults ? { ...seedreamDefaults, ...profile?.generationDefaults } : undefined;
     return {
         model,
         ...(mode === "video" ? { videoEditOperation: undefined } : {}),

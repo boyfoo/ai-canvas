@@ -1,0 +1,39 @@
+{
+  "model": "seedream-4-5",
+  "family": "4.5",
+  "model_prefixes": [
+    "seedream-4-5-"
+  ],
+  "size": {
+    "values": [
+      "2K",
+      "4K"
+    ],
+    "default": "2K",
+    "allow_custom": true
+  },
+  "references": {
+    "prompt_max_chars": 32000,
+    "max_images": 14,
+    "max_image_bytes": 31457280
+  },
+  "transparent_background": false,
+  "max_outputs": 15,
+  "parameters": {
+    "supports_layers": false,
+    "linked_images_max": 15,
+    "prompt_optimization_options": [
+      {
+        "value": "standard",
+        "label": "标准"
+      }
+    ]
+  },
+  "generation_defaults": {
+    "mode": "image",
+    "max_images": "1",
+    "output_format": "png",
+    "prompt_optimization": "standard",
+    "watermark": "false"
+  }
+}

@@ -23,6 +23,7 @@ import { runLocalPoseEstimation } from "@/services/pose-runtime";
 import { resolveImageUrl, setImageBlob } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { LocalRuntimeClientError } from "@/services/local-runtime-session";
+import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
 import { useLocalRuntimeStore } from "@/stores/use-local-runtime-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
@@ -194,8 +195,11 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                     ? await runLocalPoseEstimation(sourceUrl, controller.signal)
                 : await convertImageLocally(conversionSourceUrl, state.operation, { signal: controller.signal, maxDimension: 1024 });
             if (controller.signal.aborted) return;
-            const storageKey = localConversionStorageKey(node.id, currentFingerprint, state.operation);
-            const url = await setImageBlob(storageKey, result.blob);
+            const key = localConversionStorageKey(node.id, currentFingerprint, state.operation);
+            const provider = getActiveStorageProvider();
+            const { storageKey, url } = provider
+                ? await storeProviderFile(result.blob, { key, filename: `${state.operation}.png`, signal: controller.signal, provider })
+                : { storageKey: key, url: await setImageBlob(key, result.blob) };
             const completedAt = new Date().toISOString();
             const detectedPeople = state.operation === "pose" && "personCount" in result && typeof result.personCount === "number" ? result.personCount : undefined;
             const completedPatch = {

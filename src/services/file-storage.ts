@@ -1,14 +1,16 @@
 import { nanoid } from "nanoid";
 
-import { getActiveUserScope } from "@/lib/user-scope";
+import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
+import { mediaMimeTypeFromName } from "@/lib/media-metadata";
 import { captureVideoPoster, detectVideoAudioTrackFromBlob } from "@/lib/video-poster";
 import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
 import { apiBaseURL } from "@/services/api/request";
-import { uploadImage, type UploadedImage } from "@/services/image-storage";
+import { uploadImage, type MediaUploadOptions, type UploadedImage } from "@/services/image-storage";
 import { createChannelTransport } from "@/services/api/channel-transport";
 import { useConfigStore } from "@/stores/use-config-store";
 import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
 import { cleanupLocalMedia, deleteLocalMedia, getLocalMediaBlob, resolveLocalMediaUrl, saveLocalMedia, setLocalMediaBlob } from "@/services/local-media-repository";
+import { getActiveStorageProvider, getStorageProviderBlob, isStorageProviderKey, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { startOperation } from "@/stores/use-operation-progress";
 
@@ -31,10 +33,14 @@ export type UploadedFile = {
     remoteUploadError?: string;
 };
 
-export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?: (uploadedBytes: number, totalBytes: number) => void): Promise<UploadedFile> {
+export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?: (uploadedBytes: number, totalBytes: number) => void, options: MediaUploadOptions = {}): Promise<UploadedFile> {
+    const provider = options.provider === undefined ? getActiveStorageProvider() : options.provider;
+    options.signal?.throwIfAborted();
     // 直传和失败后的本地同步必须复用同一上传身份，避免响应丢失后创建第二个对象。
     const storageKey = `${prefix}:${getActiveUserScope()}:${nanoid()}`;
-    const blob = input;
+    const filename = input instanceof File ? input.name : undefined;
+    const inferredMime = filename && (!input.type || input.type === "application/octet-stream") ? mediaMimeTypeFromName(filename) : "";
+    const blob = inferredMime ? input.slice(0, input.size, inferredMime) : input;
     const isVideo = prefix === "video" || blob.type.startsWith("video/");
     const previewUrl = URL.createObjectURL(blob);
     let retainPreviewUrl = false;
@@ -79,11 +85,17 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
         let poster: UploadedImage | undefined;
         if (captured?.poster) {
             try {
-                poster = await uploadImage(captured.poster);
+                poster = await uploadImage(captured.poster, undefined, { provider, signal: options.signal });
             } catch (error) {
                 // 预览图失败不应把已经可用的视频降级成本地文件；视频本体仍按强校验上传。
                 console.warn("上传视频预览图失败，继续保存视频本体", { mimeType: blob.type, bytes: blob.size, error });
             }
+        }
+
+        options.signal?.throwIfAborted();
+        if (provider) {
+            const stored = await storeProviderFile(blob, { key: storageKey, filename, onProgress, provider, signal: options.signal });
+            return { ...stored, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta, preview: poster };
         }
 
         if (usesBrowserLocalResourceStore()) {
@@ -99,7 +111,7 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
         // Browser local mode keeps IndexedDB as its offline/development store.
         try {
             const kind = isVideo ? "video" : prefix === "audio" || blob.type.startsWith("audio/") ? "audio" : "file";
-            const resource = await uploadResourceFile(blob, kind, { ...meta, fileName: input instanceof File ? input.name : undefined, idempotencyKey: storageKey }, onProgress);
+            const resource = await uploadResourceFile(blob, kind, { ...meta, fileName: filename, idempotencyKey: storageKey }, onProgress);
             try {
                 await primeResourceBlobCache(resourceStorageKey(resource.id), blob);
             } catch (error) {
@@ -143,6 +155,8 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
 }
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
+    const providerUrl = storageProviderURL(storageKey);
+    if (providerUrl) return providerUrl;
     // Older canvas snapshots stored resource paths without the `/api` prefix.
     // In desktop mode those paths are interpreted by Wails as asset-server
     // paths and return its plain-text 404 page. Normalize them before handing
@@ -173,9 +187,20 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
 // so materialize that URL once through the configured channel and play the
 // resulting local/blob resource. This also makes old canvases self-healing.
 const externalMediaInflight = new Map<string, Promise<string>>();
+const externalPreviewUrls = new Map<string, string>();
+onStorageNamespaceChange(() => {
+    for (const preview of externalPreviewUrls.values()) URL.revokeObjectURL(preview);
+    externalPreviewUrls.clear();
+});
+
 async function materializeExternalMedia(url: string) {
     if (!/^https?:\/\//i.test(url) || !/enterprise\.beefapi\.com/i.test(url)) return url;
-    const existing = externalMediaInflight.get(url);
+    const scope = getActiveUserScope();
+    const provider = getActiveStorageProvider();
+    const identity = JSON.stringify([scope, url, Boolean(provider)]);
+    const preview = externalPreviewUrls.get(identity);
+    if (preview) return preview;
+    const existing = externalMediaInflight.get(identity);
     if (existing) return existing;
     const pending = (async () => {
         const config = useConfigStore.getState().config;
@@ -198,7 +223,14 @@ async function materializeExternalMedia(url: string) {
             },
             "video",
         ).getBlob(url);
-        const key = `external-video:${getActiveUserScope()}:${nanoid()}`;
+        if (scope !== getActiveUserScope() || provider !== getActiveStorageProvider()) throw new DOMException("工作区或存储配置已切换", "AbortError");
+        if (provider) {
+            // 播放旧外链只读。生成结果的正式绑定会独立写入存储提供者。
+            const objectUrl = URL.createObjectURL(blob);
+            externalPreviewUrls.set(identity, objectUrl);
+            return objectUrl;
+        }
+        const key = `external-video:${scope}:${nanoid()}`;
         if (usesBrowserLocalResourceStore()) {
             const objectUrl = URL.createObjectURL(blob);
             await saveLocalMedia(key, blob, objectUrl);
@@ -212,26 +244,28 @@ async function materializeExternalMedia(url: string) {
         }
         return (await getCachedResourceObjectUrl(storageKey).catch(() => "")) || resourceFileUrl(resource.id);
     })();
-    externalMediaInflight.set(url, pending);
+    externalMediaInflight.set(identity, pending);
     try {
         return await pending;
     } finally {
-        externalMediaInflight.delete(url);
+        if (externalMediaInflight.get(identity) === pending) externalMediaInflight.delete(identity);
     }
 }
 
 export async function getMediaBlob(storageKey: string) {
+    if (isStorageProviderKey(storageKey)) return getStorageProviderBlob(storageKey);
     if (resourceIdFromStorageKey(storageKey)) return getCachedResourceBlob(storageKey);
     return getLocalMediaBlob(storageKey);
 }
 
 export async function setMediaBlob(storageKey: string, blob: Blob) {
+    if (isStorageProviderKey(storageKey)) throw new Error("请将文件重新导入当前存储提供者");
     if (resourceIdFromStorageKey(storageKey)) return primeResourceBlobCache(storageKey, blob);
     return setLocalMediaBlob(storageKey, blob);
 }
 
 export async function deleteStoredMedia(keys: Iterable<string>) {
-    await deleteLocalMedia(Array.from(keys).filter((key) => !resourceIdFromStorageKey(key)));
+    await deleteLocalMedia(Array.from(keys).filter((key) => !resourceIdFromStorageKey(key) && !isStorageProviderKey(key)));
 }
 
 export async function cleanupUnusedMedia(usedData: unknown, scope = getActiveUserScope()) {

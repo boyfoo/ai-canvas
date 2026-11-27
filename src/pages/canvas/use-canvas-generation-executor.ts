@@ -34,7 +34,6 @@ import { executeAudioGeneration, executeVideoGeneration } from "./canvas-media-g
 import { executeTextGeneration } from "./canvas-text-generation-executor";
 import { canvasGenerationFailureMetadata, canvasImagePendingResultMessage } from "./canvas-generation-failure";
 import { canvasNodeHasPendingOutcomeResult, isNodeRegenerateBlocked, isNodeRegenerateConfirm, readNodeTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
-import { createReferenceLinkResolver } from "@/components/generation-reference-links";
 import { confirmCanvasGeneration, waitForCanvasPreparation } from "./canvas-generation-preflight";
 import { startOperation } from "@/stores/use-operation-progress";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
@@ -513,7 +512,6 @@ export function useCanvasGenerationExecutor({
                             },
                             applyGenerationTaskResult,
                             showError: (content: string) => message.error(content),
-                            resolveReferenceLinks: createReferenceLinkResolver(modal),
                             registerPendingNodeIds: (nodeIds: string[]) => {
                                 pendingNodeIds = nodeIds;
                             },

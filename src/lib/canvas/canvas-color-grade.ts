@@ -1,4 +1,5 @@
 import { resourceFileUrl, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
 import type { ReferenceImage } from "@/types/image";
 
 /** 调色参数，单位与 CSS filter 一致（百分比 / 度） */
@@ -66,15 +67,23 @@ export async function resolveCanvasColorGradeReference(image: ReferenceImage): P
     const source = image.source;
     if (!source || source.kind !== "colorgrade") return image;
 
-    const cached = publishedCache.get(cacheKey(source.url, source.grade));
+    const provider = getActiveStorageProvider();
+    const cached = provider ? undefined : publishedCache.get(cacheKey(source.url, source.grade));
     if (cached) return { ...image, dataUrl: "", url: cached.url, storageKey: cached.storageKey, type: cached.type };
 
     try {
         const render = await renderGradedBlob(source.url, source.grade);
+        const filename = `colorgrade-${image.id}.png`;
+        if (provider) {
+            const digest = await crypto.subtle.digest("SHA-256", await render.blob.arrayBuffer());
+            const identity = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+            const stored = await storeProviderFile(render.blob, { filename, key: `colorgrade:${identity}`, provider });
+            return { ...image, ...stored, dataUrl: "", type: render.blob.type || "image/png" };
+        }
         const resource = await uploadResourceFile(render.blob, "image", {
             width: render.width,
             height: render.height,
-            fileName: `colorgrade-${image.id}.png`,
+            fileName: filename,
         });
         const storageKey = resourceStorageKey(resource.id);
         const url = resource.publicUrl || resourceFileUrl(resource.id);

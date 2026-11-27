@@ -5,13 +5,14 @@ import type { GenerationParameterInput } from "@/lib/generation-parameter-types"
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import { modelProviderDefinition } from "@/lib/model-service-presets";
 import { createBrowserGenerationTask, usesBrowserVideoProvider } from "@/services/browser-generation-tasks";
-import { getMediaBlob } from "@/services/file-storage";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
-import { getImageBlob } from "@/services/image-storage";
-import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { readGenerationReferenceBlob } from "@/services/generation-reference-source";
+import { getActiveStorageProvider, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
+import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
 import { submitGenerationCommand } from "./generation-submission";
-import { modelCapabilityConfigFor, VIDEO_CAPABILITIES_UNAVAILABLE } from "@/lib/model-capabilities";
+import { configuredImageQualityWhenOmitted, modelCapabilityConfigFor, VIDEO_CAPABILITIES_UNAVAILABLE } from "@/lib/model-capabilities";
+import { seedreamModelConfig } from "@/lib/seedream-image";
 import { grokImagePromptLimitError } from "@/lib/grok-image-prompt-limit";
 import { resolveGenerationWorkflowExecution, type GenerationWorkflowExecution } from "@/lib/generation-workflow-execution";
 import { isArkPlanBaseUrl } from "@/lib/seedance-video";
@@ -23,7 +24,6 @@ import { buildBackendToolRequests, type ResponseFunctionTool, type ResponseInput
 import { assertAgentExchangeBudget } from "@/lib/canvas/agent-context-budget";
 import { assertVideoCapability } from "@/services/api/video-validation";
 import { ApiError } from "@/services/api/request";
-import { isReferenceHTTPSLink, uploadReferenceLinks, type ResolveReferenceLinks, type ReferenceLinkRequest } from "./reference-link-replacement";
 
 export { logicalModelIDForConfig };
 
@@ -59,7 +59,6 @@ export type BackendGenerationTaskOptions = {
     metadata?: Record<string, unknown>;
     onTaskUpdate?: (task: GenerationTask) => void;
     onTextDelta?: (text: string) => void;
-    resolveReferenceLinks?: ResolveReferenceLinks;
     streamText?: boolean;
     enableThinking?: boolean;
     clientOperationId?: string;
@@ -110,22 +109,21 @@ export async function runBackendGenerationTask(
         clientOperationId,
         retryOf,
         attemptGroupId,
-        resolveReferenceLinks,
     }: BackendGenerationTaskOptions,
     dependencies: GenerationTaskDependencies = defaultDependencies,
 ) {
     throwIfAborted(signal);
     if (usesBrowserVideoProvider({ config, mode })) {
-        const task = await createBrowserGenerationTask({ projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, signal, metadata, onTaskUpdate, clientOperationId, retryOf, attemptGroupId, resolveReferenceLinks });
+        const task = await createBrowserGenerationTask({ projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, signal, metadata, onTaskUpdate, clientOperationId, retryOf, attemptGroupId });
         return parseBackendGenerationResult(await waitForGenerationTask(task.id, { signal, initialTask: task, onTaskUpdate }));
     }
     assertClientPromptLimit(mode, prompt, config, metadata);
     assertBackendRuntimeConfigured(config, mode);
-    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask });
+    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask, signal });
     throwIfAborted(signal);
     assertPreparedVideoCapability(mode, config, prepared, metadata);
     return createAndWaitGenerationTask(
-        { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId, resolveReferenceLinks },
+        { projectId, mode, prompt, config, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId },
         prepared,
         dependencies,
     );
@@ -274,15 +272,17 @@ async function prepareGenerationReferences({
     referenceVideos = [],
     referenceAudios = [],
     mask,
-}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask">): Promise<PreparedGenerationReferences> {
+    signal,
+}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask" | "signal">): Promise<PreparedGenerationReferences> {
     const portraitError = mode === "video" ? portraitGenerationError(config, config.model, config.vquality) : "";
     if (portraitError) throw new Error(portraitError);
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
     const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
-    const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl)));
-    const preparedVideos = await Promise.all(referenceVideos.map(prepareBackendMediaReference));
-    const preparedAudios = await Promise.all(referenceAudios.map(prepareBackendMediaReference));
-    const preparedMask = mask ? await prepareBackendImageReference(mask, false) : undefined;
+    const provider = getActiveStorageProvider();
+    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, provider, preferArkAssetUrl, signal)));
+    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", provider, signal)));
+    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", provider, signal)));
+    const preparedMask = mask ? await prepareBackendImageReference(mask, provider, false, signal) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
 
@@ -304,54 +304,19 @@ async function createAndWaitGenerationTask(options: BackendGenerationTaskOptions
 
 async function createBackendGenerationTask(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences, dependencies: GenerationTaskDependencies) {
     const operationId = options.clientOperationId || dependencies.createId();
-    options = { ...options, clientOperationId: operationId };
-    const submit = () => {
-        throwIfAborted(options.signal);
-        return submitGenerationCommand(backendGenerationTaskInput(options, prepared), operationId,
-            (input) => dependencies.createTask(input),
-            dependencies.findTask && options.projectId ? () => dependencies.findTask!(operationId, options.projectId!) : undefined,
-            () => !options.signal?.aborted);
-    };
+    const { signal, projectId } = options;
+    throwIfAborted(signal);
     let task: GenerationTask;
     try {
-        task = await submit();
+        task = await submitGenerationCommand(backendGenerationTaskInput({ ...options, clientOperationId: operationId }, prepared), operationId,
+            input => dependencies.createTask(input),
+            dependencies.findTask && projectId ? () => dependencies.findTask!(operationId, projectId) : undefined,
+            () => !signal?.aborted);
     } catch (error) {
-        // Only this admission error guarantees that no task/upstream submission exists.
-        if (!(error instanceof ApiError) || error.reason !== "reference_media_requires_url") throw error;
-        const groups = ["referenceImages", "referenceVideos", "referenceAudios"] as const;
-        const labels = ["参考图片", "参考视频", "参考音频"];
-        const references: ReferenceLinkRequest[] = [];
-        const transport = resolveModelRequestConfig(options.config, options.config.model).referenceMediaTransport;
-        const required = error.details?.requiredReferences;
-        const needsURL = (kind: string, index: number, mask = false) => !Array.isArray(required) || required.some((item) => item && typeof item === "object" && item.kind === kind && item.index === index && Boolean(item.mask) === mask);
-        groups.forEach((group, kind) => prepared[group].forEach((media, index) => {
-            const mediaKind = (["image", "video", "audio"] as const)[kind];
-            if (needsURL(mediaKind, index) && (media.storageKey || !isReferenceHTTPSLink(media.url || ""))) references.push({ key: `${group}:${index}`, label: `${labels[kind]} ${index + 1}`, name: media.name, resourceID: resourceIdFromStorageKey(media.storageKey) || undefined, upload: transport?.[mediaKind] !== "link" });
-        }));
-        if (prepared.mask && needsURL("image", 0, true) && (prepared.mask.storageKey || !isReferenceHTTPSLink(prepared.mask.url || ""))) references.push({ key: "mask:0", label: "遮罩", name: prepared.mask.name, resourceID: resourceIdFromStorageKey(prepared.mask.storageKey) || undefined, upload: transport?.image !== "link" });
-        if (!references.length) throw error;
-        const nodeId = options.metadata?.nodeId;
-        const target = options.projectId && typeof nodeId === "string" && nodeId ? { projectId: options.projectId, nodeId } : undefined;
-        const links = options.resolveReferenceLinks
-            ? await options.resolveReferenceLinks(references, options.signal, target)
-            : await uploadReferenceLinks(references, options.signal, target);
-        throwIfAborted(options.signal);
-        if (!links || references.some((reference) => !links[reference.key])) throw error;
-        for (const reference of references) {
-            if (!isReferenceHTTPSLink(links[reference.key] || "")) throw new Error(`${reference.label}需要有效的 HTTPS 链接`);
+        if (error instanceof ApiError && error.reason === "reference_media_requires_url" && !getActiveStorageProvider()) {
+            throw new Error("当前生成接口需要公网素材地址。请在「存储设置」启用存储提供者，或从画布导入公网链接。", { cause: error });
         }
-        const replace = <T extends { id?: string; name?: string; url?: string }>(items: T[], group: string): T[] =>
-            items.map((media, index) => {
-                const url = links[`${group}:${index}`];
-                // The dialog requests an online address for the same reference asset.
-                return url ? { ...media, storageKey: undefined, dataUrl: "", url: url.trim() } : media;
-            });
-        prepared.referenceImages = replace(prepared.referenceImages, "referenceImages");
-        prepared.referenceVideos = replace(prepared.referenceVideos, "referenceVideos");
-        prepared.referenceAudios = replace(prepared.referenceAudios, "referenceAudios");
-        if (prepared.mask) prepared.mask = replace([prepared.mask], "mask")[0];
-        assertPreparedVideoCapability(options.mode, options.config, prepared, options.metadata);
-        task = await submit();
+        throw error;
     }
     options.onTaskUpdate?.(task);
     return task;
@@ -427,17 +392,19 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     return { ...metadata, providerOptions: { [protocol]: values } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio) {
+async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", provider: StorageProvider | null, signal?: AbortSignal) {
     media = await resolveReferenceMediaDuration(media);
-    if (resourceIdFromStorageKey(media.storageKey)) return backendMediaReference(media, { storageKey: media.storageKey });
-    const url = media.url || "";
-    if (/^https?:\/\//i.test(url)) return backendMediaReference(media, { url });
-    let blob: Blob | null = null;
-    if (media.storageKey) blob = await getMediaBlob(media.storageKey);
-    if (!blob && (url.startsWith("blob:") || url.startsWith("data:"))) blob = await (await fetch(url)).blob();
-    if (!blob) throw new Error("参考媒体尚未保存，请重新上传后再生成");
+    const storedURL = storageProviderURL(media.storageKey);
+    if (storedURL) return backendMediaReference(media, { url: storedURL });
+    const resourceId = ownedResourceIdFromMediaRef(media.storageKey, media.url);
+    if (!provider && resourceId) return backendMediaReference(media, { storageKey: resourceStorageKey(resourceId) });
+    if (!resourceId && /^https?:\/\//i.test(media.url)) return backendMediaReference(media, { url: media.url });
+    const blob = await readGenerationReferenceBlob(media, kind, signal);
+    if (provider) {
+        const { url } = await storeProviderFile(blob, { provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: media.name, signal });
+        return backendMediaReference(media, { url, type: blob.type || media.type });
+    }
     try {
-        const kind: "video" | "audio" | "file" = blob.type.startsWith("video/") ? "video" : blob.type.startsWith("audio/") ? "audio" : "file";
         const resource = await uploadResourceFile(blob, kind, { fileName: media.name, width: "width" in media ? media.width : undefined, height: "height" in media ? media.height : undefined, durationMs: media.durationMs });
         return backendMediaReference(media, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || media.type || blob.type });
     } catch (error) {
@@ -445,13 +412,19 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl = false) {
+async function prepareBackendImageReference(image: ReferenceImage, provider: StorageProvider | null, preferArkAssetUrl: boolean, signal?: AbortSignal) {
     if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
-    if (resourceIdFromStorageKey(image.storageKey)) return backendImageReference(image, { storageKey: image.storageKey });
-    const sourceUrl = image.url || image.dataUrl;
-    if (/^https?:\/\//i.test(sourceUrl)) return backendImageReference(image, { url: sourceUrl });
-    const blob = image.storageKey ? await getImageBlob(image.storageKey) : sourceUrl ? await (await fetch(sourceUrl)).blob() : null;
-    if (!blob) throw new Error("参考图片尚未保存，请重新上传后再生成");
+    const storedURL = storageProviderURL(image.storageKey);
+    if (storedURL) return backendImageReference(image, { url: storedURL });
+    const source = image.url || image.dataUrl;
+    const resourceId = ownedResourceIdFromMediaRef(image.storageKey, source);
+    if (!provider && resourceId) return backendImageReference(image, { storageKey: resourceStorageKey(resourceId) });
+    if (!resourceId && /^https?:\/\//i.test(source)) return backendImageReference(image, { url: source });
+    const blob = await readGenerationReferenceBlob(image, "image", signal);
+    if (provider) {
+        const { url } = await storeProviderFile(blob, { provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: image.name, signal });
+        return backendImageReference(image, { url, type: blob.type || image.type });
+    }
     try {
         const resource = await uploadResourceFile(blob, "image", { fileName: image.name });
         return backendImageReference(image, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || image.type || blob.type });
@@ -493,14 +466,15 @@ export function backendProviderConfig(config: AiConfig, mode: BackendGenerationM
     const requestConfig = resolveModelRequestConfig(config, config.model);
     const workflow = resolveGenerationWorkflowExecution(config, mode);
     if (workflow) return workflowProviderConfig(config, requestConfig, workflow);
+    const seedream = mode === "image" ? seedreamModelConfig(requestConfig.model)?.parameters : undefined;
     const generationOptions = {
         size: config.size,
         quality: omittedImageQuality(config.quality, requestConfig),
         transparentBackground: config.transparentBackground,
-        seedreamMode: config.seedreamMode,
-        seedreamMaxImages: config.seedreamMaxImages,
-        seedreamOutputFormat: config.seedreamOutputFormat,
-        seedreamOptimize: config.seedreamOptimize,
+        seedreamMode: seedream?.supports_layers === false && config.seedreamMode === "layers" ? undefined : config.seedreamMode,
+        seedreamMaxImages: seedream && seedream.linked_images_max === undefined ? undefined : config.seedreamMaxImages,
+        seedreamOutputFormat: !seedream || seedream.output_formats?.some(({ value }) => value === config.seedreamOutputFormat) ? config.seedreamOutputFormat : undefined,
+        seedreamOptimize: !seedream || seedream.prompt_optimization_options.some(({ value }) => value === config.seedreamOptimize) ? config.seedreamOptimize : undefined,
         seedreamWatermark: config.seedreamWatermark,
         count: config.count,
         videoSeconds: config.videoSeconds,
@@ -522,8 +496,6 @@ export function backendProviderConfig(config: AiConfig, mode: BackendGenerationM
         apiFormat: requestConfig.apiFormat,
         interfaceType: requestConfig.interfaceType,
         baseUrl: requestConfig.baseUrl,
-        referenceAssetOrigin: requestConfig.referenceAssetOrigin,
-        referenceMediaTransport: requestConfig.referenceMediaTransport,
         apiKey: requestConfig.credentialRef ? "" : requestConfig.apiKey,
         secretKey: requestConfig.credentialRef ? "" : requestConfig.secretKey,
         headers: requestConfig.headers,
@@ -609,7 +581,8 @@ function omittedImageQuality(value: string | undefined, request: { model: string
     const normalized = String(value || "")
         .trim()
         .toLowerCase();
-    if (request.interfaceType === "openai-image" && request.model.trim().toLowerCase() === "gpt-image-2" && ["", "auto", "any"].includes(normalized)) return "low";
+    const modelQuality = configuredImageQualityWhenOmitted(request.interfaceType, request.model);
+    if (modelQuality && ["", "auto", "any"].includes(normalized)) return modelQuality;
     return normalized === "auto" || normalized === "any" ? undefined : value;
 }
 

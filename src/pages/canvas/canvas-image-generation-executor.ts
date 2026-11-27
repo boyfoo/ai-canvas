@@ -30,7 +30,6 @@ const NODE_STATUS_IDLE = "idle" as const;
 
 export async function executeImageGeneration({
     pageUi,
-    resolveReferenceLinks,
     nodeId,
     sourceNode,
     canvasNodes,
@@ -245,7 +244,7 @@ export async function executeImageGeneration({
                             {
                                 projectId, nodeId: batchTargets[0], ...retryContext,
                                 ...(operationId ? { clientOperationId: operationId } : {}),
-                                mode: "image", resolveReferenceLinks, prompt: effectivePrompt,
+                                mode: "image", prompt: effectivePrompt,
                                 config: { ...generationConfig, count: String(nativeOutputCount) }, referenceImages,
                                 signal: controller.signal,
                                 metadata: { sourceNodeId: nodeId, ...taskContext, outputNodeIds: batchTargets, resolvedCharacterVersions: generationContext.resolvedCharacterVersions, promptTemplateOperation: sourceNode?.metadata?.promptTemplateOperation, promptTemplateVariables: sourceNode?.metadata?.promptTemplateVariables, ...styleMetadata, ...skillMetadata },
@@ -277,7 +276,6 @@ export async function executeImageGeneration({
                             ...retryContext,
                             ...(operationId ? { clientOperationId: operationId } : {}),
                             mode: "image",
-                            resolveReferenceLinks,
                             prompt: effectivePrompt,
                             config: { ...generationConfig, count: "1" },
                             referenceImages,

@@ -1,6 +1,8 @@
 import { imageToDataUrl } from "@/services/image-storage";
-import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { resourceIdFromStorageKey, resourceStorageKey } from "@/services/api/resources";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { storageProviderURL } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 
 // 预算只作用于视觉分析副本，不修改原素材。
 export async function agentImagePreviews(images: Parameters<typeof imageToDataUrl>[0][]): Promise<string[]> {
@@ -52,13 +54,17 @@ export async function inspectAgentImage(source: Parameters<typeof imageToDataUrl
     const dataUrl = await encodeAgentImage(source, detail, crop);
     if (scope !== getActiveUserScope()) throw new DOMException("账号已切换", "AbortError");
     if (detail === "original" && resourceIdFromStorageKey(source.storageKey)) return { storageKey: source.storageKey!, encodedBytes: dataUrl.length };
+    if (detail === "original" && source.storageKey && storageProviderURL(source.storageKey)) {
+        const { resource } = await storeWorkspaceToolMedia(source.storageKey, "image");
+        return { storageKey: resourceStorageKey(resource.id), encodedBytes: dataUrl.length };
+    }
     const response = await fetch(dataUrl);
     if (!response.ok) throw new Error("读取看图素材失败");
     const blob = await response.blob();
     const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
     const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
     if (scope !== getActiveUserScope()) throw new DOMException("账号已切换", "AbortError");
-    const resource = await uploadResourceFile(blob, "image", { fileName: `agent-inspect-${hash.slice(0, 12)}.${blob.type === "image/png" ? "png" : "jpg"}`, idempotencyKey: `agent-inspect:${hash}` });
+    const { resource } = await storeWorkspaceToolMedia(blob, "image", { fileName: `agent-inspect-${hash.slice(0, 12)}.${blob.type === "image/png" ? "png" : "jpg"}`, idempotencyKey: `agent-inspect:${hash}` });
     if (scope !== getActiveUserScope()) throw new DOMException("账号已切换", "AbortError");
     return { storageKey: resourceStorageKey(resource.id), encodedBytes: dataUrl.length };
 }

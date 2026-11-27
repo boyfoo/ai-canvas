@@ -1,0 +1,52 @@
+{
+  "model": "minimax-h3-max-style-hand-drawn",
+  "kind": "video",
+  "allowSuffix": false,
+  "protocol": "newapi-channel-2",
+  "inlineMedia": true,
+  "maxReferences": {
+    "image": 1,
+    "video": 0,
+    "audio": 0
+  },
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用一张图片指定视频首帧。"
+    }
+  ],
+  "resolutions": [
+    "768p"
+  ],
+  "ratios": [
+    "16:9",
+    "9:16",
+    "1:1",
+    "21:9",
+    "4:3",
+    "3:4"
+  ],
+  "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5
+  },
+  "h3": {
+    "duration": {
+      "min": 5,
+      "max": 15,
+      "step": 1,
+      "default": 5
+    },
+    "style": "手绘"
+  },
+  "video": {
+    "settingsHelp": "使用首帧图片时，视频比例随图片。"
+  }
+}

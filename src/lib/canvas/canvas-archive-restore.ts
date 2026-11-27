@@ -23,6 +23,7 @@ import { setImageBlob } from "@/services/image-storage";
 import { readLocalCanvasProject, saveLocalCanvasProject } from "@/services/local-workspace-repository";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { deleteWorkspaceAsset } from "@/services/workspace-asset-repository";
+import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -128,6 +129,7 @@ function isMediaNode(type: CanvasNodeData["type"]) {
 export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveRestoreHost> = {}): CanvasArchiveRestoreHost {
     const store = () => useCanvasStore.getState();
     const usesCanonicalBackend = overrides.usesCanonicalBackend ?? !usesBrowserLocalResourceStore();
+    const provider = getActiveStorageProvider();
     const createdAssets = new Set<string>();
     return {
         createFolder: (name) => createCanvasLibraryFolder(name),
@@ -175,6 +177,10 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
         },
         discardProjects: (ids) => store().deleteProjects([...ids]),
         uploadMedia: async (blob, kind, meta) => {
+            if (provider) {
+                const key = await archiveMediaIdempotencyKey(blob);
+                return storeProviderFile(blob, { key, filename: meta.fileName, provider });
+            }
             if (!usesCanonicalBackend) {
                 const storageKey = `${kind}:${getActiveUserScope()}:${createClientId()}`;
                 const url = await (kind === "image" ? setImageBlob(storageKey, blob) : setMediaBlob(storageKey, blob));
@@ -458,17 +464,20 @@ function mediaKind(storageKey: string, mime: string): "image" | "video" | "audio
 function remapArchiveNode(node: CanvasNodeData, storageKeyMap: Map<string, RestoredMediaRef>, drawingDocuments: CanvasDrawingExport[]): CanvasNodeData {
     const drawingEngineById = new Map(drawingDocuments.filter((document) => !document.engine || document.engine === "excalidraw").map((document) => [document.drawingId, "excalidraw" as const]));
     const media = isMediaNode(node.type);
-    const mapped = media && node.metadata?.storageKey ? storageKeyMap.get(node.metadata.storageKey) : undefined;
+    const mapped = node.metadata?.storageKey ? storageKeyMap.get(node.metadata.storageKey) : undefined;
     const previewMapped = media && node.metadata?.videoPreview?.storageKey ? storageKeyMap.get(node.metadata.videoPreview.storageKey) : undefined;
+    const conversion = node.metadata?.mediaConversion;
+    const conversionMapped = conversion?.resultStorageKey ? storageKeyMap.get(conversion.resultStorageKey) : undefined;
     return {
         ...node,
         metadata: {
             ...node.metadata,
             assetId: undefined,
             taskId: undefined,
-            storageKey: media ? mapped?.storageKey ?? dropDeadStorageKey(node.metadata?.storageKey) : node.metadata?.storageKey,
+            storageKey: mapped?.storageKey ?? dropDeadStorageKey(node.metadata?.storageKey),
             content: media ? (mapped ? mapped.url : dropInlineMediaRef(node.metadata?.content)) : node.metadata?.content,
             previewContent: media ? (mapped ? mapped.url : dropInlineMediaRef(node.metadata?.previewContent)) : node.metadata?.previewContent,
+            mediaConversion: conversionMapped && conversion ? { ...conversion, resultStorageKey: conversionMapped.storageKey } : conversion,
             videoPreview: node.metadata?.videoPreview
                 ? {
                     ...node.metadata.videoPreview,
@@ -490,10 +499,13 @@ function remapArchiveTimeline(timeline: TimelineProject | undefined, storageKeyM
         clips: timeline.clips.map((clip) => {
             const media = clip.directMedia;
             if (!media) return clip;
-            if (media.kind === "text" || !media.storageKey) {
+            if (!media.storageKey) {
                 return { ...clip, directMedia: { ...media, assetId: undefined } };
             }
             const mapped = storageKeyMap.get(media.storageKey);
+            if (media.kind === "text") {
+                return { ...clip, directMedia: { ...media, assetId: undefined, storageKey: mapped?.storageKey ?? dropDeadStorageKey(media.storageKey) } };
+            }
             if (!mapped) {
                 return {
                     ...clip,

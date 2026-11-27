@@ -1,7 +1,10 @@
 import { createZip, readZip } from "@/lib/zip";
+import { createClientId } from "@/lib/client-id";
+import { getActiveUserScope } from "@/lib/user-scope";
 import { saveOwnedOrBrowserBlob, type OwnedMediaSaveResult } from "@/services/browser-media-save";
-import { getMediaBlob, setMediaBlob } from "@/services/file-storage";
-import { getImageBlob, setImageBlob } from "@/services/image-storage";
+import { getMediaBlob, setMediaBlob, uploadMediaFile } from "@/services/file-storage";
+import { getImageBlob, setImageBlob, uploadImage } from "@/services/image-storage";
+import { getActiveStorageProvider, isStorageProviderKey, storeProviderFile } from "@/services/storage-provider";
 import type { Asset } from "@/stores/use-asset-store";
 import { normalizeLocalAsset } from "@/lib/local-workspace-migration";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
@@ -86,14 +89,40 @@ export async function readAssetPackage(file: File, onProgress?: (completed: numb
     if (missingFiles.length) throw new Error(`导入未完成，压缩包缺少文件：${missingFiles.map((item) => item.path).join("、")}`);
     let completed = 0;
     onProgress?.(completed, data.files.length);
+    const provider = getActiveStorageProvider();
+    const scope = getActiveUserScope();
+    const restoredFiles = new Map<string, { storageKey: string; url: string }>();
     await Promise.all(
         data.files.map(async (item) => {
             const blob = zip.get(item.path);
             if (!blob) return;
             const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-            await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
+            if (provider || isStorageProviderKey(item.storageKey)) {
+                const image = typedBlob.type.startsWith("image/");
+                if (provider) {
+                    const key = `${image ? "image" : "file"}:${scope}:${createClientId()}`;
+                    restoredFiles.set(item.storageKey, await storeProviderFile(typedBlob, { key, provider }));
+                } else {
+                    const uploaded = image ? await uploadImage(typedBlob) : await uploadMediaFile(typedBlob);
+                    if (uploaded.pendingRemoteUpload) throw new Error(uploaded.remoteUploadError || "文件尚未写入工作区");
+                    restoredFiles.set(item.storageKey, { storageKey: uploaded.storageKey, url: uploaded.url });
+                }
+            } else {
+                await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
+            }
             onProgress?.(++completed, data.files.length);
         }),
     );
-    return data.assets;
+    return data.assets.map((asset): Asset => {
+        if (asset.kind === "text" || asset.kind === "entity" || !asset.data.storageKey) return asset;
+        const uploaded = restoredFiles.get(asset.data.storageKey);
+        if (!uploaded) return asset;
+        const metadata = { ...asset.metadata, resourceKey: uploaded.storageKey };
+        if (asset.kind === "image") {
+            return { ...asset, coverUrl: uploaded.url, data: { ...asset.data, dataUrl: uploaded.url, storageKey: uploaded.storageKey }, metadata };
+        }
+        if (asset.kind === "video") return { ...asset, data: { ...asset.data, ...uploaded }, metadata };
+        if (asset.kind === "model") return { ...asset, data: { ...asset.data, ...uploaded }, metadata };
+        return { ...asset, data: { ...asset.data, ...uploaded }, metadata };
+    });
 }

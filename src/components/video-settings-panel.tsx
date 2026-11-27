@@ -2,13 +2,15 @@ import type { VideoSettingsConstraints } from "@/lib/video-settings-constraints"
 import { CanvasParameterGroup as SettingGroup, CanvasParameterOption as OptionPill, CanvasParameterSwitch as SwitchRow } from "@/components/generation-parameter-fields";
 import { videoGenerationSettings } from "@/lib/generation-parameters";
 import type { GenerationParameterInput } from "@/lib/generation-parameter-types";
+import { videoModelConfigFor } from "@/lib/video-model-config";
+import type { ReactNode } from "react";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
-import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceRatioOptions } from "@/lib/seedance-video";
+import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceRatio } from "@/lib/seedance-video";
 import { channelSupportsPrivateAssetSync } from "@/lib/model-service-presets";
 import { type CanvasTheme } from "@/lib/canvas-theme";
-import { formatVideoResolutionLabel, isVideoResolutionMatch, normalizeVideoDuration, sortVideoResolutionOptions, videoDimensionsForRatioAndResolution, VIDEO_DURATION_MIN } from "@/lib/video-generation-options";
-import { modelCapabilityConfigFor, normalizeVideoValue, resolveVideoRatioValue, resolveVideoResolutionValue, VIDEO_CAPABILITIES_UNAVAILABLE, videoDurationOptions, videoSupportsTaskTypeConstraints, type VideoCapabilityConfig } from "@/lib/model-capabilities";
+import { formatVideoResolutionLabel, isVideoResolutionMatch, normalizeVideoDuration, sortVideoResolutionOptions, videoAspectDimensions, videoDimensionsForRatioAndResolution, VIDEO_DURATION_MIN } from "@/lib/video-generation-options";
+import { modelCapabilityConfigFor, normalizeVideoValue, resolveVideoRatioValue, resolveVideoResolutionValue, VIDEO_CAPABILITIES_UNAVAILABLE, videoDurationOptions, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 
 const sizeOptions = [
@@ -30,6 +32,8 @@ type VideoSettingsPanelProps = {
     className?: string;
 };
 
+type SpecializedVideoSettingsPanelProps = VideoSettingsPanelProps & { profile: VideoCapabilityConfig; header: ReactNode };
+
 export function VideoSettingsPanel({ config: originalConfig, onConfigChange, theme, showTitle = true, className = "w-[292px] space-y-3", taskConstraints: originalConstraints, parameterInput }: VideoSettingsPanelProps) {
     const { config, profile, parameters } = videoGenerationSettings(originalConfig, parameterInput);
     const ratioField = parameters?.common.find(field => field.key === "size");
@@ -40,12 +44,17 @@ export function VideoSettingsPanel({ config: originalConfig, onConfigChange, the
     };
     const capabilityConfig = modelCapabilityConfigFor(config, config.model);
     if (capabilityConfig.videoCapabilitiesUnavailable) return <p className={className} style={{ color: theme.node.muted }}>{VIDEO_CAPABILITIES_UNAVAILABLE}</p>;
+    const settingsHelp = videoModelConfigFor(config)?.video?.settingsHelp;
+    const header = <>
+        {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
+        {settingsHelp ? <p className="text-xs leading-relaxed" style={{ color: theme.node.muted }}>{settingsHelp}</p> : null}
+    </>;
     const serverOwned = Boolean(resolveModelChannel(config, config.model).modelProfiles?.find((item) => item.model === modelOptionName(config.model))?.videoCapabilitiesVersion?.trim());
     if (!serverOwned && resolveModelRequestConfig(config, config.model).interfaceType === "volcengine-jimeng-video") {
-        return <JiMengVideoSettingsPanel config={config} profile={profile} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} />;
+        return <JiMengVideoSettingsPanel config={config} profile={profile} onConfigChange={onConfigChange} theme={theme} header={header} className={className} />;
     }
     if (!serverOwned && isSeedanceVideoConfig(config)) {
-        return <SeedanceVideoSettingsPanel config={config} profile={profile} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} taskConstraints={taskConstraints} />;
+        return <SeedanceVideoSettingsPanel config={config} profile={profile} onConfigChange={onConfigChange} theme={theme} header={header} className={className} taskConstraints={taskConstraints} />;
     }
 
     const seconds = normalizeVideoValue(profile, { seconds: config.videoSeconds }).seconds;
@@ -60,7 +69,7 @@ export function VideoSettingsPanel({ config: originalConfig, onConfigChange, the
     return (
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
-                {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
+                {header}
                 {configuredResolutions.length ? (
                     <SettingGroup title="分辨率" color={theme.node.muted}>
                         <div className="grid grid-cols-3 gap-1.5">
@@ -98,7 +107,7 @@ export function VideoSettingsPanel({ config: originalConfig, onConfigChange, the
                                     onMouseDown={(event) => event.stopPropagation()}
                                     onClick={() => onConfigChange("size", value)}
                                 >
-                                    <SizePreview width={ratioPreview(value).width} height={ratioPreview(value).height} color={theme.node.text} />
+                                    <SizePreview ratio={value} color={theme.node.text} />
                                     <span>{value}</span>
                                 </button>
                             ))}
@@ -122,17 +131,17 @@ export function VideoSettingsPanel({ config: originalConfig, onConfigChange, the
     );
 }
 
-function JiMengVideoSettingsPanel({ config, profile, onConfigChange, theme, showTitle, className }: VideoSettingsPanelProps & { profile: VideoCapabilityConfig }) {
-    const seconds = normalizeVideoDuration(config.videoSeconds);
+function JiMengVideoSettingsPanel({ config, profile, onConfigChange, theme, header, className }: SpecializedVideoSettingsPanelProps) {
+    const { seconds, ratio } = normalizeVideoValue(profile, { seconds: config.videoSeconds, ratio: config.size });
     return (
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
-                {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
+                {header}
                 {profile.ratios.length > 0 ? (
                 <SettingGroup title="比例" color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-1.5">
                         {profile.ratios.map((value) => (
-                            <OptionPill key={value} selected={config.size === value} theme={theme} onClick={() => onConfigChange("size", value)}>
+                            <OptionPill key={value} selected={ratio === value} theme={theme} onClick={() => onConfigChange("size", value)}>
                                 {value}
                             </OptionPill>
                         ))}
@@ -149,11 +158,13 @@ function JiMengVideoSettingsPanel({ config, profile, onConfigChange, theme, show
     );
 }
 
-function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, showTitle, className, taskConstraints }: VideoSettingsPanelProps & { profile: VideoCapabilityConfig }) {
+function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, header, className, taskConstraints }: SpecializedVideoSettingsPanelProps) {
     const model = modelOptionName(config.model || config.videoModel);
-    const resolution = normalizeSeedanceResolution(config.vquality, model);
-    const ratio = taskConstraints?.ratioLabel ? "adaptive" : resolveVideoRatioValue(profile, normalizeSeedanceRatio(config.size));
-    const duration = normalizeSeedanceDuration(config.videoSeconds);
+    const { resolution, ratio, seconds } = normalizeVideoValue(profile, {
+        resolution: config.vquality,
+        ratio: normalizeSeedanceRatio(config.size, profile.ratios),
+        seconds: config.videoSeconds,
+    });
     const generateAudio = boolConfig(config.videoGenerateAudio, profile.generateAudio.default);
     const watermark = boolConfig(config.videoWatermark, profile.watermark.default);
     const useArkPrivateAssets = boolConfig(config.videoArkPrivateAssetUpload, true);
@@ -162,19 +173,14 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, sh
     return (
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
-                {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
-                {videoSupportsTaskTypeConstraints(profile) ? (
-                    <p className="text-xs leading-relaxed" style={{ color: theme.node.muted }}>
-                        首尾帧和延长模式的比例跟随素材；编辑模式还会跟随原视频时长。需要自由设置时，请选择参考生成。
-                    </p>
-                ) : null}
+                {header}
                 {profile.resolutions.length > 0 ? (
                 <SettingGroup title="分辨率" color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-1.5">
                         {sortVideoResolutionOptions(profile.resolutions).map((value) => {
-                            const item = { value, label: value.toUpperCase() };
+                            const item = { value, label: formatVideoResolutionLabel(value) };
                             return (
-                                <OptionPill key={item.value} selected={resolution === item.value} theme={theme} onClick={() => onConfigChange("vquality", item.value)}>
+                                <OptionPill key={item.value} selected={isVideoResolutionMatch(resolution, item.value)} theme={theme} onClick={() => onConfigChange("vquality", item.value)}>
                                     {item.label}
                                 </OptionPill>
                             );
@@ -202,7 +208,7 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, sh
                                     onClick={() => onConfigChange("size", item.value)}
                                 >
                                     <span className="grid h-4 place-items-center">
-                                        <SizePreview width={ratioPreview(item.value).width} height={ratioPreview(item.value).height} color={theme.node.text} />
+                                        <SizePreview ratio={item.value} color={theme.node.text} />
                                     </span>
                                     <span className="whitespace-nowrap">{item.label}</span>
                                 </button>
@@ -214,7 +220,7 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, sh
                 ) : null}
                 {profile.durationSupported !== false ? (
                 <SettingGroup title="时长" color={theme.node.muted}>
-                    {taskConstraints?.durationLocked ? <p className="text-sm">{taskConstraints.durationLabel || "随原视频"}</p> : <VideoDurationControl profile={profile} value={duration} theme={theme} onChange={(value) => onConfigChange("videoSeconds", String(value))} />}
+                    {taskConstraints?.durationLocked ? <p className="text-sm">{taskConstraints.durationLabel || "随原视频"}</p> : <VideoDurationControl profile={profile} value={Number(seconds)} theme={theme} onChange={(value) => onConfigChange("videoSeconds", String(value))} />}
                 </SettingGroup>
                 ) : null}
                 {profile.generateAudio.supported || profile.watermark.supported ? (
@@ -242,11 +248,10 @@ export function videoResolutionLabel(value: string) {
 }
 
 export function videoSizeLabel(value: string) {
-    const ratio = normalizeSeedanceRatio(value);
     if (value === "adaptive" || value === "auto") return "自适应";
     // The compact summary must mirror the selected value (for example 16:9),
     // while the settings panel can still use semantic labels such as 横屏.
-    if (ratio === value) return ratio;
+    if (value.includes(":") && videoAspectDimensions(value)) return value;
     const size = normalizeVideoSizeValue(value);
     return sizeOptions.find((item) => item.value === size)?.label || size;
 }
@@ -384,20 +389,12 @@ function normalizedNumber(value: number) {
     return Number.isFinite(value) ? Math.floor(value) : 0;
 }
 
-function SizePreview({ width, height, color }: { width: number; height: number; color: string }) {
-    if (!width || !height) return null;
+function SizePreview({ ratio, color }: { ratio: string; color: string }) {
+    const dimensions = videoAspectDimensions(ratio);
+    if (!dimensions) return null;
+    const { width, height } = dimensions;
     const longSide = Math.max(width, height);
     const previewWidth = Math.max(7, Math.round((width / longSide) * 16));
     const previewHeight = Math.max(7, Math.round((height / longSide) * 16));
     return <span className="shrink-0 rounded-[2px] border" style={{ width: previewWidth, height: previewHeight, borderColor: color }} />;
-}
-
-function ratioPreview(ratio: string) {
-    if (ratio === "9:16") return { width: 9, height: 16 };
-    if (ratio === "1:1") return { width: 1, height: 1 };
-    if (ratio === "4:3") return { width: 4, height: 3 };
-    if (ratio === "3:4") return { width: 3, height: 4 };
-    if (ratio === "21:9") return { width: 21, height: 9 };
-    if (ratio === "adaptive") return { width: 0, height: 0 };
-    return { width: 16, height: 9 };
 }

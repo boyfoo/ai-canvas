@@ -1,0 +1,52 @@
+{
+  "model": "agnes-video-2.5",
+  "references": {
+    "max_images": 9,
+    "max_videos": 3,
+    "max_audios": 3
+  },
+  "duration": {
+    "selection": "range",
+    "min": 4,
+    "max": 12,
+    "step": 1,
+    "default": 5
+  },
+  "ratios": [
+    "21:9",
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+  ],
+  "default_ratio": "16:9",
+  "resolutions": [
+    "720P",
+    "960P",
+    "2K"
+  ],
+  "default_resolution": "720P",
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "根据提示词生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "结合参考图片与提示词生成视频。"
+    },
+    {
+      "value": "reference_to_video",
+      "label": "参考生成",
+      "help": "结合当前模型支持的参考图片、视频和音频生成视频。"
+    },
+    {
+      "value": "audio_to_video",
+      "label": "音频生视频",
+      "help": "结合参考音频与提示词生成视频。"
+    }
+  ]
+}

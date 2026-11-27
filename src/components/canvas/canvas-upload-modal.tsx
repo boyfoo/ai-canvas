@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { App, Button, Input, Upload, type UploadFile } from "antd";
 import { Select } from "@/components/ui/base/select";
-import { isReferenceHTTPSLink } from "@/services/api/reference-link-replacement";
+import { isReferenceHTTPSLink } from "@/lib/reference-media-url";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { FileImage, FileText, Film, Music2, UploadCloud, X } from "lucide-react";
 

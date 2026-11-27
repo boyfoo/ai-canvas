@@ -1,52 +1,76 @@
 import type { ModelCapabilityConfig, VideoCapabilityConfig } from "@/lib/model-capabilities";
-import { arkVideoOperations } from "./ark-video-operations";
+import type { GenerationParameterField } from "@/lib/generation-parameter-types";
+import type { VideoModelConfig } from "@/lib/video-model-config";
+import { modelConfigsFor } from "@/lib/model-config-files";
 
 export const ARK_VIDEO_PROTOCOL = "volcengine-ark-video";
-export const ARK_VIDEO_MODELS = [
-    { family: "seedance25", name: "Seedance 2.5", id: "doubao-seedance-2-5-260628", resolutions: ["480p", "720p", "1080p"], max_duration: 30 },
-    { family: "seedance20", name: "Seedance 2.0", id: "doubao-seedance-2-0-260128", resolutions: ["480p", "720p", "1080p", "4k"], max_duration: 15 },
-    { family: "seedance20fast", name: "Seedance 2.0 Fast", id: "doubao-seedance-2-0-fast-260128", resolutions: ["480p", "720p"], max_duration: 15 },
-    { family: "seedance20mini", name: "Seedance 2.0 Mini", id: "doubao-seedance-2-0-mini-260615", resolutions: ["480p", "720p"], max_duration: 15 },
-    { family: "seedance10", name: "Seedance 1.0 Pro", id: "doubao-seedance-1-0-pro-250528", resolutions: ["480p", "720p", "1080p"], max_duration: 12 },
-    { family: "seedance10fast", name: "Seedance 1.0 Pro Fast", id: "doubao-seedance-1-0-pro-fast-251015", resolutions: ["480p", "720p", "1080p"], max_duration: 12 },
-] as const;
+
+export type ArkVideoParameterConfig = Omit<GenerationParameterField, "read" | "write" | "validate" | "summary"> & {
+    operations?: string[];
+    adapter?: "web_search" | "http_callback" | "safety_identifier" | "frames";
+};
+
+export type ArkVideoModelConfig = VideoModelConfig & {
+    family: string;
+    name: string;
+    order: number;
+    video: Omit<VideoCapabilityConfig, "operations" | "operationReferences">;
+    reference_mode: "none" | "all";
+    frame_count: 1 | 2;
+    parameters: ArkVideoParameterConfig[];
+    edit_reference_duration?: { min: number; max: number };
+    draft_promotion_parameters?: string[];
+    draft_promotion_resolution?: string;
+};
+
+export const ARK_VIDEO_MODELS = modelConfigsFor<ArkVideoModelConfig>("ark-video")
+    .sort((left, right) => left.order - right.order)
+    .map((config) => ({ ...config, id: config.model }));
+
+const families = new Set<string>();
+for (const config of ARK_VIDEO_MODELS) {
+    if (!config.family?.trim() || families.has(config.family)) throw new Error(`方舟视频模型的系列标识为空或重复：${config.id}`);
+    if (!Array.isArray(config.operations) || config.operations.some((operation) =>
+        typeof operation?.value !== "string" || !operation.value.trim() ||
+        typeof operation.label !== "string" || !operation.label.trim() ||
+        typeof operation.help !== "string" || !operation.help.trim()
+    )) {
+        throw new Error(`方舟视频模型的模式配置须填写标识、名称和说明：${config.id}`);
+    }
+    const operationValues = config.operations.map(({ value }) => value);
+    if (!operationValues.includes(config.video?.defaultOperation) || new Set(operationValues).size !== operationValues.length) {
+        throw new Error(`方舟视频模型的默认模式无效或模式重复：${config.id}`);
+    }
+    if (config.draft_promotion_resolution && (!config.parameters.some(({ key }) => key === "draft") || !config.video.resolutions.includes(config.draft_promotion_resolution))) {
+        throw new Error(`方舟视频模型的样片配置无效：${config.id}`);
+    }
+    families.add(config.family);
+}
+
+/** 预置 ID 直接匹配型号。自定义接入点使用明确选择的型号配置。 */
+export function arkVideoModelConfigFor(model: string, family?: string) {
+    return ARK_VIDEO_MODELS.find((item) => item.id === model)
+        ?? ARK_VIDEO_MODELS.find((item) => item.family === family);
+}
 
 export function arkVideoModelDefinition(model: string, family?: string) {
-    const preset = ARK_VIDEO_MODELS.find((item) => item.id === model);
-    if (preset && family && family !== preset.family) throw new Error(`${preset.name} 是预置型号，模型系列固定，不能改为其他系列`);
-    const definition = preset || ARK_VIDEO_MODELS.find((item) => item.family === family);
+    const definition = arkVideoModelConfigFor(model, family);
     if (!definition) throw new Error("自定义模型或 Endpoint ID 请选择对应的 Seedance 模型系列");
+    if (definition.id === model && family && family !== definition.family) throw new Error(`${definition.name} 是预置型号，模型系列固定，不能改为其他系列`);
     return definition;
 }
 
 /** 官方视频版能力由提供商维护，不读取用户保存的旧能力快照，不影响原「火山方舟」。 */
 export function applyArkVideoCapabilities(capabilities: ModelCapabilityConfig, model: string, family?: string): ModelCapabilityConfig {
     const definition = arkVideoModelDefinition(model, family);
-    const video = capabilities.video!;
-    const legacy = definition.family.startsWith("seedance10");
-    video.resolutions = [...definition.resolutions];
-    video.defaultResolution = legacy ? "1080p" : "720p";
-    video.duration = { selection: "range", min: legacy ? 2 : 4, max: definition.max_duration, step: 1, default: definition.family === "seedance25" ? -1 : 6, ...(!legacy ? { values: [-1] } : {}) };
-    video.ratios = [...new Set([...video.ratios, "adaptive"])];
-    video.defaultRatio = legacy ? "16:9" : "adaptive";
-    video.taskTypeConstraints = definition.family === "seedance25";
-    video.audioOnlyInput = definition.family === "seedance25";
-    if (!legacy) {
-        const is25 = definition.family === "seedance25";
-        video.references = arkVideoReferenceCapabilities(video.references, is25);
-    }
-    video.operations = arkVideoOperations({ profile: { model, capability: "video", provider_model_family: definition.family }, values: {} }).map((mode) => mode.value);
-    video.defaultOperation = "reference_to_video";
-    video.operationReferences = {
-        reference_to_video: { minImages: 0, ...(legacy ? { maxImages: 0, maxVideos: 0, maxAudios: 0 } : {}) },
-        image_to_video: { minImages: 1, maxImages: definition.family === "seedance10fast" ? 1 : 2, maxVideos: 0, maxAudios: 0 },
+    capabilities.video = {
+        ...structuredClone(definition.video),
+        operations: definition.operations.map(({ value }) => value),
+        operationReferences: {
+            reference_to_video: { minImages: 0, ...(definition.reference_mode === "none" ? { maxImages: 0, maxVideos: 0, maxAudios: 0 } : {}) },
+            image_to_video: { minImages: 1, maxImages: definition.frame_count, maxVideos: 0, maxAudios: 0 },
+        },
     };
-    if (legacy) {
-        video.references.maxImages = definition.family === "seedance10fast" ? 1 : 2;
-        video.references.maxVideos = 0;
-        video.references.maxAudios = 0;
-        video.generateAudio = { supported: false, default: false };
-    }
     return capabilities;
 }
 

@@ -1,19 +1,23 @@
 // 展示项目资产库，按来源区分「本地上传」与「项目素材」；点击资产 → makeClipFromAsset
 // → dispatch addClip 加入时间线（添加到匹配 kind 的轨道末尾）。资产是
-// "仅时间线作用域"直连媒体（nodeId=asset:<id>）。导入链路：uploadResourceFile →
-// linkProjectAsset（后端按资源元数据合成资产记录）→ refreshAssets。
+// "仅时间线作用域"直连媒体（nodeId=asset:<id>）。文件保存后挂载至项目并刷新。
 
 import { useEffect, useRef, useState } from "react";
 import { Boxes, Check, ChevronDown, ChevronRight, Clapperboard, Film, FolderOpen, HardDrive, Image as ImageIcon, Loader2, Music2, Plus, X } from "lucide-react";
 
 import { useEditorHostContext, useEditorStoreContext } from "@/components/editor/editor-context";
 import { defaultAssetCategoryForKind } from "@/lib/asset-category";
-import { probeMediaDurationMs } from "@/lib/media-metadata";
+import { parseAssetRecord } from "@/lib/asset-record";
+import { readUploadImageSize } from "@/lib/canvas/canvas-file-upload";
+import { createClientId } from "@/lib/client-id";
+import { mediaMimeTypeFromName, probeMediaDurationMs } from "@/lib/media-metadata";
 import { makeClipFromAsset } from "@/lib/timeline/asset-ingest";
 import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_SUBTITLE_TRACK_ID, DEFAULT_VIDEO_TRACK_ID } from "@/lib/timeline/timeline-tracks";
 import { linkProjectAsset } from "@/services/api/projects";
 import { uploadResourceFile, type ResourceUploadMeta } from "@/services/api/resources";
+import { putWorkspaceAsset } from "@/services/api/workspace-data";
 import { resolveMediaUrl } from "@/services/file-storage";
+import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
 import type { ProjectAsset } from "@/services/api/projects";
 import type { TimelineProject } from "@/types/timeline";
 
@@ -29,9 +33,6 @@ function formatDurationMs(ms: number | undefined): string {
     const total = Math.round(ms / 1000);
     return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
-const IMAGE_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
-const AUDIO_RE = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
-const MEDIA_RE = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
 
 /** 本地上传标记（assetFromUploadedResource 写入 payload.data.source）。画布产物同步时写入 canvas，仅作数据追溯，面板不再单列分组。 */
 const SOURCE_UPLOADED = "uploaded";
@@ -58,13 +59,8 @@ const FILTER_TABS: { id: AssetFilter; label: string }[] = [
 
 /** 按 MIME 与扩展名推断媒体 kind；非媒体文件返回 null。 */
 function kindFromFile(file: File): "image" | "video" | "audio" | null {
-    if (file.type.startsWith("video/")) return "video";
-    if (file.type.startsWith("audio/")) return "audio";
-    if (file.type.startsWith("image/")) return "image";
-    if (IMAGE_RE.test(file.name)) return "image";
-    if (AUDIO_RE.test(file.name)) return "audio";
-    if (MEDIA_RE.test(file.name)) return "video";
-    return null;
+    const kind = /^(image|video|audio)\//u.exec(file.type || "")?.[1] ?? mediaMimeTypeFromName(file.name).split("/", 1)[0];
+    return kind === "image" || kind === "video" || kind === "audio" ? kind : null;
 }
 
 function trackIdForKind(kind: string, project: TimelineProject): string {
@@ -314,6 +310,7 @@ function EditorAssetIngestSession() {
     const [importing, setImporting] = useState(false);
     const [importError, setImportError] = useState<string | null>(null);
     const [importNote, setImportNote] = useState<string | null>(null);
+    const pendingProviderAssetIds = useRef(new Map<string, string>());
     useEffect(() => {
         if (!importNote) return;
         const timer = window.setTimeout(() => setImportNote(null), 3200);
@@ -382,6 +379,7 @@ function EditorAssetIngestSession() {
                 return !known && !duplicated;
             });
             const skipped = media.length - toImport.length;
+            const provider = getActiveStorageProvider();
             // 逐文件导入：单文件失败不中断整批，汇总失败数提示。
             const linkedIds: string[] = [];
             const linkInput = (file: File, kind: "image" | "video" | "audio", assetId: string) => ({
@@ -397,24 +395,43 @@ function EditorAssetIngestSession() {
                     assertImportOwner();
                     const meta: ResourceUploadMeta = {};
                     if (durationMs !== undefined) meta.durationMs = durationMs;
-                    const resource = await uploadResourceFile(file, kind, meta);
-                    assertImportOwner();
-                    if (resource.status === "failed") {
-                        failedNames.push(file.name);
-                        if (!firstErrorMsg) firstErrorMsg = resource.error ? `「${file.name}」${resource.error}` : null;
-                        continue;
+                    let id: string;
+                    const importKey = JSON.stringify([file.name, file.size, file.lastModified]);
+                    if (provider) {
+                        const mimeType = file.type.startsWith(`${kind}/`) ? file.type : mediaMimeTypeFromName(file.name);
+                        if (!mimeType) throw new Error("无法识别媒体格式");
+                        const size = kind === "image" ? await readUploadImageSize(file) : undefined;
+                        assertImportOwner();
+                        id = pendingProviderAssetIds.current.get(importKey) || createClientId();
+                        pendingProviderAssetIds.current.set(importKey, id);
+                        const blob = file.type === mimeType ? file : file.slice(0, file.size, mimeType);
+                        const stored = await storeProviderFile(blob, { filename: file.name, key: id, provider });
+                        assertImportOwner();
+                        const now = new Date().toISOString();
+                        const asset = parseAssetRecord({
+                            id, kind, title: file.name, coverUrl: kind === "image" ? stored.url : "", status: "confirmed", tags: [],
+                            category: defaultAssetCategoryForKind(kind), source: SOURCE_UPLOADED, createdAt: now, updatedAt: now,
+                            data: { [kind === "image" ? "dataUrl" : "url"]: stored.url, storageKey: stored.storageKey, bytes: file.size,
+                                mimeType, width: size?.width || 0, height: size?.height || 0, durationMs },
+                        });
+                        const saved = await putWorkspaceAsset(id, asset);
+                        if (saved.asset?.id !== id) throw new Error("素材尚未写入工作区，请重试");
+                    } else {
+                        const resource = await uploadResourceFile(file, kind, meta);
+                        if (resource.status === "failed") throw new Error(resource.error || "资源保存失败");
+                        id = resource.id;
                     }
                     let linked = false;
                     try {
                         assertImportOwner();
-                        await linkProjectAsset(originalProjectId, linkInput(file, kind, resource.id));
+                        await linkProjectAsset(originalProjectId, linkInput(file, kind, id));
                         linked = true;
                     } catch (error) {
                         if (isAbandonedImportError(error)) throw error;
                         // 链接偶发失败（网络抖动/后端竞态）时重试一次，避免资源已入库却未挂到项目下。
                         assertImportOwner();
                         try {
-                            await linkProjectAsset(originalProjectId, linkInput(file, kind, resource.id));
+                            await linkProjectAsset(originalProjectId, linkInput(file, kind, id));
                             linked = true;
                         } catch (retryError) {
                             if (isAbandonedImportError(retryError)) throw retryError;
@@ -429,7 +446,8 @@ function EditorAssetIngestSession() {
                         continue;
                     }
                     okCount += 1;
-                    linkedIds.push(resource.id);
+                    pendingProviderAssetIds.current.delete(importKey);
+                    linkedIds.push(id);
                 } catch (err) {
                     if (isAbandonedImportError(err)) throw err;
                     failedNames.push(file.name);

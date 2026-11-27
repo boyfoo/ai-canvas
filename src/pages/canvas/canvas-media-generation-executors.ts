@@ -20,7 +20,6 @@ const NODE_STATUS_SUCCESS = "success" as const;
 export { clearInPlaceMediaOutputMetadata };
 
 export async function executeVideoGeneration({
-    resolveReferenceLinks,
     nodeId,
     sourceNode,
     canvasNodes,
@@ -138,7 +137,6 @@ export async function executeVideoGeneration({
                 ...retryContext,
                 ...(clientOperationId ? { clientOperationId } : {}),
                 mode: "video",
-                resolveReferenceLinks,
                 prompt: effectivePrompt,
                 config: generationConfig,
                 referenceImages: generationContext.referenceImages,

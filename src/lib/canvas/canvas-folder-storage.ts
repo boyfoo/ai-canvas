@@ -3,9 +3,10 @@ import { nanoid } from "nanoid";
 import { CANVAS_FOLDER_PENDING_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { getActiveUserScope, scopedStorageKey } from "@/lib/user-scope";
 import { ApiError } from "@/services/api/request";
-import { resourceFileUrl, uploadResourceFile } from "@/services/api/resources";
+import { resourceFileUrl } from "@/services/api/resources";
 import { deleteCanvasLibraryFolder as deleteCanvasLibraryFolderRemote, listCanvasLibraryFolders as listCanvasLibraryFoldersRemote, putCanvasLibraryFolder } from "@/services/api/workspace-data";
-import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { getActiveStorageProvider, storeProviderFile } from "@/services/storage-provider";
+import { storeWorkspaceToolMedia, usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
 
 export const CANVAS_FOLDER_PENDING_KEY = "infinite-canvas:canvas_folder_pending";
@@ -280,7 +281,7 @@ async function folderCoverResourceId(folder: CanvasFolder) {
     if (!dataUrl?.startsWith("data:image")) return undefined;
     const blob = await (await fetch(dataUrl)).blob();
     const digest = await contentDigest(blob);
-    const resource = await uploadResourceFile(blob, "image", {
+    const { resource } = await storeWorkspaceToolMedia(blob, "image", {
         fileName: "folder-cover.jpg",
         idempotencyKey: `canvas-folder-cover:sha256:${digest}`,
     });
@@ -459,7 +460,16 @@ export async function deleteCanvasLibraryFolder(id: string) {
 
 export async function persistCanvasFolderCover(id: string, coverDataUrl: string) {
     if (usesBrowserLocalResourceStore()) {
-        useCanvasStore.getState().setFolderCover(id, coverDataUrl);
+        const provider = getActiveStorageProvider();
+        if (provider) {
+            const response = await fetch(coverDataUrl);
+            if (!response.ok) throw new Error("无法读取文件夹封面");
+            const blob = await response.blob();
+            const stored = await storeProviderFile(blob, { key: `canvas-folder-cover:sha256:${await contentDigest(blob)}`, filename: "folder-cover.jpg", provider });
+            useCanvasStore.getState().setFolderCover(id, stored.url);
+        } else {
+            useCanvasStore.getState().setFolderCover(id, coverDataUrl);
+        }
         return;
     }
     const current = useCanvasStore.getState().folders.find((folder) => folder.id === id);

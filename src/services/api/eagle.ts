@@ -76,8 +76,8 @@ export async function downloadEagleItem(itemId: string, baseUrl: string, signal?
     return response.blob();
 }
 
-export async function addEagleItem(baseUrl: string, input: EagleAddItemInput) {
-    return http.post<{ item: { id?: string } }>(`/plugins/eagle/items?baseUrl=${encodeURIComponent(baseUrl)}`, input);
+export async function addEagleItem(baseUrl: string, input: EagleAddItemInput, signal?: AbortSignal) {
+    return http.post<{ item: { id?: string } }>(`/plugins/eagle/items?baseUrl=${encodeURIComponent(baseUrl)}`, input, { signal });
 }
 
 export async function createEagleFolder(baseUrl: string, input: { name: string; parentId?: string }) {

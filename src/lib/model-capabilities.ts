@@ -2,9 +2,11 @@ import { arkVideoReferenceCapabilities as overlayOfficialSeedance2References } f
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import { isVolcengineArkVideoProtocol, modelProtocolCapability, type ModelProtocol, type ModelProtocolWorkflow } from "@/lib/model-protocols";
 import { beefAPIImageContract } from "@/lib/beefapi-image-contracts";
+import { modelConfigFor } from "@/lib/model-config-files";
 import { seedreamFamily, seedreamImageCapability } from "@/lib/seedream-image";
 import type { ImageResolutionOption, ImageResolutionTier } from "@/lib/image-resolution-tiers";
 import { videoPromptLimits } from "@/lib/video-prompt-limits";
+import type { VideoModelOperationConfig } from "@/lib/video-model-config";
 
 export type ModelCapabilityConfig = {
     version: number;
@@ -435,15 +437,39 @@ const defaultImageSizes = [
     "2160x3840",
 ];
 
+type OpenAIImageModelConfig = {
+    model: string;
+    quality: ImageCapabilityConfig["quality"];
+    quality_when_omitted?: string;
+};
+
+type AgnesVideoModelConfig = {
+    model: string;
+    references: { max_images: number; max_videos: number; max_audios: number };
+    duration: VideoCapabilityConfig["duration"];
+    ratios: string[];
+    default_ratio: string;
+    resolutions: string[];
+    default_resolution: string;
+    operations: VideoModelOperationConfig[];
+};
+
+function openAIImageModelConfig(protocol: string | undefined, model: string) {
+    return protocol === "openai-image" ? modelConfigFor<OpenAIImageModelConfig>("openai-image", model.trim().toLowerCase()) : undefined;
+}
+
+export function configuredImageQualityWhenOmitted(protocol: string | undefined, model: string) {
+    return openAIImageModelConfig(protocol, model)?.quality_when_omitted;
+}
+
 export function upgradeGPTImageCapability(profile: ImageCapabilityConfig, protocol: ModelProtocol | undefined, model: string): ImageCapabilityConfig {
     const seedream = seedreamImageCapability(model);
     if (seedream) return seedream;
-    if (protocol !== "openai-image" || !["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"].includes(model.trim().toLowerCase())) return profile;
+    const config = openAIImageModelConfig(protocol, model);
+    if (!config) return profile;
     if (!Array.isArray(profile.quality?.values) || !Array.isArray(profile.size?.values)) return profile;
-    const defaults = defaultImageCapabilityConfig(protocol, model);
     const legacyQuality = profile.quality.supported && profile.quality.default === "auto" && profile.quality.values.length === 4 && ["auto", "low", "medium", "high"].every((value) => profile.quality.values.includes(value));
-    const quality = legacyQuality && (model.trim().toLowerCase() === "gpt-image-2" || defaults.quality.values.includes("xhigh"))
-        ? { ...profile.quality, values: [...defaults.quality.values], default: defaults.quality.default } : profile.quality;
+    const quality = legacyQuality ? { ...config.quality, values: [...config.quality.values] } : profile.quality;
     const fixSize = (value: string) => value === "2048x878" ? "2048x880" : value;
     return { ...profile, quality, size: { ...profile.size, values: profile.size.values.map(fixSize), default: fixSize(profile.size.default),
         ...(Array.isArray(profile.size.presets) ? { presets: profile.size.presets.map((preset) => preset.size === "2048x878" ? { ...preset, size: "2048x880", height: 880 } : preset) } : {}) } };
@@ -461,12 +487,8 @@ export function defaultImageCapabilityConfig(protocol?: ModelProtocol, model = "
         outputFormat: { supported: true },
         maxOutputs: 15,
     };
-    if (protocol === "openai-image" && ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"].includes(model.trim().toLowerCase())) {
-        image.quality.values = ["auto", "low", "medium", "high", "xhigh", "max"];
-    }
-    if (protocol === "openai-image" && model.trim().toLowerCase() === "gpt-image-2") {
-        image.quality = { supported: true, values: ["low", "medium", "high"], default: "low" };
-    }
+    const modelConfig = openAIImageModelConfig(protocol, model);
+    if (modelConfig) image.quality = { ...modelConfig.quality, values: [...modelConfig.quality.values] };
     const contract = protocol === "openai-image" ? beefAPIImageContract(model) : undefined;
     if (contract) {
         const presets = "presets" in contract ? contract.presets as ImageResolutionOption[] : undefined;
@@ -692,27 +714,17 @@ export function defaultModelCapabilityConfig(protocol?: ModelProtocol, model = "
         video.watermark = { supported: true, default: false };
         video.operations.push("reference_to_video");
     }
-    if (
-        protocol === "agnes-video" &&
-        ["agnes-video-2.5", "agnes-video-2.5-flash"].includes(
-            String(model ?? "")
-                .trim()
-                .toLowerCase(),
-        )
-    ) {
-        const flash =
-            String(model ?? "")
-                .trim()
-                .toLowerCase() === "agnes-video-2.5-flash";
-        video.references.maxImages = flash ? 5 : 9;
-        video.references.maxVideos = flash ? 0 : 3;
-        video.references.maxAudios = 3;
-        video.duration = { selection: "range", min: 4, max: 12, step: 1, default: 5 };
-        video.ratios = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"];
-        video.defaultRatio = "16:9";
-        video.resolutions = flash ? ["720P"] : ["720P", "960P", "2K"];
-        video.defaultResolution = "720P";
-        video.operations.push("reference_to_video", "audio_to_video");
+    const agnesConfig = protocol === "agnes-video" ? modelConfigFor<AgnesVideoModelConfig>("agnes-video", model.trim().toLowerCase()) : undefined;
+    if (agnesConfig) {
+        video.references.maxImages = agnesConfig.references.max_images;
+        video.references.maxVideos = agnesConfig.references.max_videos;
+        video.references.maxAudios = agnesConfig.references.max_audios;
+        video.duration = structuredClone(agnesConfig.duration);
+        video.ratios = [...agnesConfig.ratios];
+        video.defaultRatio = agnesConfig.default_ratio;
+        video.resolutions = [...agnesConfig.resolutions];
+        video.defaultResolution = agnesConfig.default_resolution;
+        video.operations = agnesConfig.operations.map(({ value }) => value);
     }
     if (isSeedance2Family(protocol, model)) {
         if (protocol === "newapi") video.generateAudio = { supported: true, default: true };
@@ -1474,7 +1486,10 @@ export function imageSizeRequest(profile: ImageCapabilityConfig, value?: string)
 }
 
 export function normalizeVideoValue(profile: VideoCapabilityConfig, value: { seconds?: string; ratio?: string; resolution?: string }) {
-    const duration = profile.duration.selection === "enum" ? ((profile.duration.values || []).includes(Number(value.seconds)) ? Number(value.seconds) : profile.duration.default) : normalizeRangeDuration(profile, Number(value.seconds));
+    const requestedSeconds = Number(String(value.seconds ?? "").trim() || undefined);
+    const duration = profile.duration.selection === "enum"
+        ? profile.duration.values?.includes(requestedSeconds) ? requestedSeconds : profile.duration.default
+        : normalizeRangeDuration(profile, requestedSeconds);
     const ratio = resolveVideoRatioValue(profile, value.ratio);
     // 前端状态历史上保存过 `720`，而能力配置和供应商通常使用 `720p`；统一按能力中的原始值返回，避免被误判为不支持。
     const resolution = resolveVideoResolutionValue(profile, value.resolution);
@@ -1510,11 +1525,12 @@ export function videoResolutionRequest(profile: VideoCapabilityConfig, value: st
 }
 
 function normalizeRangeDuration(profile: VideoCapabilityConfig, value: number) {
-    if ((profile.duration.values || []).includes(value)) return value;
+    const requested = Number.isFinite(value) ? value : profile.duration.default;
+    if (profile.duration.values?.includes(requested)) return requested;
     const min = profile.duration.continuous ? profile.duration.fractionalMin || profile.duration.min || .92 : profile.duration.min || 1;
     const max = profile.duration.max || min;
     const step = profile.duration.step || 1;
-    const candidate = Number.isFinite(value) ? (profile.duration.continuous ? value : Math.floor(value)) : profile.duration.default;
+    const candidate = profile.duration.continuous ? requested : Math.floor(requested);
     const clamped = Math.min(max, Math.max(min, candidate));
     if (profile.duration.continuous) return clamped;
     const maxStep = Math.max(0, Math.floor((max - min) / step));

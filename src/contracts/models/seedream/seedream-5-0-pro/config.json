@@ -1,0 +1,54 @@
+{
+  "model": "seedream-5-0-pro",
+  "family": "pro",
+  "model_prefixes": [
+    "dola-seedream-5-0-pro-",
+    "seedream-5-0-pro-"
+  ],
+  "size": {
+    "values": [
+      "1K",
+      "1.5K",
+      "2K"
+    ],
+    "default": "2K",
+    "allow_custom": true
+  },
+  "references": {
+    "prompt_max_chars": 32000,
+    "max_images": 10,
+    "max_image_bytes": 31457280
+  },
+  "transparent_background": true,
+  "max_outputs": 15,
+  "parameters": {
+    "supports_layers": true,
+    "output_formats": [
+      {
+        "value": "png",
+        "label": "PNG"
+      },
+      {
+        "value": "jpeg",
+        "label": "JPEG"
+      }
+    ],
+    "prompt_optimization_options": [
+      {
+        "value": "standard",
+        "label": "标准"
+      },
+      {
+        "value": "fast",
+        "label": "快速"
+      }
+    ]
+  },
+  "generation_defaults": {
+    "mode": "image",
+    "max_images": "1",
+    "output_format": "png",
+    "prompt_optimization": "standard",
+    "watermark": "false"
+  }
+}

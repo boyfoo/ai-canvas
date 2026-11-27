@@ -10,7 +10,7 @@ import { canvasPopoverLayer } from "@/lib/canvas/canvas-popover-layer";
 import { modelCapabilityConfigFor, normalizeImageValue } from "@/lib/model-capabilities";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { AiConfig } from "@/stores/use-config-store";
-import { seedreamFamily } from "@/lib/seedream-image";
+import { seedreamModelConfig } from "@/lib/seedream-image";
 
 type CanvasImageSettingsPopoverProps = {
     config: AiConfig;
@@ -34,12 +34,12 @@ export function CanvasImageSettingsPopover({ config, onProviderOptionsChange, on
     const [buttonRect, setButtonRect] = useState<DOMRect | null>(null);
     const profile = modelCapabilityConfigFor(config, config.model || config.imageModel).image!;
     const normalized = normalizeImageValue(profile, config);
-    const seedream = seedreamFamily(config.model || config.imageModel);
+    const seedream = seedreamModelConfig(config.model || config.imageModel);
     const summaryParts = [
-        ...(seedream && config.seedreamMode === "layers" ? ["图层拆分"] : []),
+        ...(seedream?.parameters.supports_layers && config.seedreamMode === "layers" ? ["图层拆分"] : []),
         ...(profile.size.parameter !== "none" ? [imageSizeLabel(normalized.size, profile)] : []),
         ...(profile.quality.supported ? [imageQualityLabel(normalized.quality)] : []),
-        ...(seedream && seedream !== "pro" && seedream !== "flash" && Number(config.seedreamMaxImages) > 1 ? [`每批最多 ${config.seedreamMaxImages} 张`] : []),
+        ...(seedream?.parameters.linked_images_max && Number(config.seedreamMaxImages) > 1 ? [`每批最多 ${config.seedreamMaxImages} 张`] : []),
         ...(showCount && profile.maxOutputs > 1 ? [`${normalized.count} ${seedream ? "批" : "张"}`] : []),
         ...(profile.transparentBackground.supported && normalized.transparentBackground === "true" ? ["透明"] : []),
     ];

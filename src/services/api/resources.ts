@@ -322,22 +322,6 @@ export function refreshResource(id: string, config?: HttpRequestConfig): Promise
     }).then((data) => rememberLookupResult(cacheKey, data.resource, config?.signal));
 }
 
-export async function getResourceOSSUrl(storageKey?: string) {
-    if (isLocalRuntimeMode()) {
-        throw new Error("本地素材不会上传到对象存储；当前视频渠道要求公网 URL，请改用支持本地素材的渠道或直接提供公网素材地址");
-    }
-    const id = resourceIdFromStorageKey(storageKey);
-    if (!id) throw new Error("当前媒体尚未上传到后端资源存储");
-    try {
-        const data = await http.get<{ url: string }>(`/resources/${encodeURIComponent(id)}/oss-url`);
-        if (!data.url) throw new Error("后端未返回对象存储地址");
-        return data.url;
-    } catch (error) {
-        if (error instanceof ApiError) throw new Error(error.message || "获取对象存储地址失败");
-        throw error;
-    }
-}
-
 export function resourceFileUrl(id: string) {
     const base = String(apiBaseURL).replace(/\/+$/, "");
     return `${base}/resources/${encodeURIComponent(id)}/file`;

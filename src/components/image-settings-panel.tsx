@@ -109,7 +109,7 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                         />
                     </span>
                 </div> : null}
-                {seedream ? (showSeedreamOptions ? <SeedreamSettings config={config} family={seedream} profile={profile} onChange={onConfigChange} theme={theme} showSize={showSize && profile.size.parameter !== "none"} /> : showSize && profile.size.parameter !== "none" ? <SeedreamSizeSettings config={config} profile={profile} onChange={onConfigChange} theme={theme} /> : null) : showSize && profile.size.parameter !== "none" ? <ImageSizePicker profile={profile} size={activeSize} quality={quality} onChange={(size, nextQuality) => applyImageSizeSelection(onConfigChange, size, nextQuality)} /> : null}
+                {seedream ? (showSeedreamOptions ? <SeedreamSettings config={config} profile={profile} onChange={onConfigChange} theme={theme} showSize={showSize && profile.size.parameter !== "none"} /> : showSize && profile.size.parameter !== "none" ? <SeedreamSizeSettings config={config} profile={profile} onChange={onConfigChange} theme={theme} /> : null) : showSize && profile.size.parameter !== "none" ? <ImageSizePicker profile={profile} size={activeSize} quality={quality} onChange={(size, nextQuality) => applyImageSizeSelection(onConfigChange, size, nextQuality)} /> : null}
                 {showCount && profile.fixedOutputs ? (
                     <div className="space-y-2">
                         <SettingTitle color={theme.node.muted}>{seedream ? "生成批次" : "生成张数"}</SettingTitle>

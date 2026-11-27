@@ -1046,12 +1046,6 @@
       "line": 319
     },
     {
-      "method": "GET",
-      "endpoint": "`/resources/${encodeURIComponent(id)}/oss-url`",
-      "file": "src/services/api/resources.ts",
-      "line": 332
-    },
-    {
       "method": "RAW",
       "endpoint": "{\n        ...config,\n        method: \"get\",\n        url: `/resources/${encodeURIComponent(id)}/file?variant=playback&proxy=1`,\n        responseType: \"blob\",\n        timeout: 0,\n    }",
       "file": "src/services/api/resources.ts",
@@ -1557,39 +1551,9 @@
     },
     {
       "method": "GET",
-      "endpoint": "/canvas-host/reference-storage",
-      "file": "src/services/canvas-host.ts",
-      "line": 43
-    },
-    {
-      "method": "PUT",
-      "endpoint": "/canvas-host/reference-storage",
-      "file": "src/services/canvas-host.ts",
-      "line": 44
-    },
-    {
-      "method": "POST",
-      "endpoint": "/canvas-host/reference-storage/test",
-      "file": "src/services/canvas-host.ts",
-      "line": 45
-    },
-    {
-      "method": "POST",
-      "endpoint": "/canvas-host/reference-uploads",
-      "file": "src/services/canvas-host.ts",
-      "line": 46
-    },
-    {
-      "method": "GET",
-      "endpoint": "/canvas-host/reference-uploads/progress",
-      "file": "src/services/canvas-host.ts",
-      "line": 47
-    },
-    {
-      "method": "GET",
       "endpoint": "/canvas-host/depth/status",
       "file": "src/services/canvas-host.ts",
-      "line": 48
+      "line": 18
     },
     {
       "method": "FETCH",

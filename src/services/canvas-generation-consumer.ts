@@ -1,4 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
+import { applyMaterializedGenerationTaskResultToNodes } from "@/lib/canvas/canvas-generation-task-sync";
+import { mergeCanvasRefreshPatch } from "@/lib/canvas/canvas-patch-merge";
+import { getActiveUserScope } from "@/lib/user-scope";
 import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
 import { bindBrowserGenerationResult } from "@/services/browser-generation-result";
 import { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "./canvas-generation-errors";
@@ -11,7 +14,8 @@ import { CanvasBackendSubmitPausedError, isCanvasRevisionConflict } from "@/serv
 import { generationEffectApplied } from "@/services/generation-consumer-dedupe";
 import { attachNodeEffectKey } from "@/services/generation-task-materializer";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
-import { hydrateBackendGeneratedOutputs, type ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { hydrateBackendGeneratedOutputs, materializeStorageProviderGenerationOutput, type ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { getActiveStorageProvider } from "@/services/storage-provider";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { publishGenerationDeliveryProgress } from "@/stores/use-generation-delivery-progress";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
@@ -219,6 +223,8 @@ export async function bindBackendCanvasGenerationResult(input: {
 }) {
     if (input.task.status !== "succeeded") throw new Error("只有成功的任务才能绑定到画布");
     if (isBrowserGenerationTask(input.task.id)) return bindBrowserGenerationResult(input);
+    const scope = getActiveUserScope();
+    const storageProvider = isMediaGenerationTask(input.task) ? getActiveStorageProvider() : null;
     const runtime = input.runtime ?? {};
     const capturedCanvasId = input.canvasId;
     const outputIndex = input.outputIndex ?? 0;
@@ -260,6 +266,43 @@ export async function bindBackendCanvasGenerationResult(input: {
         task = await waitForMaterialization(task);
     }
     input.onPhaseChange?.("saving");
+
+    if (isMediaGenerationTask(task) && getActiveStorageProvider() !== storageProvider) throw new Error("存储提供者已更改，请继续取回原任务");
+    if (storageProvider) {
+        return navigator.locks.request(`browser-result:${task.id}:${outputIndex}`, { signal: input.signal }, async () => {
+            const assertCurrent = () => {
+                assertNodeOwnership();
+                if (input.signal?.aborted || getActiveUserScope() !== scope || !input.isCurrent()) throw new DOMException("画布操作已结束", "AbortError");
+                if (getActiveStorageProvider() !== storageProvider) throw new Error("存储提供者已更改，请继续取回原任务");
+            };
+            assertCurrent();
+            const effectKey = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
+            const current = () => useCanvasStore.getState().openProject(capturedCanvasId);
+            const initial = current();
+            if (!initial) return;
+            const node = initial.nodes.find((item) => item.id === input.nodeId);
+            if (!node) return;
+            if (generationEffectApplied(node.metadata || {}, effectKey)) {
+                await persistDocument(capturedCanvasId, { nodes: initial.nodes });
+                return;
+            }
+            const output = await materializeStorageProviderGenerationOutput(task, outputIndex, storageProvider, input.signal);
+            assertCurrent();
+            const project = current();
+            if (!project) return;
+            const applied = await applyMaterializedGenerationTaskResultToNodes(project.nodes, task, output, effectKey, input.nodeId);
+            assertCurrent();
+            const latest = current();
+            if (!applied.updated || !latest) return;
+            const nodes = latest.nodes === project.nodes ? applied.nodes : mergeCanvasRefreshPatch(project, { ...project, nodes: applied.nodes }, latest.nodes, latest.connections).nodes;
+            await persistDocument(capturedCanvasId, { nodes });
+            const committed = current();
+            if (input.isCurrent() && getActiveUserScope() === scope && committed) {
+                input.nodesRef.current = committed.nodes;
+                input.setNodes(committed.nodes);
+            }
+        });
+    }
 
     await hydrateOutputs(task, input.signal, {
         writeAsset: (asset) => {

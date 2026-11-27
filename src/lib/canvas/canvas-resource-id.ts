@@ -1,5 +1,6 @@
 import type { Asset } from "@/stores/use-asset-store";
 import type { CanvasNodeData } from "@/types/canvas";
+import { isStorageProviderKey } from "@/services/storage-provider";
 
 const RESOURCE_FILE_PATHNAME_PATTERN = /^\/(?:api\/(?:v1\/)?)?resources\/([^/]+)\/file$/;
 const RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
@@ -41,6 +42,7 @@ function extractSingleOwnedResourceId(raw?: string): string {
 }
 
 export function extractOwnedResourceId(storageKey?: string, url?: string): string {
+    if (isStorageProviderKey(storageKey)) return "";
     return extractSingleOwnedResourceId(storageKey) || extractSingleOwnedResourceId(url);
 }
 

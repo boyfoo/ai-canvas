@@ -87,24 +87,29 @@ export function formatVideoResolutionLabel(value: string | number | undefined) {
     return normalized.replace(/^(\d+)p/i, "$1P");
 }
 
-export function videoDimensionsForRatioAndResolution(ratio: string | undefined, resolution: string | number | undefined) {
-    const ratioMatch = String(ratio || "")
+export function videoAspectDimensions(value: string | undefined) {
+    const match = String(value || "")
         .trim()
         .toLowerCase()
         .replace("×", "x")
         .match(/^(\d+(?:\.\d+)?)(?::|x)(\d+(?:\.\d+)?)$/);
-    if (!ratioMatch) return undefined;
+    if (!match) return undefined;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined;
+    return { width, height };
+}
 
-    const ratioWidth = Number(ratioMatch[1]);
-    const ratioHeight = Number(ratioMatch[2]);
-    if (!Number.isFinite(ratioWidth) || !Number.isFinite(ratioHeight) || ratioWidth <= 0 || ratioHeight <= 0) return undefined;
+export function videoDimensionsForRatioAndResolution(ratio: string | undefined, resolution: string | number | undefined) {
+    const dimensions = videoAspectDimensions(ratio);
+    if (!dimensions) return undefined;
 
     const normalizedResolution = normalizeVideoResolution(resolution);
     const resolutionMatch = normalizedResolution.match(/^(\d+)(?:p)?/i);
     const shortEdge = Number(resolutionMatch?.[1]);
     if (!Number.isFinite(shortEdge) || shortEdge <= 0) return undefined;
 
-    const aspect = ratioWidth / ratioHeight;
+    const aspect = dimensions.width / dimensions.height;
     if (aspect >= 1) return { width: evenDimension(shortEdge * aspect), height: shortEdge };
     return { width: shortEdge, height: evenDimension(shortEdge / aspect) };
 }

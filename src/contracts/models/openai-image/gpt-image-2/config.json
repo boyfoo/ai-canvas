@@ -1,0 +1,13 @@
+{
+  "model": "gpt-image-2",
+  "quality": {
+    "supported": true,
+    "values": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "default": "low"
+  },
+  "quality_when_omitted": "low"
+}

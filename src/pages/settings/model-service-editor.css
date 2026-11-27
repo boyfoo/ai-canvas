@@ -82,12 +82,6 @@
     font-size: 14px;
     font-weight: 600;
 }
-.model-service-catalog-header p {
-    margin: 4px 0 0;
-    font-size: 12px;
-    line-height: 1.6;
-    color: var(--muted-foreground);
-}
 .model-service-catalog {
     max-height: 260px;
     overflow: auto;
@@ -121,6 +115,7 @@
 }
 .model-connection-model {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     border: 1px solid var(--workspace-border);
@@ -128,12 +123,8 @@
     padding: 10px 12px;
     transition: background-color var(--product-state) var(--product-ease);
 }
-.model-connection-model:not(.is-selected):hover:has(> button:not(:disabled)) {
+.model-connection-model:hover:has(> button:not(:disabled)) {
     background: var(--surface-hover);
-}
-.model-connection-model.is-selected {
-    background: var(--surface-active);
-    border-color: var(--workspace-border-strong);
 }
 /* 模型行只反馈底色，覆盖共享按钮和点击动画的位移、缩放。 */
 .model-service-editor .model-connection-model > button,
@@ -145,10 +136,6 @@
 .model-service-editor .model-connection-model > button:not(:disabled):is(:hover, :active) {
     background: transparent !important;
     box-shadow: none !important;
-}
-.model-connection-model-trigger:focus-visible {
-    outline: 2px solid var(--product-focus-ring);
-    outline-offset: 2px;
 }
 .model-service-editor .model-connection-model-remove:not(:disabled):hover {
     color: var(--destructive) !important;

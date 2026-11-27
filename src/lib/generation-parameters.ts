@@ -199,7 +199,7 @@ export function patchProviderParameter(channel: ModelChannel, profile: ModelProf
     return applicableProviderParameters(channel, profile, next, input);
 }
 
-export function applicableProviderParameters(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown>, input: GenerationParameterInput = {}) {
+function applicableProviderParameters(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown>, input: GenerationParameterInput = {}) {
     const fields = providerGenerationFields(channel, profile, values, input);
     return Object.fromEntries(fields.filter((field) => !field.hidden && values[field.key] !== undefined).map((field) => [field.key, values[field.key]]));
 }
@@ -257,7 +257,7 @@ export function videoGenerationSettings(config: AiConfig, input: GenerationParam
 
 export function modelParameterError(channel: ModelChannel, profile: ModelProfile): string {
     const preset = providerPresetModelProfile(channel, profile.model);
-    if (preset && profile.provider_model_family !== preset.provider_model_family) return "预置型号与模型系列不一致，请在接入设置中恢复预置接入";
+    if (preset && profile.provider_model_family !== preset.provider_model_family) return "预置型号与模型系列不一致";
     const contract = providerGenerationDefinition(modelProviderDefinition(channel).id);
     const effectiveProfile = contract?.capabilities ? { ...profile, capabilityConfig: modelCapabilityConfigFor({ channels: [channel] }, profile.model) } : profile;
     const error = parameterValidationError(constrainedGenerationFields(channel, effectiveProfile, profile.defaultOptions), profile.generationDefaults || {}, true);

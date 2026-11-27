@@ -1,26 +1,6 @@
 import { configureApiRuntime, http } from "@/services/api/request";
 import { canvasHostConfig } from "@/lib/canvas-host-config";
 
-export type ReferenceStorageConfig = {
-    enabled: boolean;
-    endpoint: string;
-    bucket: string;
-    region: string;
-    accessKeyId: string;
-    publicBaseURL: string;
-    hasSecret: boolean;
-};
-
-export type ReferenceUploadProgress = {
-    label: string;
-    phase: "preparing" | "transferring" | "processing";
-    loadedBytes: number;
-    totalBytes: number;
-    bytesPerSecond: number;
-    startedAt: number;
-    updatedAt: number;
-};
-
 export type DepthServiceState = {
     status: "ready" | "unavailable";
     engine?: string;
@@ -31,20 +11,10 @@ type RequestOptions = { signal?: AbortSignal };
 
 /** Capabilities that previously crossed the Wails bridge. All writes stay on the service. */
 export interface CanvasHostServices {
-    getReferenceStorage(options?: RequestOptions): Promise<ReferenceStorageConfig>;
-    saveReferenceStorage(config: ReferenceStorageConfig & { secretAccessKey: string }, options?: RequestOptions): Promise<ReferenceStorageConfig>;
-    testReferenceStorage(options?: RequestOptions): Promise<void>;
-    uploadReferenceMedia(ids: string[], options?: RequestOptions): Promise<Record<string, string>>;
-    getReferenceUploadProgress?(options?: RequestOptions): Promise<ReferenceUploadProgress>;
     getDepthStatus(options?: RequestOptions): Promise<DepthServiceState>;
 }
 
 const httpServices: CanvasHostServices = {
-    getReferenceStorage: (options) => http.get("/canvas-host/reference-storage", options),
-    saveReferenceStorage: (config, options) => http.put("/canvas-host/reference-storage", config, options),
-    testReferenceStorage: (options) => http.post("/canvas-host/reference-storage/test", undefined, { ...options, timeout: 60_000 }),
-    uploadReferenceMedia: (ids, options) => http.post("/canvas-host/reference-uploads", { resourceIds: ids }, { ...options, timeout: 0 }),
-    getReferenceUploadProgress: (options) => http.get("/canvas-host/reference-uploads/progress", options),
     getDepthStatus: (options) => http.get("/canvas-host/depth/status", options),
 };
 

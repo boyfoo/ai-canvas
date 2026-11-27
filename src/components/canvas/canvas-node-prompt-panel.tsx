@@ -1,4 +1,4 @@
-import { resolveVideoOperation, videoOperationMetadata, providerVideoOperations } from "@/lib/generation-operations";
+import { configuredVideoModes, resolveVideoOperation, videoOperationMetadata, providerVideoOperations } from "@/lib/generation-operations";
 import { Button, InputNumber, Modal, Popover } from "antd";
 import { Tooltip } from "@/components/ui/base/tooltip";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
@@ -138,8 +138,10 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
     const videoFrameOptions = resolvedMentionReferences.filter((item) => item.active && item.kind === "image").map((item) => ({ nodeId: item.nodeId, label: item.label, title: item.title, previewUrl: item.previewUrl }));
     const h3Model = isH3Model(config.model);
     const videoOperation = resolveVideoOperation(requirements.input || { textCount: 0, imageCount: 0, videoCount: 0, audioCount: 0, characterCount: 0 }, node.metadata?.videoEditOperation, config);
-    const providerMode = mode === "video" ? providerVideoOperations(config, requirements.input)?.find(item => item.value === videoOperation) : undefined;
-    const hasVideoModeSelector = mode === "video" && availableModels.length > 0 && Boolean(providerVideoOperations(config)?.length);
+    const providerModes = mode === "video" ? providerVideoOperations(config, requirements.input) : undefined;
+    const providerMode = providerModes?.find(item => item.value === videoOperation);
+    const configuredModes = mode === "video" && !providerModes ? configuredVideoModes(config) : [];
+    const hasVideoModeSelector = availableModels.length > 0 && Boolean((providerModes ?? configuredModes).length);
     const videoReferenceInputs = activeReferences.flatMap((reference) => reference.kind === "skill" ? [] : [{ nodeId: reference.nodeId, type: reference.kind, title: reference.title }]);
     // 参考素材已在节点素材栏展示；这里只保留需要手动指定角色的首尾帧，避免再多一处素材汇总。
     const showVideoFrameSlots = !simpleMode && providerMode?.referenceMode === "frames" && Boolean(onSetVideoFrame);
@@ -163,7 +165,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                 metadata={node.metadata}
                 frameOptions={videoFrameOptions}
                 endFrameSupported={providerMode ? providerMode.frameCount === 2 : !isH3Style(config.model)}
-                referenceLabel={providerMode?.referenceMode === "all" ? providerMode.label : h3Model ? "参考生成" : undefined}
+                referenceLabel={providerMode?.referenceMode === "all" ? providerMode.label : h3Model ? configuredModes.find(({ value }) => value === "reference_to_video")?.label : undefined}
                 referenceMode={providerMode ? providerMode.referenceMode === "frames" ? "frames" : "all" : modelOptionName(config.model) === "minimax-h3" && h3VideoOperation(config.model, requirements.input!, node.metadata?.videoEditOperation) === "reference_to_video" ? "all" : "frames"}
                 referenceSummary={requirements.input}
                 onMetadataChange={(patch) => onConfigChange(node.id, patch)}
@@ -427,7 +429,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                         config={config}
                         input={requirements.input || { textCount: 0, imageCount: 0, videoCount: 0, audioCount: 0, characterCount: 0 }}
                         value={node.metadata?.videoEditOperation}
-                        onChange={operation => onConfigChange(node.id, videoOperationMetadata(config, operation, videoFrameOptions.map((image) => image.nodeId)))}
+                        onChange={providerModes ? operation => onConfigChange(node.id, videoOperationMetadata(config, operation, videoFrameOptions.map((image) => image.nodeId))) : undefined}
                     /> : null}
                 </div>
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">

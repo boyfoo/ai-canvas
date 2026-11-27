@@ -1,0 +1,69 @@
+{
+  "model": "minimax-h3-max",
+  "kind": "video",
+  "allowSuffix": false,
+  "protocol": "newapi-channel-2",
+  "inlineMedia": true,
+  "maxReferences": {
+    "image": 9,
+    "video": 3,
+    "audio": 3
+  },
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "只输入文字描述即可生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "使用一张首帧图或一对首尾帧，可搭配一段配音。"
+    },
+    {
+      "value": "audio_to_video",
+      "label": "音频生视频",
+      "help": "使用一段音频作为配音，生成视频至少 2 秒。"
+    },
+    {
+      "value": "reference_to_video",
+      "label": "全模态参考",
+      "help": "可参考图片、视频或音频，素材总数最多 12 个。"
+    }
+  ],
+  "h3": {
+    "duration": {
+      "min": 0.92,
+      "max": 15,
+      "step": 0.01,
+      "default": 5
+    },
+    "prompt_expansion_mode": {
+      "default": "balanced",
+      "options": [
+        {
+          "value": "balanced",
+          "label": "均衡"
+        },
+        {
+          "value": "quality",
+          "label": "高质量"
+        },
+        {
+          "value": "disabled",
+          "label": "关闭"
+        }
+      ]
+    },
+    "prompt_max_chars": 7000,
+    "reference_order": true,
+    "reference_frames": true,
+    "middle_frame_resolutions": [
+      "480p",
+      "768p"
+    ]
+  },
+  "video": {
+    "settingsHelp": "全模态参考可组合关键帧。添加中间帧时，需同时指定首帧、尾帧和片内时间，并选择 480P 或 768P。"
+  }
+}

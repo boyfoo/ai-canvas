@@ -1,6 +1,6 @@
 # 后端与宿主合同
 
-本工程只包含前端。基础画布默认在浏览器中独立运行，画布、素材和模型配置保存在本地，无需实现本文接口。模型目录和底层模型传输直接请求服务商，不使用工作区后端中转。
+本工程只包含前端。基础画布默认在浏览器中独立运行，画布、素材和模型配置保存在本地。启用工作区存储提供者后，浏览器直接写入配置的对象存储。模型目录和底层模型传输直接请求服务商。
 
 本文记录保留的可选工具与尚未改造的业务服务接口。原生桥接已经移除，这些服务功能通过 HTTP 或宿主注入的异步方法接入。原生成任务队列和助手执行尚未全部改为浏览器直连；不要将测试接口数据用于生产执行。
 
@@ -23,24 +23,15 @@
 
 `api-call-inventory.json` 列出当前源码中的 HTTP、fetch 与 EventSource 调用位置。它是静态阅读地图，含动态表达式和非业务 fetch，不能代替完整服务端规范。`upstream-openapi.yaml` 是固定提交的上游参考快照；以实际客户端与服务端实现对照接入。
 
-## 本次新增的宿主适配合同
+## 深度服务适配合同
 
 下列 URL 都相对 `apiBaseURL`。原 Go 服务的桌面方法没有自动变成 HTTP 接口，后端需要实现这些合同，或者由宿主注入等效方法。
 
 | HTTP | URL | 前端宿主方法 | 响应 data |
 | --- | --- | --- | --- |
-| GET | `/canvas-host/reference-storage` | `getReferenceStorage` | `ReferenceStorageConfig` |
-| PUT | `/canvas-host/reference-storage` | `saveReferenceStorage` | 保存后的脱敏配置 |
-| POST | `/canvas-host/reference-storage/test` | `testReferenceStorage` | 测试成功后返回空数据 |
-| POST | `/canvas-host/reference-uploads` | `uploadReferenceMedia` | `{ [resourceId]: httpsURL }` |
-| GET | `/canvas-host/reference-uploads/progress` | `getReferenceUploadProgress` | 上传阶段与字节进度；注入宿主时可省略此方法 |
 | GET | `/canvas-host/depth/status` | `getDepthStatus` | `{ status: "ready" 或 "unavailable", engine?, detail? }` |
 
-PUT 请求体是配置加 `secretAccessKey`，响应只返回 `hasSecret`，不返回密钥。上传请求体为 `{ resourceIds: string[] }`，资源必须属于当前工作区；服务负责确认公网链接可用。前端保留去重、串行队列、进度和 AbortSignal，禁止将不安全链接当作有效结果。
-
 深度状态只有真实就绪时才允许提交。浏览器不负责下载模型、安装 Python 或管理服务器磁盘目录。深度任务本身仍走已有生成／处理客户端，`ready` 只代表预检通过。
-
-对象存储上传可以很长，默认 HTTP 适配没有总时长限制，仍接受取消信号。服务端也应响应取消并清理未完成工作。进度接口以单工作区当前上传为范围；多客户端并发部署应注入带操作 ID 的宿主适配，保证进度对应实际任务。
 
 ## 宿主注入
 
@@ -55,7 +46,7 @@ window.__CANVAS_CONFIG__ = {
 };
 
 const services: Partial<CanvasHostServices> = {
-    // 在这里实现自己已有的参考存储、上传和深度状态接口。
+    // 在这里实现 getDepthStatus。
     // 每个方法必须返回真实结果并传递 options.signal，不要返回固定成功。
 };
 window.__CANVAS_SERVICES__ = services;
@@ -66,7 +57,8 @@ await import("./src/main");
 
 ## 存储与部署
 
-- 默认 `resourceStorage: "browser"`：媒体在 IndexedDB，基础画布无需服务端。工具服务不能直接读取浏览器 Blob，需要服务处理的输入仍必须上传成资源。
+- 在「设置 → 存储设置」启用存储提供者后，新增素材文件统一写入提供者。仍需资源 ID 的可选宿主工具使用既有 `/resources/import` 按提供者 URL 登记输入，画布素材继续引用对象存储。
+- 默认 `resourceStorage: "browser"`：媒体在 IndexedDB，基础画布无需服务端。工具服务不能直接读取浏览器 Blob，需要服务处理的输入需登记为资源。
 - 可选 `service`：媒体由资源 API 持久化，服务端生成和助手能够引用资源 ID；IndexedDB 用于缓存和草稿。
 - “本地工作区”继续使用上游单工作区合同，不是按协议或地址猜测桌面模式。
 - 推荐同源 API。跨域服务必须正确配置 Cookie、CORS、媒体和 SSE；前端不会把 API Token 拼入 URL。

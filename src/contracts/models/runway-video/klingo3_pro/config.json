@@ -1,0 +1,16 @@
+{
+  "model": "klingo3_pro",
+  "prompt_max_chars": 2500,
+  "operations": [
+    {
+      "value": "text_to_video",
+      "label": "文生视频",
+      "help": "根据提示词生成视频。"
+    },
+    {
+      "value": "image_to_video",
+      "label": "图生视频",
+      "help": "结合参考图片与提示词生成视频。"
+    }
+  ]
+}

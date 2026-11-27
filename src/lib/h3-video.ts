@@ -1,3 +1,5 @@
+import { beefAPIVideoContract } from "./beefapi-video-contracts";
+
 export type H3VideoOptions = {
     seed?: number;
     prompt_expansion_mode?: "disabled" | "fast" | "balanced" | "quality";
@@ -6,16 +8,28 @@ export type H3VideoOptions = {
     damage_level?: "light" | "medium" | "heavy";
 };
 
-export const H3_STYLES = {
-    "minimax-h3-max-style-hand-drawn": "手绘",
-    "minimax-h3-max-style-16bit-pixel": "16 位像素",
-    "minimax-h3-max-style-low-poly": "低多边形",
-    "minimax-h3-max-style-retro-toon-70s": "70 年代动画",
-    "minimax-h3-max-style-vhs": "VHS",
-} as const;
+type H3Selection<T> = { default: T; options: Array<{ value: T; label: string }> };
+
+export type H3ModelConfig = {
+    duration: { min: number; max: number; step: number; default: number };
+    style?: string;
+    prompt_expansion_mode?: H3Selection<NonNullable<H3VideoOptions["prompt_expansion_mode"]>>;
+    damage_level?: H3Selection<NonNullable<H3VideoOptions["damage_level"]>>;
+    prefer_reference_images?: boolean;
+    reference_order?: boolean;
+    reference_frames?: boolean;
+    middle_frame_resolutions?: string[];
+    prompt_max_chars?: number;
+};
+
+export function h3ModelConfig(model: string): H3ModelConfig | undefined {
+    const name = model.split("::").at(-1) || "";
+    const contract = beefAPIVideoContract(name);
+    return contract?.model === name ? contract.h3 : undefined;
+}
 
 export function isH3Style(model: string): boolean {
-    return Object.hasOwn(H3_STYLES, model.split("::").at(-1) || "");
+    return Boolean(h3ModelConfig(model)?.style);
 }
 
 export function h3VideoOperation(model: string, input: { imageCount: number; characterCount?: number; videoCount: number; audioCount: number }, stored?: string) {
@@ -28,30 +42,36 @@ export function h3VideoOperation(model: string, input: { imageCount: number; cha
 }
 
 export function isH3Model(model: string): boolean {
-    return isH3Style(model) || ["minimax-h3", "minimax-h3-max", "minimax-h3-max-turbo"].includes(model.split("::").at(-1) || "");
+    return Boolean(h3ModelConfig(model));
 }
 
 export function h3GenerationControls(model: string, options?: H3VideoOptions): H3VideoOptions {
-    if (isH3Style(model)) {
+    const config = h3ModelConfig(model);
+    if (!config) throw new Error("未找到当前 H3 模型的参数配置");
+    if (config.style) {
         if (options?.seed !== undefined && !Number.isSafeInteger(options.seed)) throw new Error("随机种子须为整数");
-        const vhs = model.split("::").at(-1) === "minimax-h3-max-style-vhs";
-        if (options?.damage_level && (!vhs || !["light", "medium", "heavy"].includes(options.damage_level))) throw new Error("所选风格不支持该磁带磨损设置");
-        return { ...(options?.seed !== undefined ? { seed: options.seed } : {}), ...(vhs ? { damage_level: options?.damage_level || "medium" } : {}) };
+        const damage = config.damage_level;
+        if (options?.damage_level && !damage?.options.some((option) => option.value === options.damage_level)) throw new Error("所选风格不支持该磁带磨损设置");
+        return { ...(options?.seed !== undefined ? { seed: options.seed } : {}), ...(damage ? { damage_level: options?.damage_level || damage.default } : {}) };
     }
-    const value = { prompt_expansion_mode: "balanced" as const, ...options, enable_safety_checker: true, sync_mode: false };
+    const expansion = config.prompt_expansion_mode;
+    const value = { prompt_expansion_mode: expansion?.default, ...options, enable_safety_checker: true, sync_mode: false };
     if (value.seed !== undefined && !Number.isSafeInteger(value.seed)) throw new Error("随机种子须为整数");
-    if (value.prompt_expansion_mode === "fast" && model.split("::").at(-1) !== "minimax-h3") throw new Error("当前模型不支持快速提示词增强，请选择均衡或高质量");
-    if (!value.prompt_expansion_mode || !["disabled", "fast", "balanced", "quality"].includes(value.prompt_expansion_mode)) throw new Error("提示词增强设置无效");
+    if (value.prompt_expansion_mode === "fast" && !expansion?.options.some((option) => option.value === "fast")) throw new Error("当前模型不支持快速提示词增强，请选择均衡或高质量");
+    if (expansion && !expansion.options.some((option) => option.value === value.prompt_expansion_mode)) throw new Error("提示词增强设置无效");
     for (const key of ["enable_safety_checker", "sync_mode"] as const) if (value[key] !== undefined && typeof value[key] !== "boolean") throw new Error("H3 开关设置无效");
     delete value.damage_level;
     return value;
 }
 
 export function h3Duration(model: string, value: string): string {
-    const name = model.split("::").at(-1);
-    const seconds = value.trim() === "" ? 5 : Number(value);
-    const base = name === "minimax-h3" || isH3Style(model);
-    if (!Number.isFinite(seconds) || seconds < (base ? 5 : 0.92) || seconds > 15 || (base && !Number.isInteger(seconds))) throw new Error(base ? "H3 时长须为 5–15 秒整数" : "H3 Max / Turbo 时长须在 0.92–15 秒之间");
+    const duration = h3ModelConfig(model)?.duration;
+    if (!duration) throw new Error("未找到当前 H3 模型的时长配置");
+    const seconds = value.trim() === "" ? duration.default : Number(value);
+    const integer = duration.step === 1;
+    if (!Number.isFinite(seconds) || seconds < duration.min || seconds > duration.max || (integer && !Number.isInteger(seconds))) {
+        throw new Error(integer ? `H3 时长须为 ${duration.min}–${duration.max} 秒整数` : `H3 Max / Turbo 时长须在 ${duration.min}–${duration.max} 秒之间`);
+    }
     return String(seconds);
 }
 
@@ -71,26 +91,25 @@ export function h3ResolvedReferenceOrder(order: string[] | undefined, media: Arr
 type H3FrameOptions = { videoEditOperation?: string; videoStartFrameNodeId?: string; videoEndFrameNodeId?: string; videoMiddleFrameNodeId?: string; videoMiddleFrameTime?: number; videoReferenceOrder?: string[] };
 
 export function h3ReferenceMode(model: string, input: { imageCount: number; videoCount: number; audioCount: number }, options: H3FrameOptions = {}): boolean {
-    const base = model.split("::").at(-1) === "minimax-h3";
+    const config = h3ModelConfig(model);
     const hasFrame = Boolean(options.videoStartFrameNodeId || options.videoEndFrameNodeId || options.videoMiddleFrameNodeId);
-    return !isH3Style(model) && (options.videoEditOperation === "reference_to_video" || Boolean(options.videoMiddleFrameNodeId) || input.videoCount > 0 || input.audioCount > 1 || (base && input.imageCount > 0 && !hasFrame && options.videoEditOperation !== "image_to_video"));
+    return !config?.style && (options.videoEditOperation === "reference_to_video" || Boolean(options.videoMiddleFrameNodeId) || input.videoCount > 0 || input.audioCount > 1 || Boolean(config?.prefer_reference_images && input.imageCount > 0 && !hasFrame && options.videoEditOperation !== "image_to_video"));
 }
 
-export function h3MediaPayload(model: string, media: H3Media[], options: H3FrameOptions = {}, seconds = 5, resolution = "768p") {
-    const name = model.split("::").at(-1),
-        base = name === "minimax-h3",
-        max = name === "minimax-h3-max",
-        style = isH3Style(model);
+export function h3MediaPayload(model: string, media: H3Media[], options: H3FrameOptions = {}, seconds?: number, resolution = "768p") {
+    const config = h3ModelConfig(model);
+    if (!config) throw new Error("未找到当前 H3 模型的素材配置");
+    const duration = seconds ?? config.duration.default;
     const selected = [options.videoStartFrameNodeId, options.videoEndFrameNodeId, options.videoMiddleFrameNodeId].filter(Boolean);
     const images = media.filter((m) => m.type === "image"),
         videos = media.filter((m) => m.type === "video"),
         audios = media.filter((m) => m.type === "audio");
     const referenceMode = h3ReferenceMode(model, { imageCount: images.length, videoCount: videos.length, audioCount: audios.length }, options);
-    if (referenceMode && selected.length && !max) throw new Error("当前 H3 参考模式不能同时指定关键帧");
+    if (referenceMode && selected.length && !config.reference_frames) throw new Error("当前 H3 参考模式不能同时指定关键帧");
     if (options.videoMiddleFrameNodeId || options.videoMiddleFrameTime !== undefined) {
         const time = options.videoMiddleFrameTime,
             frame = Math.round((time ?? NaN) * 24);
-        if (!max || !options.videoStartFrameNodeId || !options.videoEndFrameNodeId || !options.videoMiddleFrameNodeId || !Number.isFinite(time) || frame <= 0 || frame >= Math.round(seconds * 24) - 1 || !["480p", "768p"].includes(resolution.toLowerCase()))
+        if (!options.videoStartFrameNodeId || !options.videoEndFrameNodeId || !options.videoMiddleFrameNodeId || !Number.isFinite(time) || frame <= 0 || frame >= Math.round(duration * 24) - 1 || !config.middle_frame_resolutions?.includes(resolution.toLowerCase()))
             throw new Error("中间帧须同时指定首尾帧和片内时间，并使用 H3 Max 的 480P 或 768P");
     }
     const payload: Record<string, unknown> = {};
@@ -103,7 +122,7 @@ export function h3MediaPayload(model: string, media: H3Media[], options: H3Frame
         payload[keys[index]!] = image.url;
     });
     if (options.videoMiddleFrameNodeId) payload.middle_frame_time = options.videoMiddleFrameTime;
-    if (style) {
+    if (config.style) {
         if (images.length > 1 || videos.length || audios.length || options.videoEndFrameNodeId || options.videoMiddleFrameNodeId) throw new Error("H3 Styles 支持一张首帧图片");
         if (images[0]) payload.image_url = images[0].url;
         return { payload, referenceMode: false, frameMode: images.length > 0 };
@@ -112,7 +131,7 @@ export function h3MediaPayload(model: string, media: H3Media[], options: H3Frame
         const refs = media.filter((m) => !selected.includes(m.id));
         if ((!refs.length && !selected.length) || refs.length > 12 || refs.filter((m) => m.type === "image").length > 9 || videos.length > 3 || audios.length > 3) throw new Error("H3 最多支持 9 张参考图、3 段视频、3 段音频，参考素材合计不超过 12 个");
         payload.operation = "reference_to_video";
-        if (!base && options.videoReferenceOrder) {
+        if (config.reference_order && options.videoReferenceOrder) {
             const ids = options.videoReferenceOrder.filter((id) => !selected.includes(id));
             if (ids.length !== refs.length || new Set(ids).size !== ids.length || refs.some((m) => !ids.includes(m.id))) throw new Error("参考素材顺序与当前连接不一致，请重新排序");
             payload.reference_conditions = ids.map((id) => {
@@ -129,7 +148,7 @@ export function h3MediaPayload(model: string, media: H3Media[], options: H3Frame
         if (selected.length && images.some((m) => !selected.includes(m.id))) throw new Error("首尾帧模式中的图片须指定角色");
         if (!selected.length) images.forEach((m, index) => (payload[index ? "last_frame_url" : "first_frame_url"] = m.url));
         if (audios[0]) {
-            if (seconds < 2) throw new Error("使用配音时视频须至少 2 秒");
+            if (duration < 2) throw new Error("使用配音时视频须至少 2 秒");
             payload.target_audio_url = audios[0].url;
         }
     }

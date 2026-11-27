@@ -5,10 +5,9 @@ import { ChevronDown, Dice5, Image as ImageIcon, LoaderCircle, MessageSquare, Mu
 
 import { Switch } from "@/components/ui/base/switch";
 import { videoSupportsTaskTypeConstraints } from "@/lib/model-capabilities";
-import { isH3Model, h3VideoOperation } from "@/lib/h3-video";
+import { isH3Model } from "@/lib/h3-video";
 import { CanvasH3Controls, CanvasH3UnsupportedFrames } from "./canvas-h3-controls";
-import { resolveVideoOperation } from "@/lib/generation-operations";
-import { providerVideoOperations, videoOperationMetadata } from "@/lib/generation-operations";
+import { configuredVideoModes, providerVideoOperations, videoOperationMetadata } from "@/lib/generation-operations";
 import { CanvasVideoOperationSelect } from "./canvas-video-operation-select";
 
 import {
@@ -65,19 +64,6 @@ type WorkflowSelectOption = {
     title?: string;
     options?: WorkflowSelectOption[];
 };
-
-const videoOperationOptions: Array<{ label: string; value: CanvasVideoEditOperation }> = [
-    { label: "文生视频", value: "text_to_video" },
-    { label: "图生视频", value: "image_to_video" },
-    { label: "全模态参考", value: "reference_to_video" },
-    { label: "视频续写", value: "extend" },
-    { label: "局部修改", value: "inpaint" },
-    { label: "元素替换", value: "replace_element" },
-    { label: "运镜调整", value: "camera_motion" },
-    { label: "风格迁移", value: "style_transfer" },
-    { label: "音频生视频", value: "audio_to_video" },
-    { label: "版本对比", value: "compare_versions" },
-];
 
 function capabilityLabel(capability: RunningHubCapability) {
     return capability === "video" ? "视频" : capability === "audio" ? "音频" : "图片";
@@ -178,6 +164,13 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                         : undefined
             : undefined);
     const canGenerate = (hasComposerContent || (mode === "audio" ? inputSummary.textCount > 0 : hasAnyInput)) && !capabilityError;
+    const usesVideoModel = mode === "video" && !simpleMode && workflowProvider === "model";
+    const providerModes = usesVideoModel ? providerVideoOperations(config, inputSummary) : undefined;
+    const hasVideoModes = usesVideoModel && Boolean((providerModes ?? configuredVideoModes(config)).length);
+    const canSelectVideoMode = hasVideoModes && (Boolean(providerModes) || isH3Model(config.model) || videoSupportsTaskTypeConstraints(modelCapabilityConfigFor(config, config.model).video));
+    const selectVideoMode = canSelectVideoMode ? (value: string) => {
+        onConfigChange(node.id, providerModes ? videoOperationMetadata(config, value) : { videoEditOperation: value as CanvasVideoEditOperation });
+    } : undefined;
 
     return (
         <div className="canvas-config-node-panel thin-scrollbar flex h-full w-full cursor-move flex-col gap-3.5 overflow-y-auto px-4 pb-4 pt-8 text-sm" style={{ color: theme.node.text }} onWheel={(event) => event.stopPropagation()}>
@@ -257,44 +250,15 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
 
             {mode === "video" && !simpleMode ? (
                 <div className="cursor-default" data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-                    {workflowProvider === "model" && (providerVideoOperations(config)?.length || videoSupportsTaskTypeConstraints(modelCapabilityConfigFor(config, config.model).video) || isH3Model(config.model)) ? (
-                        providerVideoOperations(config)?.length ? <CanvasVideoOperationSelect config={config} input={inputSummary} value={node.metadata?.videoEditOperation} onChange={operation => onConfigChange(node.id, videoOperationMetadata(config, operation))} /> :
-                        <Select
-                            aria-label="视频生成模式"
-                            className="w-full"
-                            value={isH3Model(config.model) ? h3VideoOperation(config.model, inputSummary, node.metadata?.videoEditOperation) : resolveVideoOperation(inputSummary, node.metadata?.videoEditOperation)}
-                            options={videoOperationOptions
-                                .filter(
-                                    (option) =>
-                                        ["text_to_video", "image_to_video", "reference_to_video", "inpaint", "extend", "audio_to_video"].includes(option.value) && modelCapabilityConfigFor(config, config.model).video?.operations.includes(option.value),
-                                )
-                                .map((option) => ({
-                                    ...option,
-                                    label: option.value === "image_to_video" ? "首帧 / 首尾帧" : option.value === "reference_to_video" ? "参考生成" : option.label,
-                                    disabled:
-                                        option.value === "image_to_video"
-                                            ? inputSummary.imageCount + inputSummary.characterCount < 1 ||
-                                              inputSummary.imageCount + inputSummary.characterCount > 2 ||
-                                              inputSummary.videoCount > 0 ||
-                                              (!isH3Model(config.model) && inputSummary.audioCount > 0)
-                                            : ["inpaint", "extend"].includes(option.value)
-                                              ? inputSummary.videoCount < 1
-                                              : option.value === "text_to_video"
-                                                ? inputSummary.imageCount + inputSummary.characterCount + inputSummary.videoCount + inputSummary.audioCount > 0
-                                                : option.value === "audio_to_video"
-                                                  ? inputSummary.audioCount < 1 || inputSummary.imageCount + inputSummary.characterCount + inputSummary.videoCount > 0
-                                                  : inputSummary.imageCount + inputSummary.characterCount + inputSummary.videoCount + inputSummary.audioCount < 1,
-                                }))}
-                            onChange={(value) => onConfigChange(node.id, { videoEditOperation: value as CanvasVideoEditOperation })}
-                        />
+                    {hasVideoModes ? (
+                        <CanvasVideoOperationSelect config={config} input={inputSummary} value={node.metadata?.videoEditOperation} onChange={selectVideoMode} />
                     ) : (
                         <div
                             className="flex h-9 min-w-0 items-center gap-2 rounded-lg border px-2 text-[var(--fs-label)]"
                             style={{ background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.text }}
-                            title="已连接的图片、视频和音频会按当前工作流字段映射自动传入"
+                            title={usesVideoModel ? "已连接的素材会按模型能力传入" : "已连接的图片、视频和音频会按当前工作流字段映射自动传入"}
                         >
                             <ImageIcon className="size-3.5 shrink-0 opacity-75" />
-                            <span className="shrink-0 font-medium">{modelCapabilityConfigFor(config, config.model).video?.operations.includes("reference_to_video") ? "参考生成" : "图片生成"}</span>
                             <span className="min-w-0 truncate opacity-60">已连接媒体自动映射</span>
                         </div>
                     )}
