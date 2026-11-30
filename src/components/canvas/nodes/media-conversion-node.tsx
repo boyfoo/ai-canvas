@@ -48,9 +48,10 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
     const inputKind = input ? getNodeInputKind(input.type) : undefined;
     const storedState = node.metadata?.mediaConversion;
     const state = storedState || createDefaultMediaConversionState();
+    const sourceNodeId = input?.id;
     const currentFingerprint = input ? mediaConversionSourceFingerprint(input) : "";
     const hasMultipleInputs = mediaInputs.length > 1;
-    const isStale = Boolean(state.status === "completed" && (!currentFingerprint || state.sourceFingerprint !== currentFingerprint));
+    const isStale = state.status === "completed" && (!currentFingerprint || state.sourceNodeId !== sourceNodeId || state.sourceFingerprint !== currentFingerprint);
     const status = isStale ? "stale" : state.status;
     const [sourceUrl, setSourceUrl] = useState("");
     const [resultUrl, setResultUrl] = useState("");
@@ -81,10 +82,10 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
     }, [state.resultStorageKey]);
 
     useEffect(() => {
-        if ((!updateNode && !updateMetadata) || !currentFingerprint || state.status !== "completed" || state.sourceFingerprint === currentFingerprint) return;
+        if ((!updateNode && !updateMetadata) || !currentFingerprint || !isStale) return;
         const markStale = (current: MediaConversionNodeState | undefined) => {
             if (!current || current.status !== "completed") return current;
-            if (current.sourceFingerprint === currentFingerprint) return current;
+            if (current.sourceNodeId === sourceNodeId && current.sourceFingerprint === currentFingerprint) return current;
             return { ...current, status: "stale" as const, updatedAt: new Date().toISOString() };
         };
         // 用最新 metadata 判状态，避免异步 stale 写入覆盖正在 processing 的结果。
@@ -99,7 +100,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
         updateMetadata?.(node.id, {
             mediaConversion: { ...state, status: "stale", updatedAt: new Date().toISOString() },
         });
-    }, [currentFingerprint, node.id, state, updateMetadata, updateNode]);
+    }, [currentFingerprint, isStale, node.id, sourceNodeId, state, updateMetadata, updateNode]);
 
     useEffect(() => {
         if (status === "stale") setShowResult(false);

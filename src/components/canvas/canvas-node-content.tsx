@@ -22,8 +22,6 @@ import type { CanvasTheme } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
 import { readMediaElementMetadata, type MediaMetadata } from "@/lib/media-metadata";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { cacheResourceImagePreviewObjectUrl, cacheResourceObjectUrl, getCachedResourceObjectUrl, peekCachedResourceObjectUrl, scheduleResourceBlobCache } from "@/services/resource-blob-cache";
-import { canvasImagePreviewSize } from "@/lib/canvas/canvas-image-preview-blob";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
 import { resolveImageUrl } from "@/services/image-storage";
@@ -42,6 +40,7 @@ import { useCanvasNodeActions } from "./canvas-node-action-context";
 import { CanvasSubtitleOverlay } from "./canvas-subtitle-overlay";
 import { CanvasFileUploadContent } from "./canvas-file-upload-content";
 import { CanvasNodeGenerationProgress } from "./canvas-node-generation-progress";
+import { useCanvasGenerationPreview } from "./canvas-generation-preview-context";
 import { MarkdownNodeContent } from "./nodes/markdown-node";
 import { ChartNodeContent } from "./nodes/chart-node";
 import { CompareNodeContent } from "./nodes/compare-node";
@@ -82,10 +81,25 @@ export type CanvasNodeContentProps = {
     onMediaPlayRequest?: (nodeId: string) => void;
 };
 
+type GenerationMediaPreview = { url: string; onUnavailable: () => void };
+type VideoNodeContentProps = Pick<CanvasNodeContentProps, "node" | "theme" | "mediaActive" | "onMediaPlayRequest"> & { generationPreview?: GenerationMediaPreview };
+
 export function CanvasNodeContent(props: CanvasNodeContentProps) {
     const operation = useOperationProgress(state => canvasNodeOperation(state.entries, props.projectId, props.node.id, props.node.metadata?.taskId));
+    const preview = useCanvasGenerationPreview(props.projectId, props.node);
+    const [unavailablePreviewUrl, setUnavailablePreviewUrl] = useState("");
     if (props.node.type === CanvasNodeType.Upscale) return <UpscaleNodeContent node={props.node} theme={props.theme} />;
     if (props.node.metadata?.fileUpload) return <CanvasFileUploadContent node={props.node} theme={props.theme} reduceMotion={props.reduceMediaEffects} />;
+    if (preview && preview.url !== unavailablePreviewUrl && (props.node.type === CanvasNodeType.Image || props.node.type === CanvasNodeType.Video)) {
+        const generationPreview = { url: preview.url, onUnavailable: () => setUnavailablePreviewUrl(preview.url) };
+        const Renderer = props.node.type === CanvasNodeType.Image ? ImageNodeContent : VideoNodeContent;
+        return <>
+            <Renderer {...props} generationPreview={generationPreview} />
+            {props.onReloadResource && canvasNodeFailureView(props.node).canReload ? (
+                <ReloadNodeResourceButton node={props.node} theme={props.theme} onReloadResource={props.onReloadResource} className="absolute right-2 top-2 z-[var(--node-z-overlay)]" />
+            ) : null}
+        </>;
+    }
     if (operation) return <CanvasNodeGenerationProgress node={props.node} theme={props.theme} operation={operation} onOpenTaskDetails={props.onOpenTaskDetails} onCancelTask={props.onCancelTask} />;
     const hasCustomContent = usesCanvasCustomNodeContent(props.node, props.isEditingContent);
     if (hasCustomContent && props.renderNodeContent) return props.renderNodeContent(props.node);
@@ -228,19 +242,25 @@ function ErrorContent({ node, theme, onRetry, onReloadResource, onOpenTaskDetail
                     retryLabel={upscaleAction ? node.metadata?.taskId ? "取回原结果" : "重试未提交项" : explanation.category === "result_target_unavailable" ? "生成历史" : localDepthAction && node.metadata?.taskStatus === "succeeded" ? "恢复结果" : node.metadata?.isBatchRoot ? "重新生成失败项" : "重新生成"}
                 />
             </div>
-            {canReload ? (
-                <button
-                    type="button"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-xs font-medium transition-colors"
-                    style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
-                    onClick={(event) => { event.stopPropagation(); onReloadResource?.(node); }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                >
-                    <Download className="size-3.5" />
-                    继续取回
-                </button>
-            ) : null}
+            {canReload ? <ReloadNodeResourceButton node={node} theme={theme} onReloadResource={onReloadResource} /> : null}
         </div>
+    );
+}
+
+function ReloadNodeResourceButton({ node, theme, onReloadResource, className = "" }: Pick<CanvasNodeContentProps, "node" | "theme" | "onReloadResource"> & { className?: string }) {
+    return (
+        <button
+            type="button"
+            data-canvas-no-zoom
+            className={`inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-xs font-medium transition-colors ${className}`}
+            style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
+            onClick={(event) => { event.stopPropagation(); onReloadResource?.(node); }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            <Download className="size-3.5" />
+            继续取回
+        </button>
     );
 }
 
@@ -351,8 +371,9 @@ function skillOutputModeLabel(mode?: string) {
     return "文本";
 }
 
-function ImageNodeContent(props: CanvasNodeContentProps) {
-    if (!props.node.metadata?.content && props.isBatchRoot) {
+function ImageNodeContent(props: CanvasNodeContentProps & { generationPreview?: GenerationMediaPreview }) {
+    const hasImage = Boolean(props.generationPreview || props.node.metadata?.content);
+    if (!hasImage && props.isBatchRoot) {
         const content = props.node.metadata?.status === "loading"
             ? <CanvasNodeGenerationProgress node={props.node} theme={props.theme} />
             : props.node.metadata?.status === "error"
@@ -360,8 +381,8 @@ function ImageNodeContent(props: CanvasNodeContentProps) {
                 : <EmptyImageContent {...props} isBatchRoot={false} />;
         return <BatchFrame batchPreviewNodes={props.batchPreviewNodes} batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} theme={props.theme} onToggleBatch={props.onToggleBatch}>{content}</BatchFrame>;
     }
-    if (!props.node.metadata?.content) return <EmptyImageContent {...props} />;
-    return <ImageContent scale={props.scale} batchPreviewNodes={props.batchPreviewNodes} node={props.node} theme={props.theme} isBatchRoot={props.isBatchRoot} batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} onToggleBatch={props.onToggleBatch} />;
+    if (!hasImage) return <EmptyImageContent {...props} />;
+    return <ImageContent {...props} />;
 }
 
 function EmptyImageContent({ node, theme, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: CanvasNodeContentProps) {
@@ -391,13 +412,13 @@ function mergeVideoElementMetadata(current: CanvasNodeData, source: CanvasNodeDa
     return { ...current, metadata: { ...current.metadata, naturalWidth, naturalHeight, durationMs } };
 }
 
-function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest }: CanvasNodeContentProps) {
+function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest, generationPreview }: VideoNodeContentProps) {
     if (node.metadata?.workflowKind === "video_retake") {
-        return <VideoRetakeNodeContent node={node} theme={theme} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} />;
+        return <VideoRetakeNodeContent node={node} theme={theme} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} generationPreview={generationPreview} />;
     }
     const playerBoxRef = useRef<HTMLDivElement>(null);
     const { updateMediaNode } = useCanvasNodeActions();
-    const { url, loading, error, compatible, requestCompatible, retry, retryEpoch } = useVideoPlaybackUrl(node, mediaActive);
+    const { url, loading, error, compatible, requestCompatible, retry, retryEpoch } = useVideoPlaybackUrl(node, mediaActive, generationPreview?.url);
     const subtitleEntries = node.metadata?.subtitleEntries || [];
     const subtitleStyle = node.metadata?.subtitleStyle || createDefaultSubtitleStyle();
     const [currentTimeMs, setCurrentTimeMs] = useState(0);
@@ -414,7 +435,7 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
         if (!mediaActive || !url) return;
         recordCanvasVideoDiagnostic(node, "load_requested");
         const timer = window.setTimeout(() => {
-            const video = playerBoxRef.current?.querySelector("video");
+            const video = playerBoxRef.current?.querySelector<HTMLVideoElement>(".canvas-video-player video");
             if (!video || video.readyState < 2) recordCanvasVideoDiagnostic(node, "load_stalled", video);
         }, 10_000);
         return () => window.clearTimeout(timer);
@@ -424,14 +445,14 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
 
     useEffect(() => {
         const box = playerBoxRef.current;
-        const video = box?.querySelector("video");
+        const video = box?.querySelector<HTMLVideoElement>(".canvas-video-player video");
         if (!video) return;
         const handleLoadedMetadata = () => {
             if (video.readyState < 1) return;
             const metadata = readMediaElementMetadata(video);
             recordCanvasVideoDiagnostic(node, "metadata_loaded", video);
             if (metadata.width && metadata.height) setVideoSize({ width: metadata.width, height: metadata.height });
-            if (!compatible) updateMediaNode?.(node.id, (current) => mergeVideoElementMetadata(current, node, metadata));
+            if (!compatible && !generationPreview) updateMediaNode?.(node.id, (current) => mergeVideoElementMetadata(current, node, metadata));
         };
         video.addEventListener("loadedmetadata", handleLoadedMetadata);
         handleLoadedMetadata();
@@ -442,9 +463,9 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
             video.removeEventListener("timeupdate", handleTimeUpdate);
             video.removeEventListener("loadedmetadata", handleLoadedMetadata);
         };
-    }, [node.id, node.metadata?.content, node.metadata?.storageKey, node.metadata?.naturalHeight, node.metadata?.naturalWidth, subtitleEntries.length, updateMediaNode, url, compatible]);
+    }, [node.id, node.metadata?.content, node.metadata?.storageKey, node.metadata?.naturalHeight, node.metadata?.naturalWidth, subtitleEntries.length, updateMediaNode, url, compatible, generationPreview?.url]);
 
-    if (!node.metadata?.content) return <EmptyVideoContent theme={theme} />;
+    if (!node.metadata?.content && !generationPreview) return <EmptyVideoContent theme={theme} />;
 
     const sourceRatio = (videoSize?.width || node.metadata?.naturalWidth || node.width) / Math.max(1, videoSize?.height || node.metadata?.naturalHeight || node.height);
     const fitHeight = Math.min(node.height, node.width / Math.max(0.01, sourceRatio));
@@ -452,22 +473,27 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
     const activeEntry = subtitleEntries.find((entry) => currentTimeMs >= entry.startMs && currentTimeMs < entry.endMs);
     const activeHighlight = activeEntry ? (node.metadata?.subtitleHighlights || []).find((item) => item.entryIndex === activeEntry.index) : undefined;
     const presentation = canvasVideoPresentationState({ active: mediaActive, hasSource: Boolean(url), firstFramePresented });
+    const handlePlaybackError = () => {
+        recordCanvasVideoDiagnostic(node, "playback_failed", playerBoxRef.current?.querySelector(".canvas-video-player video"));
+        if (generationPreview) generationPreview.onUnavailable();
+        else if (!requestCompatible()) setPlaybackError(true);
+    };
 
     return (
         <div ref={playerBoxRef} className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-[var(--node-radius)] bg-black" onErrorCapture={(event) => {
             // A failed <source> does not bubble a video error to Vidstack.
-            if (event.target instanceof HTMLSourceElement) { recordCanvasVideoDiagnostic(node, "playback_failed", playerBoxRef.current?.querySelector("video")); if (!requestCompatible()) setPlaybackError(true); }
+            if (event.target instanceof HTMLSourceElement) handlePlaybackError();
         }}>
             {node.metadata?.outputParameterWarning ? <div role="status" className="absolute left-2 right-2 top-2 z-[var(--node-z-overlay)] rounded-md px-3 py-2 text-xs leading-relaxed" style={{ background: theme.node.panel, color: theme.node.text }}>{node.metadata.outputParameterWarning}</div> : null}
             <div className={`absolute inset-0 ${presentation.showPoster ? "opacity-100" : "opacity-0"}`}>
-                <InactiveVideoPreview node={node} theme={theme} onPlay={() => onMediaPlayRequest?.(node.id)} hoverEnabled={!mediaActive} showPlayButton={!mediaActive} />
+                <InactiveVideoPreview node={node} theme={theme} onPlay={() => onMediaPlayRequest?.(node.id)} hoverEnabled={!mediaActive} showPlayButton={!mediaActive} generationPreview={generationPreview} />
             </div>
             {presentation.showLoading ? <div role="status" className="pointer-events-none absolute inset-0 z-[var(--node-z-overlay)] flex flex-col items-center justify-center gap-2 bg-black/15 text-white/75"><LoaderCircle className="size-5 animate-spin" /><span className="text-xs">{loading ? "正在准备视频预览" : "正在加载视频"}</span></div> : null}
             {error ? <div role="status" className="absolute inset-0 z-[var(--node-z-overlay)] flex flex-col items-center justify-center gap-3 bg-black/80 px-4 text-center text-xs text-white/80"><span>{error}</span><button type="button" data-canvas-no-zoom className="rounded border px-3 py-1" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); retry(); }}>重新加载</button></div> : null}
             {playbackError ? <div role="status" className="absolute inset-0 z-[var(--node-z-overlay)] grid place-items-center bg-black/80 px-4 text-center text-xs text-white/80">视频已导入，当前无法播放预览。原文件仍可下载和使用。</div> : null}
             {mediaActive && url ? (
                 <div className={`absolute ${presentation.showVideo ? "opacity-100" : "pointer-events-none opacity-0"}`} style={{ width: fitWidth, height: Math.round(fitHeight) }}>
-                    <VideoPlayer key={retryEpoch} src={url} mimeType={compatible ? "video/mp4" : node.metadata?.mimeType} title={node.title || "视频"} hasAudio={inferVideoHasAudio(node.metadata)} autoPlay preload="metadata" brandColor={theme.accent.primary} className="h-full w-full rounded-[var(--node-radius)] bg-black" dataCanvasNoZoom compactControls onFirstFramePresented={() => { setFirstFramePresented(true); recordCanvasVideoDiagnostic(node, "first_frame", playerBoxRef.current?.querySelector("video")); }} onError={() => { recordCanvasVideoDiagnostic(node, "playback_failed", playerBoxRef.current?.querySelector("video")); if (!requestCompatible()) setPlaybackError(true); }} onPlay={() => scheduleResourceBlobCache(node.metadata?.storageKey || "")} />
+                    <VideoPlayer key={retryEpoch} src={url} mimeType={generationPreview || compatible ? "video/mp4" : node.metadata?.mimeType} title={node.title || "视频"} hasAudio={generationPreview ? undefined : inferVideoHasAudio(node.metadata)} autoPlay preload="metadata" brandColor={theme.accent.primary} className="h-full w-full rounded-[var(--node-radius)] bg-black" dataCanvasNoZoom compactControls onFirstFramePresented={() => { setFirstFramePresented(true); recordCanvasVideoDiagnostic(node, "first_frame", playerBoxRef.current?.querySelector(".canvas-video-player video")); }} onError={handlePlaybackError} />
                     {activeEntry && activeEntry.text.trim() ? <CanvasSubtitleOverlay text={activeEntry.text} highlight={activeHighlight} style={subtitleStyle} /> : null}
                 </div>
             ) : null}
@@ -475,7 +501,7 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
     );
 }
 
-function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest }: Pick<CanvasNodeContentProps, "node" | "theme" | "mediaActive" | "onMediaPlayRequest">) {
+function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest, generationPreview }: VideoNodeContentProps) {
     const [progress, setProgress] = useState(0);
     const { updateMetadata } = useCanvasNodeActions();
     const count = Math.min(5, Math.max(0, node.metadata?.videoRetakeCount || 0));
@@ -488,7 +514,7 @@ function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayR
     return (
         <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--node-radius)] bg-black text-white">
             <div className="relative min-h-0 flex-[0.78] overflow-hidden">
-                <VideoNodeContent {...({ node: playbackNode, theme, mediaActive, onMediaPlayRequest } as CanvasNodeContentProps)} />
+                <VideoNodeContent node={playbackNode} theme={theme} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} generationPreview={generationPreview} />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[var(--node-z-overlay)] space-y-1 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-8 text-[var(--fs-tiny)]">
                     <div className="flex items-center justify-between"><span>回放进度</span><span>{Math.round(progress)}s</span></div>
                     <input aria-label="回放进度" className="pointer-events-auto h-1 w-full accent-white" type="range" min={0} max={Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000))} value={Math.min(progress, Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000)))} onChange={(event) => setProgress(Number(event.target.value))} />
@@ -524,7 +550,7 @@ function AudioNodeContent({ node, theme }: CanvasNodeContentProps) {
     return <CanvasAudioPlayer node={node} theme={theme} />;
 }
 
-export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true, showPlayButton = true }: Pick<CanvasNodeContentProps, "node" | "theme"> & { onPlay: () => void; hoverEnabled?: boolean; showPlayButton?: boolean }) {
+export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true, showPlayButton = true, generationPreview }: Pick<CanvasNodeContentProps, "node" | "theme"> & { onPlay: () => void; hoverEnabled?: boolean; showPlayButton?: boolean; generationPreview?: GenerationMediaPreview }) {
     const previewRef = useRef<HTMLDivElement>(null);
     const { updateMediaNode } = useCanvasNodeActions();
     const nearViewport = useNearViewport(previewRef);
@@ -532,19 +558,23 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     const [derivedPreview, setDerivedPreview] = useState<{ sourceKey: string; content: string }>();
     const persistedPreviewUrl = canvasNodeVideoPreviewUrl(node);
     const derivedPreviewUrl = derivedPreview?.sourceKey === sourceKey ? derivedPreview.content : "";
-    const previewNeedsHydration = canvasVideoPreviewNeedsHydration(node);
-    const previewUrl = previewNeedsHydration ? derivedPreviewUrl || persistedPreviewUrl : persistedPreviewUrl;
-    const { url: directVideoUrl } = useVideoPlaybackUrl(node, canvasVideoUsesDirectUrl(node) && nearViewport && !previewUrl && showPlayButton);
+    const previewNeedsHydration = !generationPreview && canvasVideoPreviewNeedsHydration(node);
+    const previewUrl = generationPreview ? "" : previewNeedsHydration ? derivedPreviewUrl || persistedPreviewUrl : persistedPreviewUrl;
+    const shouldLoadDirectPreview = nearViewport && !previewUrl && (Boolean(generationPreview) || (showPlayButton && canvasVideoUsesDirectUrl(node)));
+    const { url: directVideoUrl } = useVideoPlaybackUrl(node, shouldLoadDirectPreview, generationPreview?.url);
     const [hydrating, setHydrating] = useState(false);
+    const rawContent = node.metadata?.content || "";
+    const hoverSource = generationPreview?.url || (node.metadata?.importSource?.provider === "libtv" ? buildLibTVVideoSourceUrl(rawContent) : rawContent);
+    const hoverStorageKey = generationPreview ? undefined : node.metadata?.storageKey;
 
     useEffect(() => {
         if (!hoverEnabled) return;
         const element = previewRef.current;
         if (!element) return;
-        const content = node.metadata?.content || "";
-        const fallback = node.metadata?.importSource?.provider === "libtv" ? buildLibTVVideoSourceUrl(content) : content;
-        return bindCanvasVideoHoverPreview(element, (signal) => acquireCanvasVideoSource(node.metadata?.storageKey, fallback, signal), () => element.querySelector<HTMLVideoElement>("video[data-canvas-direct-preview]"));
-    }, [hoverEnabled, node.metadata?.content, node.metadata?.storageKey, node.metadata?.importSource?.provider]);
+        return bindCanvasVideoHoverPreview(element, (signal) => generationPreview?.url
+            ? Promise.resolve({ url: generationPreview.url, release: () => undefined })
+            : acquireCanvasVideoSource(hoverStorageKey, hoverSource, signal), () => element.querySelector<HTMLVideoElement>("video[data-canvas-direct-preview]"));
+    }, [hoverEnabled, hoverStorageKey, hoverSource, generationPreview?.url]);
 
     useEffect(() => {
         if (!previewNeedsHydration || !nearViewport || (!node.metadata?.storageKey && !node.metadata?.content)) {
@@ -574,11 +604,11 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     }
     if (directVideoUrl) {
         return <div ref={previewRef} className="group/video-preview relative size-full overflow-hidden rounded-[var(--node-radius)] bg-black">
-            <video src={directVideoUrl} muted playsInline preload="metadata" aria-hidden data-canvas-direct-preview className="pointer-events-none size-full object-contain" onLoadedMetadata={(event) => {
+            <video src={directVideoUrl} muted playsInline preload="metadata" aria-hidden data-canvas-direct-preview className="pointer-events-none size-full object-contain" onError={showPlayButton ? generationPreview?.onUnavailable : undefined} onLoadedMetadata={(event) => {
                 // 小幅 seek 让浏览器展示首帧，不读取像素、不导出 canvas，也不设置 crossOrigin。
                 const video = event.currentTarget;
                 const metadata = readMediaElementMetadata(video);
-                updateMediaNode?.(node.id, (current) => mergeVideoElementMetadata(current, node, metadata));
+                if (!generationPreview) updateMediaNode?.(node.id, (current) => mergeVideoElementMetadata(current, node, metadata));
                 if (Number.isFinite(video.duration) && video.duration > 0) video.currentTime = Math.min(0.001, video.duration / 2);
             }} />
             {showPlayButton ? <VideoPlayButton title={node.title || "视频"} onPlay={onPlay} /> : null}
@@ -590,11 +620,12 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     </div>;
 }
 
-function useVideoPlaybackUrl(node: CanvasNodeData, active: boolean) {
+function useVideoPlaybackUrl(node: CanvasNodeData, active: boolean, previewUrl?: string) {
     const rawContent = node.metadata?.content || "";
     const fallback = node.metadata?.importSource?.provider === "libtv" ? buildLibTVVideoSourceUrl(rawContent) : rawContent;
     const storageKey = node.metadata?.storageKey || "";
-    return useResourceVideoPlayback(storageKey, fallback, active);
+    const playback = useResourceVideoPlayback(previewUrl ? "" : storageKey, previewUrl ? "" : fallback, active && !previewUrl);
+    return previewUrl ? { ...playback, url: active ? previewUrl : "" } : playback;
 }
 
 function InactiveMediaCard({ icon, title, hint, theme }: { icon: ReactNode; title: string; hint: string; theme: CanvasTheme }) {
@@ -617,20 +648,11 @@ function EmptyAudioContent({ theme }: { theme: CanvasTheme }) {
     return <div className="flex h-full w-full items-center justify-center" style={{ color: theme.node.muted }}><Music2 className="canvas-node-empty-audio-mark size-14 opacity-30" strokeWidth={1.25} aria-hidden /></div>;
 }
 
-function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: Pick<CanvasNodeContentProps, "node" | "theme" | "scale" | "isBatchRoot" | "batchCount" | "batchPreviewNodes" | "batchExpanded" | "batchOpening" | "batchRecovering" | "onToggleBatch">) {
+function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch, generationPreview }: Pick<CanvasNodeContentProps, "node" | "theme" | "scale" | "isBatchRoot" | "batchCount" | "batchPreviewNodes" | "batchExpanded" | "batchOpening" | "batchRecovering" | "onToggleBatch"> & { generationPreview?: GenerationMediaPreview }) {
     const imageContainerRef = useRef<HTMLDivElement>(null);
     const nearViewport = useNearViewport(imageContainerRef);
-    const [pixelRatio, setPixelRatio] = useState(() => typeof window === "undefined" ? 1 : window.devicePixelRatio || 1);
-    useEffect(() => {
-        const resolution = window.matchMedia(`(resolution: ${pixelRatio}dppx)`);
-        const update = () => setPixelRatio(window.devicePixelRatio || 1);
-        resolution.addEventListener("change", update);
-        window.addEventListener("resize", update);
-        return () => { resolution.removeEventListener("change", update); window.removeEventListener("resize", update); };
-    }, [pixelRatio]);
-    const previewSize = resourceIdFromStorageKey(node.metadata?.storageKey)
-        ? canvasImagePreviewSize(node.width, node.height, scale, pixelRatio, node.metadata?.naturalWidth || 0, node.metadata?.naturalHeight || 0, node.metadata?.mimeType || "") : undefined;
-    const { url, loading, error, retry, fail } = useNodeResourceUrl(node, nearViewport, previewSize);
+    const { url: canonicalUrl, loading, error, retry, fail } = useNodeResourceUrl(node, nearViewport && !generationPreview);
+    const url = generationPreview?.url || canonicalUrl;
     const importedFromLibTV = node.metadata?.importSource?.provider === "libtv";
     const { updateMediaNode } = useCanvasNodeActions();
     const measuredSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -649,8 +671,8 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
     const fitToImage = (element: HTMLImageElement) => {
         // LibTV 已提供原图尺寸和节点尺寸；960px 缩略图不能反向覆盖这些数据。
         if (importedFromLibTV) return;
-        const naturalWidth = previewSize ? node.metadata!.naturalWidth! : element.naturalWidth;
-        const naturalHeight = previewSize ? node.metadata!.naturalHeight! : element.naturalHeight;
+        const naturalWidth = element.naturalWidth;
+        const naturalHeight = element.naturalHeight;
         if (!naturalWidth || !naturalHeight) return;
         if (measuredSizeRef.current?.width === naturalWidth && measuredSizeRef.current.height === naturalHeight) return;
         measuredSizeRef.current = { width: naturalWidth, height: naturalHeight };
@@ -660,7 +682,7 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
     return (
         <BatchFrame batchPreviewNodes={batchPreviewNodes} batchCount={isBatchRoot ? batchCount : 0} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} theme={theme} onToggleBatch={onToggleBatch}>
             <div ref={imageContainerRef} className="h-full w-full overflow-hidden rounded-[var(--node-radius)]">
-                {error ? (
+                {!generationPreview && error ? (
                     <div role="status" aria-label="图片加载失败" className="flex size-full items-center justify-center text-center text-xs" style={{ background: theme.node.fill, color: theme.node.text }}>
                         <div data-canvas-live-scale className="flex flex-col items-center gap-2" style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))", transformOrigin: "center" }}>
                             {!compactStatus ? <span>图片加载失败</span> : null}
@@ -670,41 +692,20 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
                             </button>
                         </div>
                     </div>
-                ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
+                ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={generationPreview?.onUnavailable || fail} onLoad={generationPreview ? undefined : (event) => fitToImage(event.currentTarget)} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
             </div>
         </BatchFrame>
     );
 }
 
-function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, previewSize?: number) {
+function useNodeResourceUrl(node: CanvasNodeData, eager: boolean) {
     const storageKey = node.metadata?.storageKey || "";
-    const rawContent = node.metadata?.content || "";
-    const content = node.type === CanvasNodeType.Video && node.metadata?.importSource?.provider === "libtv"
-        ? buildLibTVVideoSourceUrl(rawContent)
-        : rawContent;
-    // `previewContent` is intentionally passive-only.  When a media node is
-    // activated, VideoPlayer/Audio must receive the playable asset, never the
-    // LibTV OSS snapshot URL stored for the thumbnail.
-    const fallback = node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio
-        ? content
-        : node.metadata?.previewContent
-            || (node.type === CanvasNodeType.Image && node.metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
+    const content = node.metadata?.content || "";
+    const fallback = node.metadata?.previewContent
+        || (node.metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
     const resourceId = resourceIdFromStorageKey(storageKey);
-    const isRemoteResource = Boolean(resourceId);
-    // 远程资源接口受登录/桌面令牌保护，原生 `<img>` 无法附带该令牌。
-    // 重登后只能先通过 cacheResourceObjectUrl() 走鉴权下载，再挂载 Blob URL。
-    const synchronousUrl = !previewSize && eager && isRemoteResource && node.type === CanvasNodeType.Image ? peekCachedResourceObjectUrl(storageKey) : "";
-    // Inline data URLs are already local, but decoding thousands of them is
-    // still expensive. Images must wait for the same viewport gate as remote
-    // resources; otherwise DOM virtualization does not reduce image work.
-    const isLazyVisual = node.type === CanvasNodeType.Image;
-    const initialUrl = synchronousUrl || (isRemoteResource || isLazyVisual ? "" : fallback);
-    const [url, setUrl] = useState(() => initialUrl);
-    const [loading, setLoading] = useState(() => !initialUrl && isRemoteResource && eager);
-    const [error, setError] = useState(false);
     const [attempt, setAttempt] = useState(0);
-    const reloadRequested = useRef(false);
-    const sourceIdentityRef = useRef(storageKey);
+    const [read, setRead] = useState<{ storageKey: string; fallback: string; attempt: number; url: string }>();
     const reportImageEvent = useCallback((code: "CANVAS_IMAGE_READ_FAILED" | "CANVAS_IMAGE_DECODE_FAILED" | "CANVAS_IMAGE_RELOAD") => {
         if (node.type !== CanvasNodeType.Image) return;
         const safeNodeId = /^[A-Za-z0-9._:-]{1,96}$/.test(node.id) ? node.id : "unknown";
@@ -716,70 +717,29 @@ function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, previewSize?: 
             route: resourceId && /^[A-Za-z0-9_-]{1,96}$/.test(resourceId) ? `/resources/${resourceId}/file` : undefined,
         });
     }, [node.id, node.type, node.metadata?.taskId, resourceId]);
-    const fail = useCallback(() => { reportImageEvent("CANVAS_IMAGE_DECODE_FAILED"); setError(true); }, [reportImageEvent]);
-    const retry = useCallback(() => { reportImageEvent("CANVAS_IMAGE_RELOAD"); reloadRequested.current = true; setError(false); setAttempt((current) => current + 1); }, [reportImageEvent]);
+    const fail = useCallback(() => {
+        reportImageEvent("CANVAS_IMAGE_DECODE_FAILED");
+        setRead({ storageKey, fallback, attempt, url: "" });
+    }, [attempt, fallback, reportImageEvent, storageKey]);
+    const retry = useCallback(() => {
+        reportImageEvent("CANVAS_IMAGE_RELOAD");
+        setAttempt((current) => current + 1);
+    }, [reportImageEvent]);
 
     useEffect(() => {
-        let cancelled = false;
-        const sourceIdentity = storageKey;
-        const sourceChanged = sourceIdentityRef.current !== sourceIdentity;
-        sourceIdentityRef.current = sourceIdentity;
-        if (sourceChanged) setUrl("");
-        setError(false);
-        if (!isRemoteResource && isLazyVisual && storageKey) {
-            if (!eager) {
-                setUrl("");
-                setLoading(false);
-                return;
-            }
-            setLoading(true);
-            void resolveImageUrl(storageKey, fallback)
-                .then((resolved) => {
-                    if (!cancelled) setUrl(resolved);
-                })
-                .catch(() => {
-                    if (!cancelled) { setUrl(""); setError(true); reportImageEvent("CANVAS_IMAGE_READ_FAILED"); }
-                })
-                .finally(() => {
-                    if (!cancelled) setLoading(false);
-                });
-            return () => { cancelled = true; };
-        }
-        if (!isRemoteResource) {
-            setUrl(isLazyVisual && !eager ? "" : fallback);
-            setLoading(false);
-            return;
-        }
-        const reload = reloadRequested.current;
-        reloadRequested.current = false;
-        const cachedSync = reload || previewSize ? "" : peekCachedResourceObjectUrl(storageKey);
-        if (cachedSync) {
-            setUrl(cachedSync);
-            setLoading(false);
-            return;
-        }
-        // Keep the current image while the next display tier is prepared.
-        if (!isLazyVisual || sourceChanged || reload) setUrl("");
-        setLoading(eager);
-        // 只有进入视口或被激活的节点才下载远程媒体；缓存层会复用已有 Blob URL 和 in-flight 请求。
-        const resolve = previewSize
-            ? eager ? cacheResourceImagePreviewObjectUrl(storageKey, previewSize, reload) : Promise.resolve("")
-            : eager ? cacheResourceObjectUrl(storageKey, reload) : getCachedResourceObjectUrl(storageKey);
-        void resolve.then((cached) => {
-            if (!cancelled && cached) { setUrl(cached); setError(false); }
-            if (!cancelled && eager && !cached) { setError(true); reportImageEvent("CANVAS_IMAGE_READ_FAILED"); }
-            // Never hand a protected resource URL to a native <img> after a
-            // cache miss. It cannot attach the auth header and would render
-            // as a broken image after relogin.
-        }).catch(() => {
-            if (!cancelled && eager) { setUrl(synchronousUrl); setError(true); reportImageEvent("CANVAS_IMAGE_READ_FAILED"); }
-        }).finally(() => {
-            if (!cancelled) setLoading(false);
-        });
-        return () => { cancelled = true; };
-    }, [eager, fallback, isLazyVisual, isRemoteResource, storageKey, attempt, reportImageEvent, previewSize]);
+        if (!eager) return;
+        let active = true;
+        const receive = (url: string) => {
+            if (!active) return;
+            if (!url) reportImageEvent("CANVAS_IMAGE_READ_FAILED");
+            setRead({ storageKey, fallback, attempt, url });
+        };
+        void resolveImageUrl(storageKey, fallback).then(receive).catch(() => receive(""));
+        return () => { active = false; };
+    }, [attempt, eager, fallback, reportImageEvent, storageKey]);
 
-    return { url, loading, error, retry, fail };
+    const current = eager && read?.storageKey === storageKey && read.fallback === fallback && read.attempt === attempt ? read : undefined;
+    return { url: current?.url || "", loading: eager && !current, error: Boolean(current && !current.url), retry, fail };
 }
 
 function useNearViewport(ref: RefObject<Element | null>) {

@@ -1,9 +1,12 @@
+import { parameterValidationError, projectGenerationParameters } from "@/lib/generation-parameter-validation";
 import { defaultModelCapabilityConfig, modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { audioSpeechProfile } from "@/lib/audio-generation";
 import { modelProviderDefinition, providerPresetModelProfile } from "@/lib/model-service-presets";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import type { GenerationParameterField, GenerationParameterInput, ProviderParameterContext } from "@/lib/generation-parameter-types";
 import { modelOptionName, resolveModelChannel, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
+
+export { parameterValidationError } from "@/lib/generation-parameter-validation";
 
 export type ModelProfile = NonNullable<ModelChannel["modelProfiles"]>[number];
 export type GenerationConfigKey =
@@ -119,11 +122,11 @@ function parameterContext(profile: ModelProfile, values: Record<string, unknown>
 }
 
 export function providerGenerationFields(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown> = {}, input: GenerationParameterInput = {}): GenerationParameterField[] {
-    return providerGenerationDefinition(modelProviderDefinition(channel).id)?.parameters.fields(parameterContext(profile, values, input)) || [];
+    return providerGenerationDefinition(modelProviderDefinition(channel).id, profile)?.parameters.fields(parameterContext(profile, values, input)) || [];
 }
 
 export function constrainedGenerationFields(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown> = {}, input: GenerationParameterInput = {}): GenerationParameterField[] {
-    const provider = providerGenerationDefinition(modelProviderDefinition(channel).id)?.parameters;
+    const provider = providerGenerationDefinition(modelProviderDefinition(channel).id, profile)?.parameters;
     const common = commonGenerationFields(profile);
     const fields = provider?.constrainCommon?.(common, parameterContext(profile, values, input)) || common;
     for (const extension of providerGenerationFields(channel, profile, values, input)) {
@@ -143,48 +146,11 @@ export function constrainedGenerationFields(channel: ModelChannel, profile: Mode
     return fields;
 }
 
-export function parameterValidationError(fields: GenerationParameterField[], values: Record<string, unknown>, stringValues = false): string {
-    for (const field of fields) {
-        if (field.hidden) continue;
-        const raw = field.forcedValue ?? values[field.key];
-        if (raw === undefined) continue;
-        if (raw === null || raw === "") return `${field.label}不能为空值`;
-        if (field.disabled && field.forcedValue === undefined) return `${field.label}：${field.disabled}`;
-        const custom = field.validate?.(raw);
-        if (custom) return custom;
-        const value = field.read ? field.read(raw) : raw;
-        if (field.type === "boolean" && (stringValues ? !["true", "false"].includes(String(value)) : typeof value !== "boolean")) return `${field.label}需为开关值`;
-        if (field.type === "number") {
-            const numeric = Number(value);
-            const special = field.specialValues?.some((item) => item.value === numeric);
-            if (
-                (!stringValues && typeof value !== "number") ||
-                !Number.isFinite(numeric) ||
-                (!special &&
-                    ((field.min !== undefined && numeric < field.min) ||
-                        (field.max !== undefined && numeric > field.max) ||
-                        (field.step !== undefined && Math.abs((numeric - (field.min ?? 0)) / field.step - Math.round((numeric - (field.min ?? 0)) / field.step)) > 1e-7)))
-            )
-                return `${field.label}需为 ${field.min ?? "不限"}–${field.max ?? "不限"} 之间的数值${field.step ? `，步长 ${field.step}` : ""}${field.specialValues?.length ? `，或选择${field.specialValues.map((item) => item.label).join("、")}` : ""}`;
-        }
-        if (field.type === "text" && (typeof value !== "string" || (field.maxLength !== undefined && value.length > field.maxLength))) return `${field.label}需为${field.maxLength ? `不超过 ${field.maxLength} 字的` : ""}文本`;
-        if (field.type === "select" && !field.options?.some((option) => option.value === String(value))) return `${field.label}不支持当前取值：${String(value)}`;
-    }
-    return "";
-}
-
 /** 只投影当前可编辑字段，再合入提供商的模式映射；配置中的额外键不能控制任务类型或泄漏到接口。 */
 export function providerRequestParameters(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown>, input: GenerationParameterInput = {}): Record<string, unknown> {
-    const definition = providerGenerationDefinition(modelProviderDefinition(channel).id)?.parameters;
+    const definition = providerGenerationDefinition(modelProviderDefinition(channel).id, profile)?.parameters;
     if (!definition) return {};
-    const fields = providerGenerationFields(channel, profile, values, input);
-    const active = fields.filter((field) => !field.hidden);
-    const selected = Object.fromEntries(active.filter((field) => field.forcedValue !== undefined || values[field.key] !== undefined).map((field) => [field.key, field.forcedValue ?? values[field.key]]));
-    const context = parameterContext(profile, selected, input);
-    const error = parameterValidationError(active, selected) || definition.validate?.(context);
-    if (error) throw new Error(error);
-    const operation = definition.operations?.(context).find((mode) => mode.value === input.operation);
-    return { ...selected, ...operation?.requestOptions };
+    return projectGenerationParameters(definition, parameterContext(profile, values, input));
 }
 
 export function validateProviderParameters(channel: ModelChannel, profile: ModelProfile, values: Record<string, unknown>, input: GenerationParameterInput = {}): void {
@@ -258,7 +224,9 @@ export function videoGenerationSettings(config: AiConfig, input: GenerationParam
 export function modelParameterError(channel: ModelChannel, profile: ModelProfile): string {
     const preset = providerPresetModelProfile(channel, profile.model);
     if (preset && profile.provider_model_family !== preset.provider_model_family) return "预置型号与模型系列不一致";
-    const contract = providerGenerationDefinition(modelProviderDefinition(channel).id);
+    const provider = modelProviderDefinition(channel).id;
+    const contract = providerGenerationDefinition(provider, profile);
+    if (provider === "ark" && profile.capability === "video" && !contract) return "请选择对应的 Seedance 模型系列";
     const effectiveProfile = contract?.capabilities ? { ...profile, capabilityConfig: modelCapabilityConfigFor({ channels: [channel] }, profile.model) } : profile;
     const error = parameterValidationError(constrainedGenerationFields(channel, effectiveProfile, profile.defaultOptions), profile.generationDefaults || {}, true);
     if (error) return error;

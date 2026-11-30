@@ -1,9 +1,27 @@
 import type { ModelCapabilityConfig, VideoCapabilityConfig } from "@/lib/model-capabilities";
 import type { GenerationParameterField } from "@/lib/generation-parameter-types";
 import type { VideoModelConfig } from "@/lib/video-model-config";
-import { modelConfigsFor } from "@/lib/model-config-files";
+import seedance10 from "@/contracts/models/ark/doubao-seedance-1-0-pro-250528/config.json";
+import seedance10Fast from "@/contracts/models/ark/doubao-seedance-1-0-pro-fast-251015/config.json";
+import seedance20 from "@/contracts/models/ark/doubao-seedance-2-0-260128/config.json";
+import seedance20Fast from "@/contracts/models/ark/doubao-seedance-2-0-fast-260128/config.json";
+import seedance20Mini from "@/contracts/models/ark/doubao-seedance-2-0-mini-260615/config.json";
+import seedance25 from "@/contracts/models/ark/doubao-seedance-2-5-260628/config.json";
+import seedance25Flash from "@/contracts/models/ark/doubao-seedance-2-5-flash-261115/config.json";
 
 export const ARK_VIDEO_PROTOCOL = "volcengine-ark-video";
+
+const planFamilies: Readonly<Record<string, string>> = {
+    "doubao-seedance-2.5": "seedance25",
+    "doubao-seedance-2.0": "seedance20",
+    "doubao-seedance-2.0-fast": "seedance20fast",
+    "doubao-seedance-2.0-mini": "seedance20mini",
+};
+
+export function arkPlanVideoFamily(model: string) {
+    const id = model.trim().toLowerCase();
+    return Object.hasOwn(planFamilies, id) ? planFamilies[id] : undefined;
+}
 
 export type ArkVideoParameterConfig = Omit<GenerationParameterField, "read" | "write" | "validate" | "summary"> & {
     operations?: string[];
@@ -23,7 +41,8 @@ export type ArkVideoModelConfig = VideoModelConfig & {
     draft_promotion_resolution?: string;
 };
 
-export const ARK_VIDEO_MODELS = modelConfigsFor<ArkVideoModelConfig>("ark-video")
+// Bun 与 Vite 都直接读取相同的型号参数文件。
+export const ARK_VIDEO_MODELS = ([seedance25Flash, seedance25, seedance20, seedance20Fast, seedance20Mini, seedance10, seedance10Fast] as ArkVideoModelConfig[])
     .sort((left, right) => left.order - right.order)
     .map((config) => ({ ...config, id: config.model }));
 
@@ -60,10 +79,10 @@ export function arkVideoModelDefinition(model: string, family?: string) {
     return definition;
 }
 
-/** 官方视频版能力由提供商维护，不读取用户保存的旧能力快照，不影响原「火山方舟」。 */
-export function applyArkVideoCapabilities(capabilities: ModelCapabilityConfig, model: string, family?: string): ModelCapabilityConfig {
+/** 方舟原生视频能力由型号合同维护。 */
+export function arkVideoCapability(model: string, family?: string): VideoCapabilityConfig {
     const definition = arkVideoModelDefinition(model, family);
-    capabilities.video = {
+    return {
         ...structuredClone(definition.video),
         operations: definition.operations.map(({ value }) => value),
         operationReferences: {
@@ -71,6 +90,10 @@ export function applyArkVideoCapabilities(capabilities: ModelCapabilityConfig, m
             image_to_video: { minImages: 1, maxImages: definition.frame_count, maxVideos: 0, maxAudios: 0 },
         },
     };
+}
+
+export function applyArkVideoCapabilities(capabilities: ModelCapabilityConfig, model: string, family?: string): ModelCapabilityConfig {
+    capabilities.video = arkVideoCapability(model, family);
     return capabilities;
 }
 

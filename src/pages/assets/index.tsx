@@ -35,7 +35,7 @@ import { flushAssetStorePersistence, useAssetStore, type Asset, type AssetCatego
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 import { ArkGenerationHistory } from "./ark-generation-history";
 import { GenerationHistoryDetails } from "./generation-history-details";
-import { getBrowserGenerationSubmission, isBrowserGenerationTask } from "@/services/browser-generation-tasks";
+import { arkGenerationSubmission, isArkGenerationTask, queryArkGenerationTask } from "@/services/api/ark-tasks";
 import { startOperation } from "@/stores/use-operation-progress";
 import { isWorkspaceGeneratedHistoryAsset, WORKSPACE_ASSET_UNLINKED_PROJECT, workspaceAssetProjectLabel } from "@/services/workspace-asset-read";
 import { deleteWorkspaceAsset, persistWorkspaceAssetChanges, persistWorkspaceAssetLink } from "@/services/workspace-asset-repository";
@@ -1371,8 +1371,8 @@ function GenerationHistorySurface({
     const previewTaskId = typeof previewAsset?.metadata?.taskId === "string" ? previewAsset.metadata.taskId : "";
     const submission = useQuery({
         queryKey: ["local-generation-history-submission", userId, previewTaskId],
-        queryFn: async ({ signal }) => (await getBrowserGenerationSubmission(previewTaskId, signal)) ?? null,
-        enabled: Boolean(previewAsset && userId && isBrowserGenerationTask(previewTaskId)),
+        queryFn: async ({ signal }) => arkGenerationSubmission(await queryArkGenerationTask(previewTaskId, signal)),
+        enabled: Boolean(previewAsset && userId && isArkGenerationTask(previewTaskId)),
         gcTime: 0,
         retry: false,
         refetchOnWindowFocus: false,

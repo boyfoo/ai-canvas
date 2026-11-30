@@ -93,7 +93,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
         }
         let cancelled = false;
         const source = input.metadata?.content || input.metadata?.previewContent || "";
-        void resolveImageUrl(input.metadata?.storageKey, source, { cacheMiss: true })
+        void resolveImageUrl(input.metadata?.storageKey, source)
             .then((url) => {
                 if (!cancelled) setPreviewUrl(url);
             })

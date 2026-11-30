@@ -7,7 +7,7 @@ import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { isWorkflowOperation } from "@/lib/canvas/workflow-editor";
 import { canExportWorkflowResult, workflowInstanceLocked, type WorkflowInstanceAction } from "@/lib/canvas/reusable-workflow-instance";
 import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
-import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
+import { resourceFileUrl } from "@/services/api/resources";
 import type { WorkflowValue } from "@/services/api/canvas-workflows";
 import type { CanvasNodeData } from "@/types/canvas";
 import { WorkflowSlotHeader, WorkflowSlotSurface } from "./workflow-slot-surface";
@@ -22,11 +22,10 @@ function WorkflowVideo({ storageKey }: { storageKey: string }) {
             : <LoaderCircle aria-label="加载视频" className="size-5 animate-spin" />;
 }
 
-function WorkflowAudio({ storageKey }: { storageKey: string }) {
-    const [url, setUrl] = useState("");
+function WorkflowAudio({ resourceId }: { resourceId: string }) {
     const [error, setError] = useState(false);
-    useEffect(() => { let active = true; setUrl(""); setError(false); void cacheResourceObjectUrl(storageKey).then(value => { if (active) setUrl(value || ""); }).catch(() => { if (active) setError(true); }); return () => { active = false; }; }, [storageKey]);
-    return error ? <span className="text-sm">音频预览加载失败</span> : url ? <audio className="w-full" src={url} controls preload="metadata" /> : <LoaderCircle className="size-5 animate-spin" aria-label="加载音频" />;
+    return error ? <span className="text-sm">音频预览加载失败</span>
+        : <audio className="w-full" src={resourceFileUrl(resourceId)} controls preload="metadata" onError={() => setError(true)} />;
 }
 
 export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onAction, onValue, onUploadBusy, onError, onResultDrag, onUpdate }: {
@@ -117,7 +116,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-md bg-[var(--bg-secondary)]" data-canvas-no-drag onMouseDown={stop} onPointerDown={exportable && slot.mediaType === "image" ? startResultDrag : stop} onDoubleClick={stop}>
             {slot.mediaType === "image" && choices.length > 1 && (selecting || !resourceId) ? <div className="grid h-full w-full grid-cols-2 gap-2 overflow-auto p-2" data-canvas-wheel-scroll>{choices.map((value, index) => <button key={value.resourceId} type="button" aria-label={`选择图片 ${index + 1}`} disabled={readOnly || busy || !selecting} className="relative min-h-20 overflow-hidden rounded bg-[var(--surface-card)] hover:outline hover:outline-2 hover:outline-[var(--primary)]" onPointerDown={stop} onClick={() => void setValue(value)}><CachedResourceImage storageKey={`resource:${value.resourceId}`} alt={`候选图片 ${index + 1}`} className="h-full w-full object-contain" draggable={false} /><span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 text-xs text-white">{index + 1}</span></button>)}</div> : slot.mediaType === "text" ? isInput ? <Input.TextArea aria-label={node.title} value={node.metadata?.content || ""} disabled={locked} className="h-full! resize-none!" placeholder={`填写${node.title}`} onChange={event => { void onValue(node.id, { text: event.target.value }).catch(cause => onError(cause instanceof Error ? cause.message : "保存文本失败")); }} /> : <p className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-2 text-sm" data-canvas-wheel-scroll>{node.metadata?.content || "等待生成文本"}</p>
                 : resourceId ? slot.mediaType === "image" ? <CachedResourceImage storageKey={`resource:${resourceId}`} alt={node.title} className="h-full w-full object-contain" draggable={false} fallback={<span className="p-3 text-sm">预览加载失败，请重新选择素材</span>} loadingFallback={<LoaderCircle className="size-5 animate-spin" />} />
-                    : slot.mediaType === "video" ? <WorkflowVideo storageKey={`resource:${resourceId}`} /> : <WorkflowAudio storageKey={`resource:${resourceId}`} />
+                    : slot.mediaType === "video" ? <WorkflowVideo storageKey={`resource:${resourceId}`} /> : <WorkflowAudio key={resourceId} resourceId={resourceId} />
                     : isInput ? <button type="button" aria-label={`上传${node.title}`} disabled={locked || busy} className="flex h-full w-full flex-col items-center justify-center gap-2 border border-dashed border-border p-3 hover:bg-[var(--surface-hover)] disabled:opacity-50" onClick={() => inputRef.current?.click()}>{busy ? <LoaderCircle className="size-7 animate-spin" /> : <Plus className="size-8" />}<span className="text-xs text-muted-foreground">上传{mediaLabels[slot.mediaType]}或拖入画布素材</span></button>
                         : <div className="flex flex-col items-center gap-2 p-3 text-center text-muted-foreground">{slot.status === "running" ? <LoaderCircle className="size-7 animate-spin" /> : slot.status === "succeeded" ? <Check className="size-7" /> : <ImagePlus className="size-7" />}<span className="text-sm">{slot.status === "failed" ? "处理失败" : `${node.title}将在这里显示`}</span></div>}
         </div>

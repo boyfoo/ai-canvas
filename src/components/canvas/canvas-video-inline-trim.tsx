@@ -10,8 +10,7 @@ import {
     type InlineVideoTrimRange,
 } from "@/lib/canvas/canvas-video-inline-trim";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
-import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { getResourceBlob, resourceIdFromStorageKey } from "@/services/api/resources";
 import { resolveMediaUrl } from "@/services/file-storage";
 import type { CanvasNodeData, Position, ViewportTransform } from "@/types/canvas";
 
@@ -64,7 +63,6 @@ export function CanvasVideoInlineTrim({ node, busy, onCancel, onConfirm }: Canva
     const timelineRef = useRef<HTMLDivElement>(null);
     const durationRef = useRef<HTMLOutputElement>(null);
     const dragRef = useRef<DragSession | null>(null);
-    const [videoUrl, setVideoUrl] = useState(node.metadata?.content || "");
     const [durationMs, setDurationMs] = useState(Math.max(0, node.metadata?.durationMs || 0));
     const [range, setRange] = useState<InlineVideoTrimRange>(() => ({ startMs: 0, endMs: Math.max(INLINE_VIDEO_TRIM_MIN_MS, node.metadata?.durationMs || INLINE_VIDEO_TRIM_MIN_MS) }));
     const [frames, setFrames] = useState<string[]>([]);
@@ -73,38 +71,48 @@ export function CanvasVideoInlineTrim({ node, busy, onCancel, onConfirm }: Canva
     const [playing, setPlaying] = useState(false);
 
     useEffect(() => {
-        let cancelled = false;
-        const storageKey = node.metadata?.storageKey || "";
-        const fallback = node.metadata?.content || "";
-        const resolve = async () => {
-            const cached = resourceIdFromStorageKey(storageKey) ? await cacheResourceObjectUrl(storageKey) : null;
-            const nextUrl = cached || await resolveMediaUrl(storageKey, fallback);
-            if (!cancelled) setVideoUrl(nextUrl || fallback);
-        };
-        void resolve().catch(() => { if (!cancelled) setVideoUrl(fallback); });
-        return () => { cancelled = true; };
-    }, [node.id, node.metadata?.content, node.metadata?.storageKey]);
-
-    useEffect(() => {
         const nextDuration = Math.max(INLINE_VIDEO_TRIM_MIN_MS, node.metadata?.durationMs || durationMs || INLINE_VIDEO_TRIM_MIN_MS);
         setDurationMs(nextDuration);
         setRange({ startMs: 0, endMs: nextDuration });
     }, [node.id, node.metadata?.durationMs]);
 
     useEffect(() => {
+        const storageKey = node.metadata?.storageKey;
+        const fallback = node.metadata?.content;
         setFrames([]);
-        setFrameStatus(videoUrl ? "loading" : "unavailable");
-        if (!videoUrl || typeof document === "undefined") return;
-        let cancelled = false;
+        setFrameStatus(storageKey || fallback ? "loading" : "unavailable");
+        if ((!storageKey && !fallback) || typeof document === "undefined") return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        let objectUrl: string | undefined;
         const source = document.createElement("video");
         source.muted = true;
         source.playsInline = true;
         source.preload = "auto";
-        source.src = videoUrl;
+        const releaseSource = () => {
+            if (source.hasAttribute("src")) {
+                source.removeAttribute("src");
+                source.load();
+            }
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            objectUrl = undefined;
+        };
         const capture = async () => {
-            await waitForMediaEvent(source, "loadedmetadata");
-            if (cancelled) return;
-            const seconds = Number.isFinite(source.duration) && source.duration > 0 ? source.duration : durationMs / 1000;
+            // 取帧要读取视频像素，宿主资源经授权下载，避免跳转后污染画布。
+            if (storageKey && resourceIdFromStorageKey(storageKey)) {
+                const blob = await getResourceBlob(storageKey, { signal });
+                signal.throwIfAborted();
+                if (!blob) throw new Error("视频文件不可用");
+                objectUrl = URL.createObjectURL(blob);
+            }
+            const url = objectUrl ?? await resolveMediaUrl(storageKey, fallback);
+            signal.throwIfAborted();
+            if (!url) throw new Error("视频文件不可用");
+            if (/^https?:\/\//i.test(url)) source.crossOrigin = "anonymous";
+            const loaded = waitForMediaEvent(source, "loadeddata", signal);
+            source.src = url;
+            await loaded;
+            const seconds = Number.isFinite(source.duration) && source.duration > 0 ? source.duration : (node.metadata?.durationMs || 0) / 1000;
             if (seconds > 0) {
                 const nextDuration = Math.round(seconds * 1000);
                 setDurationMs(nextDuration);
@@ -119,23 +127,27 @@ export function CanvasVideoInlineTrim({ node, busy, onCancel, onConfirm }: Canva
                 return;
             }
             const captured: string[] = [];
-            for (let index = 0; index < FRAME_COUNT && !cancelled; index += 1) {
-                source.currentTime = Math.min(Math.max(0, seconds - 0.04), (seconds * (index + 0.5)) / FRAME_COUNT);
-                await waitForMediaEvent(source, "seeked");
-                if (cancelled) return;
+            for (let index = 0; index < FRAME_COUNT; index += 1) {
+                signal.throwIfAborted();
+                const time = Math.min(Math.max(0, seconds - 0.04), (seconds * (index + 0.5)) / FRAME_COUNT);
+                if (Math.abs(source.currentTime - time) > 0.001) {
+                    const seeked = waitForMediaEvent(source, "seeked", signal);
+                    source.currentTime = time;
+                    await seeked;
+                }
+                signal.throwIfAborted();
                 context.drawImage(source, 0, 0, canvas.width, canvas.height);
                 captured.push(canvas.toDataURL("image/jpeg", 0.72));
                 setFrames([...captured]);
                 setFrameStatus("ready");
             }
         };
-        void capture().catch(() => { if (!cancelled) setFrameStatus("unavailable"); });
+        void capture().catch(() => { if (!signal.aborted) setFrameStatus("unavailable"); }).finally(releaseSource);
         return () => {
-            cancelled = true;
-            source.removeAttribute("src");
-            source.load();
+            controller.abort();
+            releaseSource();
         };
-    }, [durationMs, videoUrl]);
+    }, [node.id, node.metadata?.content, node.metadata?.storageKey, node.metadata?.durationMs]);
 
     useEffect(() => {
         const preview = canvasNodeVideo(node.id);
@@ -305,17 +317,20 @@ function canvasNodeVideo(nodeId: string) {
     return document.querySelector<HTMLVideoElement>(`[data-node-id="${CSS.escape(nodeId)}"] video`);
 }
 
-function waitForMediaEvent(element: HTMLMediaElement, eventName: "loadedmetadata" | "seeked") {
-    if (eventName === "loadedmetadata" && element.readyState >= 1) return Promise.resolve();
+function waitForMediaEvent(element: HTMLMediaElement, eventName: "loadeddata" | "seeked", signal: AbortSignal) {
+    signal.throwIfAborted();
     return new Promise<void>((resolve, reject) => {
         const onReady = () => { cleanup(); resolve(); };
         const onError = () => { cleanup(); reject(new Error("视频帧读取失败")); };
+        const onAbort = () => { cleanup(); reject(signal.reason); };
         const cleanup = () => {
             element.removeEventListener(eventName, onReady);
             element.removeEventListener("error", onError);
+            signal.removeEventListener("abort", onAbort);
         };
         element.addEventListener(eventName, onReady, { once: true });
         element.addEventListener("error", onError, { once: true });
+        signal.addEventListener("abort", onAbort, { once: true });
     });
 }
 

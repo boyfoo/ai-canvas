@@ -18,7 +18,7 @@ Configure an empty MySQL database and `CANVAS_SYSTEM_SECRET` using [.env.example
 
 In Settings, choose Alibaba Cloud OSS or S3-compatible object storage for new assets, media processing outputs, and generation results. The browser signs writes directly. The configured HTTPS read address serves the files. See [storage setup](README.md#全局存储提供者).
 
-Model catalogues and the underlying model transport request the configured provider directly, with no workspace relay. Providers must support browser CORS. The original generation queue, assistant execution and some advanced tools still use service APIs; the complete generation workflow has not yet been converted to browser execution. Optional tool services can be configured separately using `.env.example` or `window.__CANVAS_SERVICES__`. See [backend contracts](docs/backend-contract.md) and [extraction notes](docs/extraction.md).
+The unified Volcano Ark connection uses the Bun backend for catalogues, connection checks, and text, image, and Seedance video generation. The backend reads the saved Ark API key and records generation tasks in MySQL. Run `bun run db:init` before deploying this version to create the generation task table. Optional tool services can be configured using `.env.example` or `window.__CANVAS_SERVICES__`. See [backend contracts](docs/backend-contract.md) and [extraction notes](docs/extraction.md).
 
 Core extension points are `src/pages/canvas`, `src/components/canvas`, `src/lib/canvas`, `src/stores/canvas`, `src/services/api` and `src/services/canvas-host.ts`. All advanced media resources remain enabled. Dependency versions and checksums are retained, with registry URLs normalized to the official npm registry. The Vidstack patch is retained.
 

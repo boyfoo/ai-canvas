@@ -2164,7 +2164,7 @@ function PanoramaHistoryThumbnail({ storageKey, fallback }: { storageKey?: strin
     const [url, setUrl] = useState(fallback);
     useEffect(() => {
         let active = true;
-        void resolveImageUrl(storageKey, fallback, { cacheMiss: true }).then((resolved) => { if (active) setUrl(resolved); });
+        void resolveImageUrl(storageKey, fallback).then((resolved) => { if (active) setUrl(resolved); });
         return () => { active = false; };
     }, [storageKey, fallback]);
     return <img src={url} alt="" className="aspect-video w-full object-cover" />;

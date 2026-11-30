@@ -3,7 +3,7 @@ import { defaultImageCapabilityConfig, modelCapabilityConfigFor, normalizeImageV
 import { normalizeVideoBoolean, normalizeVideoResolutionValue, videoResolutionComparisonKey } from "@/lib/video-generation-options";
 import { imageSizePresets } from "@/lib/image-size-presets";
 import { sanitizeVideoPriceQuote, seedancePortraitLabel, seedancePortraitModel } from "@/lib/seedance-portrait";
-import { channelModelProfile, modelOptionName, normalizeModelOptionValue, resolveModelChannel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
+import { channelModelDisplayName, channelModelProfile, modelOptionName, normalizeModelOptionValue, resolveModelChannel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 
 export type ModelInputSummary = {
     textCount: number;
@@ -39,7 +39,10 @@ export function groupModelsByDisplayName(config: AiConfig, models: string[]): Di
     models.forEach((model) => {
         const channel = resolveModelChannel(config, model);
         const label = configuredModelDisplayName(config, model);
-        const key = `${channel.id}\u0000${label.toLocaleLowerCase()}`;
+        const modelId = modelOptionName(model);
+        // Gemini's catalog can reuse a display name for distinct model IDs.
+        const catalogName = seedancePortraitLabel(model) || (channel.apiFormat !== "gemini" ? channelModelProfile(channel, modelId)?.displayName?.trim() : undefined);
+        const key = catalogName ? `${channel.id}\u0000name\u0000${catalogName.toLocaleLowerCase()}` : model;
         const current = groups.get(key);
         if (current) current.models.push(model);
         else groups.set(key, { key, label, models: [model] });
@@ -48,11 +51,9 @@ export function groupModelsByDisplayName(config: AiConfig, models: string[]): Di
 }
 
 export function configuredModelDisplayName(config: AiConfig, value: string) {
-    const portrait = seedancePortraitLabel(value);
-    if (portrait) return portrait;
     const model = modelOptionName(value);
     const channel = resolveModelChannel(config, value);
-    return channelModelProfile(channel, model)?.displayName?.trim() || model;
+    return channelModelDisplayName(channel, model) || model;
 }
 
 // Shared by selection and paid submission, including retries and batch jobs.

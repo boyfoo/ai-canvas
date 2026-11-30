@@ -1,5 +1,6 @@
-import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { modelOptionName, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 import { VIDEO_DURATION_OPTIONS, videoAspectDimensions } from "@/lib/video-generation-options";
+import { isVolcengineArkVideoProtocol } from "@/lib/model-protocols";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
@@ -39,11 +40,11 @@ const seedancePixels = {
 } as const;
 
 export function isSeedanceVideoConfig(config: AiConfig | Pick<AiConfig, "model" | "videoModel" | "baseUrl">) {
-    if ("channels" in config && resolveModelChannel(config, config.model || config.videoModel).provider_id === "ark-video") return true;
     const requestConfig = "channels" in config ? resolveModelRequestConfig(config, config.model || config.videoModel) : config;
     // Agent Plan 图片与视频共用 /api/plan/v3；按协议排除图片，避免 Seedream 误判为 Seedance。
     if ("interfaceType" in requestConfig) {
         const interfaceType = requestConfig.interfaceType;
+        if (typeof interfaceType === "string" && isVolcengineArkVideoProtocol(interfaceType)) return true;
         if (interfaceType === "volcengine-ark-image" || interfaceType === "volcengine-ark-agent-plan-image") return false;
     }
     return isSeedanceVideoModel(modelOptionName(requestConfig.model || requestConfig.videoModel)) || isArkPlanBaseUrl(requestConfig.baseUrl || "");

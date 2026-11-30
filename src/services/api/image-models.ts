@@ -2,10 +2,9 @@ import { sanitizeChannelModelCatalogItem, type ChannelModelCatalogItem } from "@
 import { createChannelTransport } from "@/services/api/channel-transport";
 import { readAxiosError, validateGeminiPayload } from "@/services/api/image-response";
 import { geminiApiUrl, geminiHeaders } from "@/services/api/image-transport";
-
-
+import { cloudRequest } from "@/services/canvas-cloud-client";
 import { buildApiUrl, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
-import { modelProviderDefinition } from "@/lib/model-service-presets";
+import { servicePresetFor } from "@/lib/model-service-presets";
 
 const defaultGeminiConfig: Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat" | "model" | "systemPrompt"> = {
     baseUrl: "https://generativelanguage.googleapis.com",
@@ -15,7 +14,7 @@ const defaultGeminiConfig: Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat" | "
     systemPrompt: "",
 };
 
-type GeminiModelPayload = { models?: Array<{ name?: string }> };
+type GeminiModelPayload = { models?: Array<{ name?: string; displayName?: string }> };
 type OpenAIModelRecord = {
     id?: string;
     name?: string;
@@ -34,7 +33,11 @@ type OpenAIModelPayload = { data?: OpenAIModelRecord[]; error?: { message?: stri
 
 async function fetchOpenAIModelCatalog(config: Pick<ModelChannel, "baseUrl" | "apiKey" | "apiFormat" | "headers" | "credentialRef">, signal?: AbortSignal) {
     const payload = await createChannelTransport(config, "image").get<OpenAIModelPayload>(buildApiUrl(config.baseUrl, "/models"), { signal });
-    return (payload.data || [])
+    return normalizeOpenAIModelCatalog(payload.data || []);
+}
+
+function normalizeOpenAIModelCatalog(models: OpenAIModelRecord[]) {
+    return models
         .map((model) =>
             sanitizeChannelModelCatalogItem({
                 id: model.id || model.name,
@@ -74,16 +77,20 @@ export async function fetchImageModels(config: Pick<AiConfig, "baseUrl" | "apiKe
 export type ChannelModelFetchResult = { models: string[]; catalog: ChannelModelCatalogItem[] };
 
 export async function fetchChannelModels(channel: ModelChannel, signal?: AbortSignal): Promise<ChannelModelFetchResult> {
-    const provider = modelProviderDefinition(channel);
-    if (provider.presetCatalog) {
-        const catalog = provider.presetCatalog();
+    if (servicePresetFor(channel) === "ark") {
+        const query = new URLSearchParams({ channel_id: channel.id });
+        const { models } = await cloudRequest<{ models: OpenAIModelRecord[] }>(`/ark/catalog?${query}`, { signal });
+        const catalog = normalizeOpenAIModelCatalog(models);
         return { models: catalog.map(item => item.id), catalog };
     }
     if (channel.apiFormat === "gemini") {
         const payload = await createChannelTransport(channel, "image").get<GeminiModelPayload>(geminiApiUrl({ ...defaultGeminiConfig, ...channel }), { signal, headers: geminiHeaders(channel) });
         validateGeminiPayload(payload);
-        const models = (payload.models || []).map(model => model.name?.replace(/^models\//, "")).filter((id): id is string => Boolean(id)).sort();
-        return { models, catalog: models.map(id => ({ id })) };
+        const catalog = (payload.models || [])
+            .map((model) => sanitizeChannelModelCatalogItem({ id: model.name?.replace(/^models\//, ""), displayName: model.displayName }))
+            .filter((item): item is ChannelModelCatalogItem => item !== null)
+            .sort((left, right) => left.id.localeCompare(right.id));
+        return { models: catalog.map(({ id }) => id), catalog };
     }
     const catalog = await fetchOpenAIModelCatalog(channel, signal);
     return { models: catalog.map(item => item.id).sort(), catalog };

@@ -1,6 +1,6 @@
 import { canonicalize } from "json-canonicalize";
 import { DEFAULT_CANVAS_BACKGROUND_MODE } from "@/lib/canvas/canvas-appearance";
-import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
+import { remapCanvasReferences, type CanvasIdMaps } from "@/lib/canvas/canvas-id-remap";
 import type { CloudAccount } from "@/lib/user-session";
 import { ApiError } from "@/services/api/request";
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
@@ -49,8 +49,8 @@ export async function loginCloudWorkspace(input: { username: string; password: s
 }
 
 export type CloudCanvasRow = {
-    id: string;
-    project_id: string;
+    id: number;
+    project_id: number;
     project_title: string;
     canvas_title: string;
     revision: number;
@@ -59,8 +59,8 @@ export type CloudCanvasRow = {
     settings_json: string;
 };
 
-type NodeRow = {
-    id: string;
+type NodeRow<Id = number> = {
+    id: Id;
     type: CanvasNodeData["type"];
     title: string;
     x: number;
@@ -68,23 +68,23 @@ type NodeRow = {
     width: number;
     height: number;
     sort_order: number;
-    parent_node_id: string | null;
-    version_owner_node_id: string | null;
+    parent_node_id: Id | null;
+    version_owner_node_id: Id | null;
     data_json: string;
 };
 
-type ConnectionRow = {
-    id: string;
-    from_node_id: string;
-    to_node_id: string;
+type ConnectionRow<Id = number> = {
+    id: Id;
+    from_node_id: Id;
+    to_node_id: Id;
     from_handle_id: string | null;
     to_handle_id: string | null;
     sort_order: number;
     data_json: string;
 };
 
-type ClipRow = {
-    id: string;
+type ClipRow<Id = number> = {
+    id: Id;
     track_id: string;
     start_ms: number;
     duration_ms: number;
@@ -100,7 +100,7 @@ type CloudCanvasGraph = {
 };
 
 export type CloudCanvasRevision = {
-    id: string;
+    id: number;
     revision: number;
     created_at: string;
     title: string;
@@ -121,7 +121,7 @@ function canvasSettings(project: CanvasProject) {
     return canonicalize({ projectId, folderId, chatSessions, activeChatId, starterMode, appearance, backgroundMode, showImageInfo, directorScenes });
 }
 
-function encodeNode(node: CanvasNodeData, sort_order: number): NodeRow {
+function encodeNode(node: CanvasNodeData, sort_order: number): NodeRow<string> {
     const { id, type, title, position, width, height, parentId, createdAt, updatedAt, metadata } = node;
     const { versionStackOwnerId, ...data } = metadata ?? {};
     return {
@@ -132,7 +132,7 @@ function encodeNode(node: CanvasNodeData, sort_order: number): NodeRow {
     };
 }
 
-function encodeConnection(connection: CanvasConnection, sort_order: number): ConnectionRow {
+function encodeConnection(connection: CanvasConnection, sort_order: number): ConnectionRow<string> {
     const { id, fromNodeId, toNodeId, fromHandleId, toHandleId, ...settings } = connection;
     return {
         id, from_node_id: fromNodeId, to_node_id: toNodeId,
@@ -141,17 +141,17 @@ function encodeConnection(connection: CanvasConnection, sort_order: number): Con
     };
 }
 
-function encodeClip(clip: TimelineClip, sort_order: number): ClipRow {
+function encodeClip(clip: TimelineClip, sort_order: number): ClipRow<string> {
     const { id, trackId, startMs, durationMs, ...settings } = clip;
     return { id, track_id: trackId, start_ms: Math.round(startMs), duration_ms: Math.round(durationMs), sort_order, data_json: canonicalize(settings) };
 }
 
-function graphToProject({ canvas, nodes, connections, timeline }: CloudCanvasGraph): CanvasProject {
+function graphToProject({ canvas, nodes, connections, timeline }: CloudCanvasGraph): CanvasProject & { workspaceProjectId: string } {
     const settings = JSON.parse(canvas.settings_json) as Partial<CanvasSettings>;
     return {
         ...settings,
-        id: canvas.id,
-        workspaceProjectId: canvas.project_id,
+        id: String(canvas.id),
+        workspaceProjectId: String(canvas.project_id),
         title: canvas.project_title,
         canvasTitle: canvas.canvas_title || undefined,
         revision: canvas.revision,
@@ -167,22 +167,22 @@ function graphToProject({ canvas, nodes, connections, timeline }: CloudCanvasGra
             const data = JSON.parse(node.data_json) as NodeSettings;
             return {
                 ...data,
-                id: node.id, type: node.type, title: node.title,
+                id: String(node.id), type: node.type, title: node.title,
                 position: { x: node.x, y: node.y }, width: node.width, height: node.height,
-                parentId: node.parent_node_id ?? undefined,
-                metadata: node.version_owner_node_id ? { ...data.metadata, versionStackOwnerId: node.version_owner_node_id } : data.metadata,
+                parentId: node.parent_node_id === null ? undefined : String(node.parent_node_id),
+                metadata: node.version_owner_node_id ? { ...data.metadata, versionStackOwnerId: String(node.version_owner_node_id) } : data.metadata,
             };
         }),
         connections: connections.slice().sort(byOrder).map((connection) => ({
             ...JSON.parse(connection.data_json) as ConnectionSettings,
-            id: connection.id, fromNodeId: connection.from_node_id, toNodeId: connection.to_node_id,
+            id: String(connection.id), fromNodeId: String(connection.from_node_id), toNodeId: String(connection.to_node_id),
             fromHandleId: connection.from_handle_id ?? undefined, toHandleId: connection.to_handle_id ?? undefined,
         })),
         timeline: timeline ? {
             ...JSON.parse(timeline.settings_json) as Omit<TimelineProject, "clips">,
             clips: timeline.clips.slice().sort(byOrder).map((clip) => ({
                 ...JSON.parse(clip.data_json) as ClipSettings,
-                id: clip.id, trackId: clip.track_id, startMs: clip.start_ms, durationMs: clip.duration_ms,
+                id: String(clip.id), trackId: clip.track_id, startMs: clip.start_ms, durationMs: clip.duration_ms,
             })),
         } : undefined,
     };
@@ -206,7 +206,7 @@ function timelineSettings({ clips: _clips, ...settings }: TimelineProject) {
     return canonicalize(settings);
 }
 
-export function cloudCanvasPatch(project: CanvasProject, baseline: CanvasProject, checkpoint = false) {
+function draftCanvasPatch(project: CanvasProject, baseline: CanvasProject, checkpoint = false) {
     const nodes = diffRows(project.nodes.map(encodeNode), baseline.nodes.map(encodeNode));
     const connections = diffRows(project.connections.map(encodeConnection), baseline.connections.map(encodeConnection));
     let timeline;
@@ -237,8 +237,65 @@ export function cloudCanvasPatch(project: CanvasProject, baseline: CanvasProject
 }
 
 export function canvasCloudContentMatches(project: CanvasProject, baseline: CanvasProject) {
-    const { base_revision: _revision, ...changes } = cloudCanvasPatch(project, baseline);
+    const { base_revision: _revision, ...changes } = draftCanvasPatch(project, baseline);
     return !Object.values(changes).some((value) => value !== undefined);
+}
+
+function committedIds(rows: readonly { id: string }[], aliases: Readonly<Record<string, number>>) {
+    return new Map(rows.map(({ id }) => {
+        const formalId = Object.hasOwn(aliases, id) ? aliases[id] : Number(id);
+        if (!Number.isSafeInteger(formalId) || formalId < 1) throw new Error("已保存的画布缺少正式记录 ID");
+        return [id, formalId];
+    }));
+}
+
+export function cloudCanvasPatch(project: CanvasProject, baseline: CanvasProject, aliases: CanvasIdMaps, checkpoint: boolean) {
+    const draft = draftCanvasPatch(project, baseline, checkpoint);
+    const nodes = committedIds(baseline.nodes, aliases.nodes);
+    const connections = committedIds(baseline.connections, aliases.connections);
+    const clips = committedIds(baseline.timeline?.clips ?? [], aliases.clips);
+    const referenceIds = (current: readonly { id: string }[], known: Map<string, number>, previous: Readonly<Record<string, number>>) => {
+        const references = new Map(Object.entries(previous));
+        current.forEach(({ id }) => { if (!known.has(id)) references.delete(id); });
+        return Object.fromEntries(references);
+    };
+    const maps: CanvasIdMaps = {
+        nodes: referenceIds(project.nodes, nodes, aliases.nodes),
+        connections: referenceIds(project.connections, connections, aliases.connections),
+        clips: referenceIds(project.timeline?.clips ?? [], clips, aliases.clips),
+        drawings: aliases.drawings,
+    };
+    const json = (value: string) => canonicalize(remapCanvasReferences(JSON.parse(value), maps));
+    const nodeId = (id: string) => nodes.get(id) ?? id;
+    return {
+        ...draft,
+        settings_json: draft.settings_json === undefined ? undefined : json(draft.settings_json),
+        upsert_nodes: draft.upsert_nodes?.map((row): NodeRow<string | number> => ({
+            ...row,
+            id: nodeId(row.id),
+            parent_node_id: row.parent_node_id === null ? null : nodeId(row.parent_node_id),
+            version_owner_node_id: row.version_owner_node_id === null ? null : nodeId(row.version_owner_node_id),
+            data_json: json(row.data_json),
+        })),
+        delete_node_ids: draft.delete_node_ids?.map((id) => nodes.get(id)!),
+        upsert_connections: draft.upsert_connections?.map((row): ConnectionRow<string | number> => ({
+            ...row,
+            id: connections.get(row.id) ?? row.id,
+            from_node_id: nodeId(row.from_node_id),
+            to_node_id: nodeId(row.to_node_id),
+            data_json: json(row.data_json),
+        })),
+        delete_connection_ids: draft.delete_connection_ids?.map((id) => connections.get(id)!),
+        timeline: draft.timeline && {
+            settings_json: json(draft.timeline.settings_json),
+            upsert_clips: draft.timeline.upsert_clips?.map((row): ClipRow<string | number> => ({
+                ...row,
+                id: clips.get(row.id) ?? row.id,
+                data_json: json(row.data_json),
+            })),
+            delete_clip_ids: draft.timeline.delete_clip_ids?.map((id) => clips.get(id)!),
+        },
+    };
 }
 
 function canvasPath(id: string): `/canvases/${string}` {
@@ -253,17 +310,18 @@ export async function getCloudCanvas(id: string, signal?: AbortSignal) {
     return graphToProject(await cloudRequest<CloudCanvasGraph>(canvasPath(id), { signal }));
 }
 
-export async function createCloudCanvas(project: CanvasProject) {
+export async function createCloudCanvas(project: Pick<CanvasProject, "title" | "canvasTitle" | "projectId" | "appearance" | "backgroundMode">, workspaceProjectId?: string) {
     const canvas = await cloudRequest<CloudCanvasRow>("/canvases", {
         method: "POST",
-        body: { id: project.id, project_id: canvasWorkspaceProjectId(project), project_title: project.title, canvas_title: project.canvasTitle?.trim() ?? "", settings_json: canvasSettings(project) },
+        body: { project_id: workspaceProjectId === undefined ? undefined : Number(workspaceProjectId), project_title: project.title, canvas_title: project.canvasTitle?.trim() ?? "", settings_json: canonicalize({ projectId: project.projectId, appearance: project.appearance, backgroundMode: project.backgroundMode }) },
     });
     return graphToProject({ canvas, nodes: [], connections: [], timeline: null });
 }
 
 export async function patchCloudCanvas(id: string, body: ReturnType<typeof cloudCanvasPatch>) {
-    const result = await cloudRequest<Pick<CloudCanvasRow, "revision" | "updated_at" | "project_title" | "canvas_title">>(canvasPath(id), { method: "PATCH", body });
+    const result = await cloudRequest<Pick<CloudCanvasRow, "revision" | "updated_at" | "project_title" | "canvas_title"> & { id_maps: Omit<CanvasIdMaps, "drawings"> }>(canvasPath(id), { method: "PATCH", body });
     return {
+        idMaps: result.id_maps,
         revision: result.revision,
         updatedAt: cloudUtcTimestamp(result.updated_at),
         title: result.project_title,

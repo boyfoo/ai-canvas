@@ -3,11 +3,10 @@ import { nanoid } from "nanoid";
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { mediaMimeTypeFromName } from "@/lib/media-metadata";
 import { captureVideoPoster, detectVideoAudioTrackFromBlob } from "@/lib/video-poster";
-import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
+import { getResourceBlob, resolveResourceUrl } from "@/services/api/resources";
 import { uploadImage, type MediaUploadOptions, type UploadedImage } from "@/services/image-storage";
 import { createChannelTransport } from "@/services/api/channel-transport";
 import { useConfigStore } from "@/stores/use-config-store";
-import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl } from "@/services/resource-blob-cache";
 import { getStorageProviderBlob, isStorageProviderKey, storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 
 export type UploadedFile = {
@@ -92,17 +91,7 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
     const providerUrl = storageProviderURL(storageKey);
     if (providerUrl) return providerUrl;
     if (!storageKey) return materializeExternalMedia(fallback);
-    const resourceId = resourceIdFromStorageKey(storageKey);
-    if (resourceId) {
-        const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
-        // A native <video> cannot attach the desktop launch token. If the
-        // resource is not already cached, eagerly fetch it through the
-        // authenticated client and hand the player a Blob URL.
-        if (cached) return cached;
-        const hydrated = await cacheResourceObjectUrl(storageKey).catch(() => "");
-        return hydrated || resourceFileUrl(resourceId);
-    }
-    return fallback;
+    return resolveResourceUrl(storageKey, fallback);
 }
 
 // MCP-created generation nodes may contain a provider URL instead of a local
@@ -160,7 +149,7 @@ async function materializeExternalMedia(url: string) {
 
 export async function getMediaBlob(storageKey: string) {
     if (isStorageProviderKey(storageKey)) return getStorageProviderBlob(storageKey);
-    return resourceIdFromStorageKey(storageKey) ? getCachedResourceBlob(storageKey) : null;
+    return getResourceBlob(storageKey);
 }
 
 function readAudioMeta(url: string) {

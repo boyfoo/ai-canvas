@@ -1,7 +1,7 @@
 import { Button, Modal } from "antd";
-import { BrowserTaskAssociation } from "@/components/browser-task-association";
-import { BrowserDraftPromotion } from "@/components/browser-draft-promotion";
-import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
+import { ArkTaskAssociation } from "@/components/ark-task-association";
+import { ArkDraftPromotion } from "@/components/ark-draft-promotion";
+import { isArkGenerationTask } from "@/services/api/ark-tasks";
 import { XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -38,6 +38,9 @@ type CanvasProjectStatusDialogsProps = {
 export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading, taskError, previewNode, clearConfirmOpen, onCloseTask, onCancelTask, onRetrieveTask, retrievingTaskId, onClosePreview, onCancelClear, onConfirmClear }: CanvasProjectStatusDialogsProps) {
     const config = useEffectiveConfig();
     const previewSource = useResolvedPreviewSource(previewNode);
+    const ark = Boolean(task && isArkGenerationTask(task.id));
+    const canAssociate = ark && task?.type === "canvas_video" && !task.providerRequestId && task.stage === "submission_unknown";
+    const canCancel = task && (task.status === "queued" || task.status === "running" && (!ark || task.type === "canvas_video" && task.stage === "submitting"));
     return (
         <>
             <Modal title="任务详情" open={Boolean(task)} footer={null} width="min(920px, calc(100vw - 32px))" onCancel={onCloseTask}>
@@ -63,17 +66,17 @@ export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading,
                             </div>
                         </div>
                         <TaskGenerationParameters inputJson={task.inputJson} theme={theme} />
-                        <BrowserDraftPromotion key={task.id} task={task} />
+                        <ArkDraftPromotion key={task.id} task={task} />
                         {task.error ? <p role="status" className="whitespace-pre-wrap break-words">{task.error}</p> : null}
-                        {isBrowserGenerationTask(task.id) && !task.providerRequestId && ["submitting", "submission_unknown"].includes(task.stage || "") && <BrowserTaskAssociation key={task.id} taskId={task.id} />}
-                        {isBrowserGenerationTask(task.id) && task.providerRequestId && <TaskDetailItem label="方舟任务 ID" value={task.providerRequestId} />}
-                        {onRetrieveTask && canRecoverTaskOutcome(readTaskOutcome(task)) ? (
+                        {canAssociate && <ArkTaskAssociation key={task.id} taskId={task.id} onAssociated={onRetrieveTask} />}
+                        {ark && task.providerRequestId && <TaskDetailItem label="方舟任务 ID" value={task.providerRequestId} />}
+                        {onRetrieveTask && (!ark || task.stage !== "submission_unknown") && canRecoverTaskOutcome(readTaskOutcome(task)) ? (
                             <div className="flex flex-wrap items-center justify-between gap-3">
                                 <p>查询原任务并取回生成结果，不会重新生成。</p>
                                 <Button loading={retrievingTaskId === task.id} onClick={() => onRetrieveTask(task)}>取回结果</Button>
                             </div>
                         ) : null}
-                        {onCancelTask && (task.status === "queued" || task.status === "running") ? (
+                        {onCancelTask && canCancel ? (
                             <div className="flex justify-end">
                                 <Button danger icon={<XCircle className="size-4" />} onClick={() => onCancelTask(task)}>
                                     取消任务
@@ -154,7 +157,7 @@ function useResolvedPreviewSource(node: CanvasNodeData | null) {
         }
         setSource("");
         const resolve = node.type === CanvasNodeType.Image ? resolveImageUrl : resolveMediaUrl;
-        void resolve(node.metadata.storageKey, fallback, { cacheMiss: true })
+        void resolve(node.metadata.storageKey, fallback)
             .then((resolved) => { if (!cancelled) setSource(resolved || fallback); })
             .catch(() => { if (!cancelled) setSource(fallback); });
         return () => { cancelled = true; };
@@ -188,6 +191,8 @@ function taskParameterRows(inputJson?: string) {
         return [] as Array<{ label: string; value: string }>;
     }
     const config = asRecord(input.config);
+    const parameters = asRecord(input.parameters);
+    const options = asRecord(parameters.options);
     const rows: Array<{ label: string; value: string }> = [];
     const add = (label: string, value: unknown) => {
         if (value === undefined || value === null || value === "") return;
@@ -202,6 +207,14 @@ function taskParameterRows(inputJson?: string) {
     add("音色", config.audioVoice);
     add("音频格式", config.audioFormat);
     add("音频速度", config.audioSpeed);
+    add("尺寸 / 比例", parameters.ratio || parameters.size);
+    add("分辨率", parameters.resolution || parameters.quality);
+    add("秒数", parameters.duration);
+    add("生成数量", parameters.count);
+    add("生成声音", booleanLabel(parameters.generate_audio));
+    add("水印", booleanLabel(parameters.watermark));
+    add("样片模式", booleanLabel(options.draft ?? parameters.draft));
+    add("返回尾帧", booleanLabel(options.return_last_frame ?? parameters.return_last_frame));
     addReference("引用图片", input.referenceImages, "图片");
     addReference("引用视频", input.referenceVideos, "视频");
     addReference("引用音频", input.referenceAudios, "音频");

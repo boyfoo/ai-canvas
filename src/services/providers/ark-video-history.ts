@@ -1,14 +1,13 @@
-import { createChannelTransport } from "@/services/api/channel-transport";
-import { buildApiUrl, type ModelChannel } from "@/stores/use-config-store";
+import { cloudRequest } from "@/services/canvas-cloud-client";
 
 export type ArkVideoHistoryTask = {
     id: string;
     model: string;
     status: string;
     content?: { video_url?: string; last_frame_url?: string } | null;
-    /** 方舟原始 Unix 时间戳，单位为秒。 */
-    created_at?: number;
-    updated_at?: number;
+    /** 服务端返回 UTC 时间。 */
+    created_at?: string;
+    updated_at?: string;
     duration?: number;
     resolution?: string;
     ratio?: string;
@@ -16,7 +15,7 @@ export type ArkVideoHistoryTask = {
     error?: { code?: string; message?: string } | null;
     execution_expires_after?: number;
     frames?: number;
-    framespersecond?: number;
+    frames_per_second?: number;
     generate_audio?: boolean;
     output_format?: string;
     priority?: number;
@@ -51,18 +50,15 @@ function optionalStringFields(value: unknown, fields: string[]): boolean {
 }
 
 /** 只读取渠道云端任务，不轮询生成、不下载媒体，也不写入本地记录。 */
-export async function listArkVideoHistory(channel: ModelChannel, request: ArkVideoHistoryRequest, signal?: AbortSignal): Promise<ArkVideoHistoryPage> {
+export async function listArkVideoHistory(channelId: string, request: ArkVideoHistoryRequest, signal?: AbortSignal): Promise<ArkVideoHistoryPage> {
     signal?.throwIfAborted();
     if (![request.page_num, request.page_size].every(value => Number.isInteger(value) && value >= 1 && value <= 500)) {
         throw new Error("方舟历史页码和每页数量须为 1 至 500 的整数");
     }
-    const query = new URLSearchParams({ page_num: String(request.page_num), page_size: String(request.page_size) });
-    if (request.status?.trim()) query.set("filter.status", request.status.trim());
-    if (request.task_id?.trim()) query.append("filter.task_ids", request.task_id.trim());
-    const payload = await createChannelTransport(channel, "video").get<ArkVideoHistoryPage>(
-        buildApiUrl(channel.baseUrl, `/contents/generations/tasks?${query}`),
-        { signal, timeout_ms: 20_000 },
-    );
+    const query = new URLSearchParams({ channel_id: channelId, page_num: String(request.page_num), page_size: String(request.page_size) });
+    if (request.status?.trim()) query.set("status", request.status.trim());
+    if (request.task_id?.trim()) query.set("task_id", request.task_id.trim());
+    const payload = await cloudRequest<ArkVideoHistoryPage>(`/ark/history?${query}`, { signal });
     if (!payload || typeof payload !== "object" || !Array.isArray(payload.items) || !Number.isSafeInteger(payload.total) || payload.total < 0) {
         throw new Error("方舟历史接口未返回有效的任务列表及总数");
     }

@@ -1,10 +1,11 @@
-import { resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 import { withOpenAIPromptCacheKey } from "@/lib/openai-prompt-cache";
 
 import type { AiTextMessage, RequestOptions, ResponseFunctionTool, ResponseInputMessage, ToolChoice, ToolResponseResult } from "@/services/api/image-contracts";
 import { readAxiosError } from "@/services/api/image-response";
 import { toChatCompletionMessages, toChatCompletionToolChoice, toClaudeBody, toGeminiBody, toGeminiToolOptions, toResponseInput, toResponseTool, withSystemMessage } from "@/services/api/image-protocols";
 import { requestGeminiStreamingResponse, requestStreamingChatCompletion, requestStreamingClaude, requestStreamingResponse } from "@/services/api/image-streaming";
+import { runBackendToolGenerationTask } from "@/services/api/generation-task";
 export { buildBackendToolRequests } from "@/services/api/image-protocols";
 export type { AiTextContentPart, AiTextMessage, ResponseFunctionTool, ResponseInputMessage, ResponseToolCall, ToolChoice, ToolResponseResult } from "@/services/api/image-contracts";
 
@@ -13,8 +14,30 @@ function isToolChoiceCompatibilityError(error: unknown) {
     return /tool[_\s-]?choice|thinking\s+mode/i.test(message);
 }
 
+function latestPrompt(messages: ResponseInputMessage[]) {
+    const message = messages.findLast(item => "role" in item && item.role === "user");
+    if (!message || !("content" in message)) return "";
+    return typeof message.content === "string" ? message.content : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+}
+
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
+    const model = config.model || config.textModel;
+    if (resolveModelChannel(config, model).provider_id === "ark") {
+        let observedLength = 0;
+        const result = await runBackendToolGenerationTask({
+            prompt: latestPrompt(messages), config: { ...config, model },
+            messages, tools: [], toolChoice: "auto", signal: options?.signal,
+            onDelta: text => {
+                onDelta(text.slice(observedLength));
+                observedLength = text.length;
+            },
+        });
+        if (result.reasoning) options?.onReasoning?.(result.reasoning);
+        const answer = result.content || "没有返回内容";
+        if (!result.content) onDelta(answer);
+        return answer;
+    }
+    const requestConfig = resolveModelRequestConfig(config, model);
     try {
         if (requestConfig.apiFormat === "gemini") {
             const answer = (await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages), onDelta, options)).content || "没有返回内容";
@@ -62,7 +85,16 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
 }
 
 export async function requestToolResponse(config: AiConfig, messages: ResponseInputMessage[], tools: ResponseFunctionTool[], toolChoice: ToolChoice = "auto", onDelta?: (text: string) => void, options?: RequestOptions): Promise<ToolResponseResult> {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
+    const model = config.model || config.textModel;
+    if (resolveModelChannel(config, model).provider_id === "ark") {
+        const result = await runBackendToolGenerationTask({
+            prompt: latestPrompt(messages), config: { ...config, model },
+            messages, tools, toolChoice, onDelta, signal: options?.signal,
+        });
+        if (result.reasoning) options?.onReasoning?.(result.reasoning);
+        return result;
+    }
+    const requestConfig = resolveModelRequestConfig(config, model);
     try {
         if (requestConfig.apiFormat === "gemini") {
             return await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages, toGeminiToolOptions(tools, toolChoice)), onDelta, options);

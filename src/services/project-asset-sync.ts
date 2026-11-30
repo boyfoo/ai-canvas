@@ -5,8 +5,7 @@ import { parseAssetRecord } from "@/lib/asset-record";
 import { parseBackendGenerationResult, type BackendGenerationResult } from "@/services/api/generation-task";
 import { ApiError } from "@/services/api/request";
 import { getWorkspaceAsset } from "@/services/api/workspace-data";
-import { materializeBrowserGenerationResult } from "@/services/browser-generation-result";
-import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
+import { isArkGenerationTask } from "@/services/api/ark-tasks";
 import type { GenerationTask, GenerationTaskOutput } from "@/services/api/task-center";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { createGenerationTaskMaterializer, createIdempotentMaterializeOutput, materializeEffectKey, type MaterializeGenerationTaskOutput } from "@/services/generation-task-materializer";
@@ -20,7 +19,7 @@ import { flushAssetStorePersistence, useAssetStore, type Asset, type AssetCatego
 import type { CanvasNodeData } from "@/types/canvas";
 import { persistWorkspaceAssetLink } from "@/services/workspace-asset-repository";
 import { workspaceAssetHasCanonicalMediaPersist, workspaceAssetMediaStorageKey } from "@/services/workspace-resource-storage";
-import { getActiveStorageProvider, isStorageProviderKey, storageProviderForUpload, type StorageProvider } from "@/services/storage-provider";
+import { getActiveStorageProvider, isStorageProviderKey, storageProviderForUpload, storageProviderURL, type StorageProvider } from "@/services/storage-provider";
 import { bindBackendConversationMessageResult, type BindBackendConversationMessageRuntime } from "@/services/conversation-generation-consumer";
 import type { StoredCreationConversation } from "@/services/creation-conversation-store";
 
@@ -231,10 +230,16 @@ export async function hydrateBackendGeneratedOutputs(
     }
 }
 
-async function storedGenerationImage(result: NonNullable<BackendGenerationResult["images"]>[number], effectKey: string, scope: string, provider: StorageProvider, signal?: AbortSignal) {
+function arkStoredArtifact(result: { url?: string; storageKey?: string; bytes?: number; mimeType?: string }, mimeType: string) {
+    const url = storageProviderURL(result.storageKey);
+    if (!url || url !== result.url || !result.storageKey || result.bytes === undefined) throw new Error("方舟任务缺少已保存的生成文件");
+    return { url, storageKey: result.storageKey, bytes: result.bytes, mimeType: result.mimeType || mimeType };
+}
+
+async function storedGenerationImage(result: NonNullable<BackendGenerationResult["images"]>[number], effectKey: string, scope: string, provider: StorageProvider, signal?: AbortSignal, ark = false) {
     throwIfAborted(signal);
     const source = { url: result.url || result.dataUrl, storageKey: result.storageKey, mimeType: result.mimeType || "image/png" };
-    const stored = await storeGenerationArtifactWithProvider({ source, mediaType: "image", effectKey, scope, provider, signal });
+    const stored = ark ? arkStoredArtifact(result, source.mimeType) : await storeGenerationArtifactWithProvider({ source, mediaType: "image", effectKey, scope, provider, signal });
     const meta = result.width && result.height ? undefined : await readImageMeta(stored.url, signal);
     throwIfAborted(signal);
     return { ...stored, width: result.width || meta?.width || 1024, height: result.height || meta?.height || 1024 };
@@ -252,6 +257,7 @@ async function storedGenerationMedia(result: { dataUrl: string; url?: string; st
 async function generationOutputAsset(input: Parameters<MaterializeGenerationTaskOutput>[0], scope: string, provider: StorageProvider): Promise<NewAsset> {
     throwIfAborted(input.signal);
     const result = generationTaskResult(input.task);
+    const ark = isArkGenerationTask(input.task.id);
     const metadata = {
         source: "generation-task",
         generationEffectKey: input.effectKey,
@@ -265,7 +271,7 @@ async function generationOutputAsset(input: Parameters<MaterializeGenerationTask
     if (input.output.mediaType === "image") {
         const image = result.images?.[input.output.outputIndex];
         if (!image) throw new Error("生成任务缺少图片输出");
-        const stored = await storedGenerationImage(image, input.effectKey, scope, provider, input.signal);
+        const stored = await storedGenerationImage(image, input.effectKey, scope, provider, input.signal, ark);
         return {
             kind: "image",
             title: "生成图片",
@@ -288,8 +294,20 @@ async function generationOutputAsset(input: Parameters<MaterializeGenerationTask
     if (input.output.mediaType === "video") {
         const video = result.video;
         if (!video) throw new Error("生成任务缺少视频输出");
-        const stored = await storedGenerationMedia(video, input.effectKey, "video", scope, provider, input.signal);
+        const stored = ark
+            ? { ...arkStoredArtifact(video, "video/mp4"), width: video.width, height: video.height, durationMs: video.durationMs }
+            : await storedGenerationMedia(video, input.effectKey, "video", scope, provider, input.signal);
         if (!stored.url) throw new Error("视频结果资源不可用");
+        let lastFrameAssetId: string | undefined;
+        if (ark && video.lastFrame) {
+            const key = `materialize:${input.task.id}:last-frame`;
+            const frame = await storedGenerationImage(video.lastFrame, key, scope, provider, input.signal, true);
+            lastFrameAssetId = await useAssetStore.getState().addGenerationAsset(key, {
+                kind: "image", title: "方舟视频尾帧", coverUrl: frame.url, tags: ["生成", "尾帧"], status: "confirmed", source: "生成任务",
+                metadata: { taskId: input.task.id, canvasId: input.task.projectId, generationEffectKey: key, role: "last_frame" },
+                data: { ...frame, dataUrl: frame.url },
+            }, input.signal);
+        }
         return {
             kind: "video",
             title: "生成视频",
@@ -297,7 +315,7 @@ async function generationOutputAsset(input: Parameters<MaterializeGenerationTask
             tags: ["生成"],
             status: "confirmed",
             source: "生成任务",
-            metadata,
+            metadata: { ...metadata, ...(lastFrameAssetId ? { lastFrameAssetId } : {}) },
             data: {
                 url: stored.url,
                 storageKey: stored.storageKey,
@@ -410,7 +428,6 @@ function generationTaskMaterializer(task: GenerationTask) {
 
 export async function materializeGenerationTaskAssets(task: GenerationTask, signal?: AbortSignal): Promise<GenerationTask> {
     if (task.status !== "succeeded") return task;
-    if (isBrowserGenerationTask(task.id)) return materializeBrowserGenerationResult({ taskId: task.id, canvasId: task.projectId, signal });
     const projected = hasBackendDeliveredGenerationOutputs(task) ? task : projectGenerationTaskResult(task);
     if (!projected.outputs?.length) return projected;
     const provider = storageProviderForUpload();

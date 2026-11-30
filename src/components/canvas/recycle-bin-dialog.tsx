@@ -23,11 +23,11 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
     const deletedProjects = useMemo(() => {
         const local = new Map<string, CanvasProject | undefined>(localDeletedProjects.map((item) => [item.id, item.project]));
         return remoteDeleted.map((item) => ({
-            id: item.id,
+            id: String(item.id),
             title: item.canvas_title ? `${item.project_title} / ${item.canvas_title}` : item.project_title,
             deletedAt: cloudUtcTimestamp(item.deleted_at),
             updatedAt: cloudUtcTimestamp(item.updated_at),
-            project: local.get(item.id),
+            project: local.get(String(item.id)),
         }));
     }, [localDeletedProjects, remoteDeleted]);
 
@@ -87,7 +87,7 @@ export function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: ()
                 await cloudRequest(`/canvases/${encodeURIComponent(id)}/${action}`, { method: action === "purge" ? "DELETE" : "POST" });
                 changed = true;
                 removeDeletedItem(id);
-                setRemoteDeleted((current) => current.filter((item) => item.id !== id));
+                setRemoteDeleted((current) => current.filter((item) => String(item.id) !== id));
                 setSelectedDeleted((current) => current.filter((item) => item !== id));
             }
         } catch (error) {

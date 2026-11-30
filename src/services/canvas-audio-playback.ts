@@ -1,5 +1,4 @@
-import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { resolveMediaUrl } from "@/services/file-storage";
 
 export type CanvasAudioSource = {
     nodeId: string;
@@ -147,7 +146,7 @@ class CanvasAudioPlaybackController {
             error: undefined,
         });
 
-        const url = await resolveAudioSource(source);
+        const url = await resolveMediaUrl(source.storageKey, source.content).catch(() => "");
         if (!this.isCurrent(source, token)) return;
         if (!url) {
             this.update(source.nodeId, { phase: "error", error: "音频资源不可用" });
@@ -252,14 +251,6 @@ class CanvasAudioPlaybackController {
 
 function sameSource(left: CanvasAudioSource, right: CanvasAudioSource) {
     return left.content === right.content && left.storageKey === right.storageKey && left.mimeType === right.mimeType;
-}
-
-async function resolveAudioSource(source: CanvasAudioSource) {
-    if (source.storageKey && resourceIdFromStorageKey(source.storageKey)) {
-        const cached = await cacheResourceObjectUrl(source.storageKey).catch(() => "");
-        return cached || source.content;
-    }
-    return source.content;
 }
 
 function snapshotEqual(left: CanvasAudioPlaybackSnapshot, right: CanvasAudioPlaybackSnapshot) {

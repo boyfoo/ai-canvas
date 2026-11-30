@@ -1,15 +1,15 @@
-import { resolveVideoOperation } from "@/lib/generation-operations";
+import { providerVideoOperations, resolveVideoOperation } from "@/lib/generation-operations";
 import { createClientId } from "@/lib/client-id";
 import { generationParameterInput, providerRequestParameters } from "@/lib/generation-parameters";
 import type { GenerationParameterInput } from "@/lib/generation-parameter-types";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import { modelProviderDefinition } from "@/lib/model-service-presets";
-import { createBrowserGenerationTask, usesBrowserVideoProvider } from "@/services/browser-generation-tasks";
+import { createArkGenerationTask, findArkGenerationTask, type ArkGenerationRequest, type ArkTaskReference } from "@/services/api/ark-tasks";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
 import { readGenerationReferenceBlob } from "@/services/generation-reference-source";
 import { storageProviderForUpload, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey } from "@/services/api/resources";
-import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
+import { createGenerationTask, findGenerationTaskByOperation, notifyCanvasTaskCreated, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
 import { submitGenerationCommand } from "./generation-submission";
 import { configuredImageQualityWhenOmitted, modelCapabilityConfigFor, VIDEO_CAPABILITIES_UNAVAILABLE } from "@/lib/model-capabilities";
 import { seedreamModelConfig } from "@/lib/seedream-image";
@@ -20,10 +20,14 @@ import { portraitGenerationError } from "@/lib/model-selection";
 import { logicalModelIDForConfig, modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
-import { buildBackendToolRequests, type ResponseFunctionTool, type ResponseInputMessage, type ToolChoice, type ToolResponseResult } from "@/services/api/image";
+import { buildBackendToolRequests, toChatCompletionMessages, toChatCompletionToolChoice } from "@/services/api/image-protocols";
+import type { ResponseFunctionTool, ResponseInputMessage, ToolChoice, ToolResponseResult } from "@/services/api/image-contracts";
 import { assertAgentExchangeBudget } from "@/lib/canvas/agent-context-budget";
 import { assertVideoCapability } from "@/services/api/video-validation";
+import { normalizeQuality, resolveSize } from "@/services/api/image-validation";
+import { publicArkMediaUrl } from "@/lib/ark-media-url";
 import { ApiError } from "@/services/api/request";
+import { resolveVideoFrameIds } from "@/lib/video-frame-selection";
 
 export { logicalModelIDForConfig };
 
@@ -88,7 +92,7 @@ type PreparedGenerationReferences = {
     mask?: Awaited<ReturnType<typeof prepareBackendImageReference>>;
 };
 
-// 画布共用任务生命周期；浏览器提供商由本地任务执行层管理。
+// 画布共用任务生命周期，按提供者选择生成任务服务。
 export async function runBackendGenerationTask(
     {
         projectId,
@@ -113,13 +117,9 @@ export async function runBackendGenerationTask(
     dependencies: GenerationTaskDependencies = defaultDependencies,
 ) {
     throwIfAborted(signal);
-    if (usesBrowserVideoProvider({ config, mode })) {
-        const task = await createBrowserGenerationTask({ projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, signal, metadata, onTaskUpdate, clientOperationId, retryOf, attemptGroupId });
-        return parseBackendGenerationResult(await waitForGenerationTask(task.id, { signal, initialTask: task, onTaskUpdate }));
-    }
     assertClientPromptLimit(mode, prompt, config, metadata);
     assertBackendRuntimeConfigured(config, mode);
-    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask, signal });
+    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask, metadata, signal });
     throwIfAborted(signal);
     assertPreparedVideoCapability(mode, config, prepared, metadata);
     return createAndWaitGenerationTask(
@@ -133,7 +133,6 @@ export async function runBackendGenerationTask(
 // 后端自动回填负责，不能让页面 mutation 一直等待供应商完成。
 export async function submitBackendGenerationTask(options: BackendGenerationTaskOptions, dependencies: GenerationTaskDependencies = defaultDependencies): Promise<GenerationTask> {
     throwIfAborted(options.signal);
-    if (usesBrowserVideoProvider(options)) return createBrowserGenerationTask(options);
     assertClientPromptLimit(options.mode, options.prompt, options.config, options.metadata);
     assertBackendRuntimeConfigured(options.config, options.mode);
     const prepared = await prepareGenerationReferences(options);
@@ -157,6 +156,7 @@ type BackendToolGenerationOptions = {
 // 准备和执行复用完全相同的任务协议，准备阶段不提交模型任务。
 export function prepareBackendToolGenerationTask(options: BackendToolGenerationOptions): CreateTaskInput {
     throwIfAborted(options.signal);
+    if (usesArkTasks(options.config, "text")) throw new Error("此宿主工作流需要使用宿主执行服务配置的模型");
     assertAgentExchangeBudget(options.messages, options.tools, options.config.systemPrompt || "");
     const imageKeys = new Set<string>();
     for (const message of options.messages) {
@@ -194,7 +194,9 @@ export function prepareBackendToolGenerationTask(options: BackendToolGenerationO
 }
 
 export async function runBackendToolGenerationTask(options: BackendToolGenerationOptions): Promise<ToolResponseResult> {
-    const task = await createGenerationTask(prepareBackendToolGenerationTask(options));
+    const task = usesArkTasks(options.config, "text")
+        ? await submitArkToolGeneration(options)
+        : await createGenerationTask(prepareBackendToolGenerationTask(options));
     options.onTaskCreated?.(task);
     const completed = await waitForGenerationTask(task.id, { signal: options.signal, initialTask: task, onTextDelta: options.onDelta });
     const result = parseBackendGenerationResult(completed);
@@ -205,10 +207,52 @@ export async function runBackendToolGenerationTask(options: BackendToolGeneratio
     };
 }
 
+async function submitArkToolGeneration(options: BackendToolGenerationOptions) {
+    assertAgentExchangeBudget(options.messages, options.tools, options.config.systemPrompt || "");
+    const channel = resolveModelChannel(options.config, options.config.model);
+    const messages: ResponseInputMessage[] = [];
+    for (const message of options.messages) {
+        if ("type" in message || message.role === "tool" || !Array.isArray(message.content)) {
+            messages.push(message);
+            continue;
+        }
+        const content: typeof message.content = [];
+        for (const part of message.content) {
+            if (part.type === "text") {
+                content.push(part);
+                continue;
+            }
+            const file = part.type === "file_url" ? part.file_url : undefined;
+            if (file && !file.mimeType.startsWith("image/")) throw new Error("当前方舟文本模型的附件仅支持图片");
+            const source = part.type === "image_url" ? part.image_url.url : part.file_url.url;
+            const stored = await prepareBackendImageReference({
+                id: createClientId(), name: file?.name || "参考图片", type: file?.mimeType || "image/png", dataUrl: source,
+                storageKey: resourceIdFromStorageKey(source) ? source : undefined,
+            }, false, options.signal, true);
+            content.push({ type: "image_url", image_url: { url: arkReference(stored).url } });
+        }
+        messages.push({ ...message, content });
+    }
+    const operationId = createClientId();
+    const task = await submitGenerationCommand<ArkGenerationRequest>({
+        channel_id: channel.id,
+        model: modelOptionName(options.config.model),
+        mode: "text",
+        prompt: options.prompt,
+        client_operation_id: operationId,
+        client_context: { source: options.metadata?.source, node_id: options.metadata?.nodeId },
+        parameters: { system_prompt: options.config.systemPrompt, stream: Boolean(options.onDelta) },
+        text_messages: toChatCompletionMessages(messages),
+        text_tools: options.tools,
+        text_tool_choice: options.tools.length ? toChatCompletionToolChoice(options.toolChoice) : undefined,
+    }, operationId, input => createArkGenerationTask(input, options.signal), () => findArkGenerationTask(operationId), () => !options.signal?.aborted);
+    notifyCanvasTaskCreated(task);
+    return task;
+}
+
 export async function runBackendGenerationTaskBatch(options: BackendGenerationTaskOptions & { count: number }, dependencies: GenerationTaskDependencies = defaultDependencies) {
     const count = Math.max(1, Math.min(15, Math.floor(Number(options.count)) || 1));
     throwIfAborted(options.signal);
-    if (usesBrowserVideoProvider(options)) return Promise.allSettled(Array.from({ length: count }, (_, batchIndex) => runBackendGenerationTask({ ...options, clientOperationId: options.retryContextsByBatchIndex?.[batchIndex]?.clientOperationId || createClientId(), metadata: { ...options.metadata, batchIndex, batchCount: count } })));
     assertClientPromptLimit(options.mode, options.prompt, options.config, options.metadata);
     if (options.retryContextsByBatchIndex && options.retryContextsByBatchIndex.length !== count) throw new Error("生成重试批次任务数量不匹配");
     const prepared = await prepareGenerationReferences(options);
@@ -218,6 +262,7 @@ export async function runBackendGenerationTaskBatch(options: BackendGenerationTa
             createAndWaitGenerationTask(
                 {
                     ...options,
+                    ...(usesArkTasks(options.config, options.mode) ? options.retryContextsByBatchIndex?.[batchIndex] : undefined),
                     metadata: { ...options.metadata, batchIndex, batchCount: count },
                 },
                 prepared,
@@ -248,6 +293,7 @@ export function isGenerationTaskCancelled(error: unknown, signal?: AbortSignal) 
 
 function assertBackendRuntimeConfigured(config: AiConfig, mode: BackendGenerationMode) {
     if (resolveGenerationWorkflowExecution(config, mode)) return;
+    if (usesArkTasks(config, mode)) return;
     if (logicalModelIDForConfig(config)) return;
     if (mode === "video" && modelCapabilityConfigFor(config, config.model).videoCapabilitiesUnavailable) throw new Error(VIDEO_CAPABILITIES_UNAVAILABLE);
     const requestConfig = resolveModelRequestConfig(config, config.model);
@@ -272,16 +318,29 @@ async function prepareGenerationReferences({
     referenceVideos = [],
     referenceAudios = [],
     mask,
+    metadata,
     signal,
-}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask" | "signal">): Promise<PreparedGenerationReferences> {
+}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask" | "metadata" | "signal">): Promise<PreparedGenerationReferences> {
     const portraitError = mode === "video" ? portraitGenerationError(config, config.model, config.vquality) : "";
     if (portraitError) throw new Error(portraitError);
+    const ark = usesArkTasks(config, mode);
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
-    const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
-    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, preferArkAssetUrl, signal)));
-    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", signal)));
-    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", signal)));
-    const preparedMask = mask ? await prepareBackendImageReference(mask, false, signal) : undefined;
+    const preferArkAssetUrl = mode === "video" && (ark || usesArkVideoAssetReference(config));
+    if (mode === "video" && ark) {
+        const operation = typeof metadata?.videoEditOperation === "string" ? metadata.videoEditOperation : undefined;
+        const definition = providerVideoOperations(config)?.find(item => item.value === operation);
+        if (definition?.referenceMode === "frames") {
+            const frames = resolveVideoFrameIds(referenceImages.map(item => item.id), {
+                videoStartFrameNodeId: typeof metadata?.videoStartFrameNodeId === "string" ? metadata.videoStartFrameNodeId : undefined,
+                videoEndFrameNodeId: typeof metadata?.videoEndFrameNodeId === "string" ? metadata.videoEndFrameNodeId : undefined,
+            }, definition.frameCount === 2);
+            referenceImages = referenceImages.filter(item => item.id === frames.first || item.id === frames.last);
+        }
+    }
+    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, preferArkAssetUrl, signal, ark)));
+    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", signal, ark)));
+    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", signal, ark)));
+    const preparedMask = mask ? await prepareBackendImageReference(mask, false, signal, ark) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
 
@@ -308,10 +367,18 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
     if (options.mode !== "text") storageProviderForUpload();
     let task: GenerationTask;
     try {
-        task = await submitGenerationCommand(backendGenerationTaskInput({ ...options, clientOperationId: operationId }, prepared), operationId,
-            input => dependencies.createTask(input),
-            dependencies.findTask && projectId ? () => dependencies.findTask!(operationId, projectId) : undefined,
-            () => !signal?.aborted);
+        if (usesArkTasks(options.config, options.mode)) {
+            task = await submitGenerationCommand(arkGenerationInput(options, prepared, operationId), operationId,
+                input => createArkGenerationTask(input, signal),
+                () => findArkGenerationTask(operationId, projectId),
+                () => !signal?.aborted);
+            notifyCanvasTaskCreated(task);
+        } else {
+            task = await submitGenerationCommand(backendGenerationTaskInput({ ...options, clientOperationId: operationId }, prepared), operationId,
+                input => dependencies.createTask(input),
+                dependencies.findTask && projectId ? () => dependencies.findTask!(operationId, projectId) : undefined,
+                () => !signal?.aborted);
+        }
     } catch (error) {
         if (error instanceof ApiError && error.reason === "reference_media_requires_url") {
             throw new Error("当前生成接口需要可访问的公网素材地址，请检查素材和存储设置。", { cause: error });
@@ -322,18 +389,91 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
     return task;
 }
 
-export async function prepareBackendGenerationTask(options: BackendGenerationTaskOptions): Promise<CreateTaskInput> {
-    throwIfAborted(options.signal);
-    assertClientPromptLimit(options.mode, options.prompt, options.config, options.metadata);
-    assertBackendRuntimeConfigured(options.config, options.mode);
-    const prepared = await prepareGenerationReferences(options);
-    throwIfAborted(options.signal);
-    assertPreparedVideoCapability(options.mode, options.config, prepared, options.metadata);
-    return backendGenerationTaskInput(options, prepared);
+function usesArkTasks(config: AiConfig, mode: BackendGenerationMode) {
+    return config.taskWorkflowProvider !== "runninghub" && !resolveGenerationWorkflowExecution(config, mode) && resolveModelChannel(config, config.model).provider_id === "ark";
+}
+
+function arkReference(media: ReferenceImage | ReferenceVideo | ReferenceAudio): ArkTaskReference {
+    if (!media.url) throw new Error("参考素材缺少可访问的地址");
+    return {
+        id: media.id,
+        name: media.name,
+        url: media.url,
+        width: "width" in media ? media.width : undefined,
+        height: "height" in media ? media.height : undefined,
+        bytes: "bytes" in media ? media.bytes : undefined,
+        duration_ms: "durationMs" in media ? media.durationMs : undefined,
+    };
+}
+
+function arkGenerationInput(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences, operationId: string): ArkGenerationRequest {
+    const { config, mode, prompt, metadata } = options;
+    if (mode === "audio") throw new Error("火山方舟连接支持文本、图片和视频生成");
+    if (prepared.mask) throw new Error("当前方舟图片模型不支持蒙版");
+    const channel = resolveModelChannel(config, config.model);
+    const model = modelOptionName(config.model);
+    const profile = channel.modelProfiles?.find(item => item.model === model);
+    const videoOptions = (profile?.protocol ? config.providerOptions?.[profile.protocol] : undefined) ?? profile?.defaultOptions;
+    const contextText = (key: string) => typeof metadata?.[key] === "string" ? metadata[key] as string : undefined;
+    const contextNumber = (key: string) => typeof metadata?.[key] === "number" ? metadata[key] as number : undefined;
+    const parameters = mode === "video"
+        ? {
+            operation: generationOperation({ ...options, ...prepared }),
+            first_frame_id: contextText("videoStartFrameNodeId"),
+            last_frame_id: contextText("videoEndFrameNodeId"),
+            ratio: config.size,
+            resolution: config.vquality,
+            duration: Number(config.videoSeconds),
+            watermark: config.videoWatermark === "true",
+            generate_audio: config.videoGenerateAudio === "true",
+            options: videoOptions,
+        }
+        : mode === "image"
+            ? {
+                size: config.size.includes(":") ? resolveSize(normalizeQuality(config.quality) ?? "medium", config.size) : config.size,
+                quality: config.quality,
+                count: Number(config.count),
+                transparent_background: config.transparentBackground === "true",
+                watermark: config.seedreamWatermark === "true",
+                seedream_mode: config.seedreamMode,
+                seedream_max_images: config.seedreamMaxImages,
+                seedream_optimize: config.seedreamOptimize,
+                seedream_output_format: config.seedreamOutputFormat,
+            }
+            : { system_prompt: config.systemPrompt, enable_thinking: options.enableThinking, stream: options.streamText !== false };
+    return {
+        channel_id: channel.id,
+        model,
+        mode,
+        prompt,
+        canvas_id: options.projectId ? Number(options.projectId) : undefined,
+        client_operation_id: operationId,
+        client_context: {
+            source: contextText("source"),
+            node_id: contextText("nodeId"),
+            scene_id: contextText("sceneId"),
+            conversation_id: contextText("conversationId"),
+            message_id: contextText("messageId"),
+            batch_index: contextNumber("batchIndex"),
+            batch_count: contextNumber("batchCount"),
+            domain_project_id: contextText("domainProjectId"),
+            chapter_id: contextText("chapterId"),
+            shot_id: contextText("shotId"),
+            workflow_step_id: contextText("workflowStepId"),
+            artifact_type: contextText("artifactType"),
+        },
+        parameters,
+        reference_images: prepared.referenceImages.map(arkReference),
+        reference_videos: prepared.referenceVideos.map(arkReference),
+        reference_audios: prepared.referenceAudios.map(arkReference),
+        text_history: options.textHistory,
+        retry_of: options.retryOf,
+        attempt_group_id: options.attemptGroupId,
+    };
 }
 
 function assertPreparedVideoCapability(mode: BackendGenerationMode, config: AiConfig, prepared: PreparedGenerationReferences, metadata?: Record<string, unknown>) {
-    if (mode !== "video") return;
+    if (mode !== "video" || usesArkTasks(config, mode)) return;
     const profile = modelCapabilityConfigFor(config, config.model).video;
     if (!profile) return;
     // Owned workflow resources can carry only a key; the backend reads their
@@ -386,18 +526,19 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     const existing = metadata?.providerOptions && typeof metadata.providerOptions === "object" && !Array.isArray(metadata.providerOptions) ? (metadata.providerOptions as Record<string, unknown>) : {};
     const namespace = existing[protocol] && typeof existing[protocol] === "object" && !Array.isArray(existing[protocol]) ? (existing[protocol] as Record<string, unknown>) : {};
     const requested = { ...defaults, ...namespace };
-    const values = modelProfile && providerGenerationDefinition(modelProviderDefinition(channel).id)
+    const values = modelProfile && providerGenerationDefinition(modelProviderDefinition(channel).id, modelProfile)
         ? providerRequestParameters(channel, modelProfile, requested, generationParameterInput(config, modelProfile, input)) : requested;
     if (!Object.keys(values).length && !Object.keys(existing).length) return metadata;
     return { ...metadata, providerOptions: { [protocol]: values } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", signal?: AbortSignal) {
+async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", signal?: AbortSignal, ark = false) {
     media = await resolveReferenceMediaDuration(media);
     const storedURL = storageProviderURL(media.storageKey);
     if (storedURL) return backendMediaReference(media, { url: storedURL });
     const resourceId = ownedResourceIdFromMediaRef(media.storageKey, media.url);
-    if (!resourceId && /^https?:\/\//i.test(media.url)) return backendMediaReference(media, { url: media.url });
+    const remote = ark ? publicArkMediaUrl(media.url, true) : /^https?:\/\//i.test(media.url) ? media.url : undefined;
+    if (!resourceId && remote) return backendMediaReference(media, { url: remote });
     try {
         const provider = storageProviderForUpload();
         const blob = await readGenerationReferenceBlob(media, kind, signal);
@@ -409,13 +550,14 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl: boolean, signal?: AbortSignal) {
+async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl: boolean, signal?: AbortSignal, ark = false) {
     if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
     const storedURL = storageProviderURL(image.storageKey);
     if (storedURL) return backendImageReference(image, { url: storedURL });
     const source = image.url || image.dataUrl;
     const resourceId = ownedResourceIdFromMediaRef(image.storageKey, source);
-    if (!resourceId && /^https?:\/\//i.test(source)) return backendImageReference(image, { url: source });
+    const remote = ark ? publicArkMediaUrl(source, preferArkAssetUrl) : /^https?:\/\//i.test(source) ? source : undefined;
+    if (!resourceId && remote) return backendImageReference(image, { url: remote });
     try {
         const provider = storageProviderForUpload();
         const blob = await readGenerationReferenceBlob(image, "image", signal);

@@ -1,15 +1,13 @@
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { buildLibTVImagePreviewUrl } from "@/lib/canvas/libtv-import";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { onStorageNamespaceChange } from "@/lib/user-scope";
 import { acquireCanvasVideoPreview, canvasVideoPreviewNeedsHydration } from "@/services/canvas-video-preview";
 import { resolveImageUrl } from "@/services/image-storage";
-import { cacheResourceImagePreviewObjectUrl, cacheResourceObjectUrl } from "@/services/resource-blob-cache";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 /**
- * Small display-only bitmaps for the overview canvas. They are derived from
- * the same cached previews the DOM cards use and never replace the original
- * resource or mutate the canvas document.
+ * Small display-only bitmaps for the overview canvas. The source uses the
+ * same media URL as DOM cards. Only the downscaled drawing stays in memory.
  */
 export type CanvasLodThumbnail = { source: CanvasImageSource; width: number; height: number };
 
@@ -24,12 +22,15 @@ const THUMBNAIL_MAX_SIDE = 256;
 const MAX_ENTRIES = 900;
 const MAX_CONCURRENT_LOADS = 4;
 const FAILED_RETRY_DELAY_MS = 1000;
-// Persisted preview tier shared with the DOM image cards.
-const IMAGE_PREVIEW_TIER = 512;
 
 const entries = new Map<string, Entry>();
 const queue: Array<{ key: string; node: CanvasNodeData }> = [];
 let activeLoads = 0;
+
+onStorageNamespaceChange(() => {
+    entries.clear();
+    queue.length = 0;
+});
 
 export function canvasLodThumbnailKey(node: CanvasNodeData) {
     const metadata = node.metadata;
@@ -126,22 +127,14 @@ async function resolveImageThumbnailUrl(node: CanvasNodeData) {
     const storageKey = metadata?.storageKey || "";
     const content = metadata?.content || "";
     const fallback = metadata?.previewContent || (metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
-    if (resourceIdFromStorageKey(storageKey)) {
-        const large = Math.max(metadata?.naturalWidth || 0, metadata?.naturalHeight || 0) > IMAGE_PREVIEW_TIER;
-        if (large && /^image\/(jpeg|png)$/i.test(metadata?.mimeType || "")) {
-            return cacheResourceImagePreviewObjectUrl(storageKey, IMAGE_PREVIEW_TIER);
-        }
-        return cacheResourceObjectUrl(storageKey);
-    }
-    if (storageKey) return resolveImageUrl(storageKey, fallback);
-    return fallback;
+    return resolveImageUrl(storageKey, fallback);
 }
 
 async function loadVideoThumbnail(node: CanvasNodeData) {
     const previewKey = node.metadata?.videoPreview?.storageKey || "";
     const persisted = canvasNodeVideoPreviewUrl(node);
     if (previewKey) {
-        const url = resourceIdFromStorageKey(previewKey) ? await cacheResourceObjectUrl(previewKey) : await resolveImageUrl(previewKey, persisted);
+        const url = await resolveImageUrl(previewKey, persisted);
         if (url) return rasterize(url);
     }
     if (persisted && !canvasVideoPreviewNeedsHydration(node)) return rasterize(persisted);

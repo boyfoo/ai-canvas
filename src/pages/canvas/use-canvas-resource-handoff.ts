@@ -11,7 +11,8 @@ import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { createStyleProfileSnapshot, resolveStyleProfile, serializeStyleProfile } from "@/lib/canvas/style-profile";
 import { getProject } from "@/services/api/projects";
 import { canReloadCanvasNodeResource, readTaskOutcome } from "@/lib/task-outcome";
-import { queryGenerationTask, recoverTask, type GenerationTask } from "@/services/api/task-center";
+import { isArkGenerationTask } from "@/services/api/ark-tasks";
+import { queryGenerationTask, recoverTask, waitForGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { loadAssetsForUse } from "@/services/local-workspace-sync";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { persistCanvasDocument } from "@/services/local-workspace-repository";
@@ -39,6 +40,7 @@ type UseCanvasResourceHandoffOptions = {
     getCanvasCenter: () => Position;
     createHandoffNodes: (payloads: InsertAssetPayload[], origin: Position) => Promise<CanvasNodeData[]>;
     applyGenerationTaskResult: (nodeId: string, task: GenerationTask, isNodeOwned?: () => boolean) => Promise<void>;
+    rememberGenerationPreview: (task: GenerationTask) => void;
     startGenerationRequest: (targetNodeId: string, originNodeId: string, runningId?: string, controller?: AbortController) => AbortController;
     finishGenerationRequest: (targetNodeId: string, controller: AbortController) => void;
 };
@@ -56,6 +58,7 @@ export function useCanvasResourceHandoff({
     getCanvasCenter,
     createHandoffNodes,
     applyGenerationTaskResult,
+    rememberGenerationPreview,
     startGenerationRequest,
     finishGenerationRequest,
 }: UseCanvasResourceHandoffOptions) {
@@ -309,12 +312,24 @@ export function useCanvasResourceHandoff({
             try {
                 let task = await queryGenerationTask(taskId, { signal: controller.signal });
                 if (!isCurrent()) return;
+                rememberGenerationPreview(task);
                 if (task.status !== "succeeded" || task.stage === "delivery_paused" || task.stage === "delivery_timed_out" || readTaskOutcome(task)?.phase === "retrievable") {
                     task = await recoverTask(taskId, { signal: controller.signal });
                     if (!isCurrent()) return;
                 }
+                if (isArkGenerationTask(taskId) && (task.status === "queued" || task.status === "running")) {
+                    task = await waitForGenerationTask(taskId, { initialTask: task, signal: controller.signal, onTaskUpdate: rememberGenerationPreview });
+                }
+                if (!isCurrent()) return;
                 if (task.status !== "succeeded") throw new Error("原生成任务尚未成功，暂时无法取回结果");
-                await applyGenerationTaskResult(targetNodeId, task, () => !controller.signal.aborted);
+                const targets = isArkGenerationTask(taskId) && node.metadata?.isBatchRoot
+                    ? nodesRef.current.filter(item => item.metadata?.batchRootId === targetNodeId && item.metadata?.taskId === taskId).map(item => item.id)
+                    : [targetNodeId];
+                if (!targets.length) throw new Error("结果已取回，请在生成历史中查看");
+                for (const id of targets) {
+                    if (!isCurrent()) return;
+                    await applyGenerationTaskResult(id, task, isCurrent);
+                }
             } catch (error) {
                 if (!isCurrent()) return;
                 if ((error instanceof Error && error.name === "AbortError")) return;
@@ -342,7 +357,7 @@ export function useCanvasResourceHandoff({
                 finishGenerationRequest(targetNodeId, controller);
             }
         },
-        [applyGenerationTaskResult, finishGenerationRequest, lifetime, message, projectId, setNodes, startGenerationRequest],
+        [applyGenerationTaskResult, finishGenerationRequest, lifetime, message, projectId, rememberGenerationPreview, setNodes, startGenerationRequest],
     );
 
     return {

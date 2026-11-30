@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import { useQueryClient } from "@tanstack/react-query";
 import { App } from "antd";
 import { startOperation } from "@/stores/use-operation-progress";
+import type { CanvasGenerationPreviews } from "@/components/canvas/canvas-generation-preview-context";
 
 import { generationTaskNodeId } from "@/lib/canvas/canvas-generation-task-sync";
 import { canRecoverTaskOutcome, readTaskOutcome } from "@/lib/task-outcome";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { bindBackendCanvasGenerationResult, CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "@/services/canvas-generation-consumer";
-import { findGenerationTaskByOperation, recoverTask, subscribeGenerationTasks, type GenerationTask } from "@/services/api/task-center";
+import { isArkGenerationTask } from "@/services/api/ark-tasks";
+import { findGenerationTaskByOperation, recoverTask, subscribeGenerationTasks, waitForGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { useTaskDetails } from "@/hooks/use-task-details";
 import type { CanvasNodeData } from "@/types/canvas";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -113,7 +115,7 @@ export async function recoverCanvasGenerationTaskNode(input: {
         if (input.completed.projectId && input.completed.projectId !== input.projectId) throw new Error("生成任务不属于当前画布");
         if (!isCurrentProject()) return;
         if (input.completed.status === "failed" || input.completed.status === "cancelled") {
-            throw new Error(input.completed.error || (input.completed.status === "cancelled" ? "任务已取消" : "任务失败"));
+            throw Object.assign(new Error(input.completed.error || (input.completed.status === "cancelled" ? "任务已取消" : "任务失败")), { code: input.completed.errorCode });
         }
         if (!input.continuationOnly) {
             if (!isCurrentProject()) return;
@@ -191,10 +193,27 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
     const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
     const [taskDetail, setTaskDetail] = useState<GenerationTask | null>(null);
     const [retrievingTaskId, setRetrievingTaskId] = useState<string | null>(null);
+    const [previews, setPreviews] = useState<CanvasGenerationPreviews>();
     const retrievalRef = useRef<object | null>(null);
     const taskDetailQuery = useTaskDetails(taskDetail?.id, projectId);
 
-    useEffect(() => setTaskDetail(null), [projectId]);
+    useEffect(() => {
+        setTaskDetail(null);
+        setPreviews(current => current?.canvasId === projectId ? current : undefined);
+    }, [projectId]);
+
+    const rememberGenerationPreview = useCallback((task: GenerationTask) => {
+        const preview = task.preview;
+        if (!preview || task.projectId !== projectId || projectIdRef.current !== projectId) return;
+        setPreviews(current => {
+            if (current?.canvasId === projectId && current.tasks.has(task.id)) return current;
+            // Keep the first playback source for this editor session. The task
+            // consumer can save the permanent result without changing it.
+            const tasks = new Map(current?.canvasId === projectId ? current.tasks : undefined);
+            tasks.set(task.id, preview);
+            return { canvasId: projectId, tasks };
+        });
+    }, [projectId]);
 
     const startGenerationRequest = useCallback((targetNodeId: string, originNodeId: string, runningId = originNodeId, controller = new AbortController()) => {
         const previous = generationRequestsRef.current.get(targetNodeId);
@@ -232,6 +251,7 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
     const bindGenerationTask = useCallback(
         (targetNodeId: string, task: GenerationTask) => {
             if (projectIdRef.current !== projectId) return;
+            rememberGenerationPreview(task);
             const current = task.type === "canvas_image" || nodesRef.current.some((node) => node.id === targetNodeId)
                 ? nodesRef.current
                 : useCanvasStore.getState().openProject(projectId)?.nodes ?? nodesRef.current;
@@ -244,7 +264,7 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
             // by the earlier nodesRef snapshot.
             setNodes(current => projectIdRef.current === projectId ? canvasGenerationTaskNodes(current, targetNodeId, task) : current);
         },
-        [nodesRef, projectId, setNodes],
+        [nodesRef, projectId, rememberGenerationPreview, setNodes],
     );
 
     const applyGenerationTaskResult = useCallback(
@@ -258,7 +278,7 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
                 if (canRecoverTaskOutcome(outcome) && isCurrentCanvas()) {
                     setNodes((current) => current.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, taskOutcome: outcome } } : node)));
                 }
-                throw new Error(task.error || (task.status === "cancelled" ? "任务已取消" : "任务失败"));
+                throw Object.assign(new Error(task.error || (task.status === "cancelled" ? "任务已取消" : "任务失败")), { code: task.errorCode });
             }
             let saving: ReturnType<typeof startOperation> | undefined;
             try {
@@ -298,17 +318,28 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
         const signal = consumerControllerRef.current.signal;
         setRetrievingTaskId(task.id);
         try {
-            const recoveredTask = await recoverTask(task.id, { signal });
+            const recovery = await recoverTask(task.id, { signal });
+            if (signal.aborted) return;
+            rememberGenerationPreview(recovery);
+            const recoveredTask = isArkGenerationTask(task.id) && (recovery.status === "queued" || recovery.status === "running")
+                ? await waitForGenerationTask(task.id, { initialTask: recovery, signal, onTaskUpdate: rememberGenerationPreview })
+                : recovery;
             if (signal.aborted) return;
             await queryClient.cancelQueries({ queryKey: ["task-details", projectId, task.id] });
             if (signal.aborted) return;
             queryClient.setQueryData(["task-details", projectId, task.id], (current: { task: GenerationTask; logs: unknown[] } | undefined) => ({ task: recoveredTask, logs: current?.logs ?? [] }));
             if (recoveredTask.status === "succeeded" || readTaskOutcome(recoveredTask)?.phase === "ready") {
-                const node = nodesRef.current.find((item) => item.metadata?.taskId === task.id);
-                if (!node) throw new Error("视频已取回，请在生成历史中查看");
-                await applyGenerationTaskResult(node.id, recoveredTask);
+                const matchingNodes = nodesRef.current.filter((item) => item.metadata?.taskId === task.id);
+                const targets = isArkGenerationTask(task.id) && recoveredTask.type === "canvas_image"
+                    ? matchingNodes.filter((item) => !item.metadata?.isBatchRoot)
+                    : matchingNodes.slice(0, 1);
+                if (!targets.length) throw new Error("结果已取回，请在生成历史中查看");
+                for (const node of targets) {
+                    if (signal.aborted) return;
+                    await applyGenerationTaskResult(node.id, recoveredTask, () => !signal.aborted);
+                }
                 if (signal.aborted) return;
-                message.success("视频已取回并放回画布，未重新生成");
+                message.success("生成结果已取回并放回画布");
             } else {
                 message.info("原任务仍在处理中，请稍后再取回结果");
             }
@@ -321,7 +352,7 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
                 setRetrievingTaskId(null);
             }
         }
-    }, [applyGenerationTaskResult, message, nodesRef, projectId, queryClient]);
+    }, [applyGenerationTaskResult, message, nodesRef, projectId, queryClient, rememberGenerationPreview]);
 
     const observeSubscribedGenerationTask = useCallback(
         (taskId: string, signal: AbortSignal, onUpdate?: (task: GenerationTask) => void) =>
@@ -446,14 +477,17 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
                             return;
                         }
                         allowedIdentities.add(taskId);
-                        if (recoveringTaskIdsRef.current.has(taskId)) return;
-                        recoveringTaskIdsRef.current.add(taskId);
+                        // 方舟一条生图任务可能有多个结果节点，共用查询，但分别保存各自的输出。
+                        const sharedOutput = isArkGenerationTask(taskId) && node.type === "image";
+                        if (!sharedOutput && recoveringTaskIdsRef.current.has(taskId)) return;
+                        if (!sharedOutput) recoveringTaskIdsRef.current.add(taskId);
                         const continuationOnly = !node.metadata?.taskId && node.metadata?.agentGenerationContinuation?.taskId === taskId && !discoveredTask;
                         try {
                             const completed = await observeSubscribedGenerationTask(taskId, signal, (task) => {
                                 if (owns() && !continuationOnly) bindGenerationTask(node.id, task);
                             });
                             if (!owns()) return;
+                            if (sharedOutput && node.metadata?.isBatchRoot && completed.status === "succeeded") return;
                             await recoverCanvasGenerationTaskNode({
                                 projectId: startedProjectId,
                                 node,
@@ -493,7 +527,7 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
                                 ),
                             );
                         } finally {
-                            recoveringTaskIdsRef.current.delete(taskId);
+                            if (!sharedOutput) recoveringTaskIdsRef.current.delete(taskId);
                         }
                     } finally {
                         if (recoveringNodesRef.current.get(node.id) === claim) recoveringNodesRef.current.delete(node.id);
@@ -653,6 +687,8 @@ export function useCanvasGeneration({ projectId, projectLoaded, nodes, nodesRef,
         bindGenerationTask,
         finishGenerationRequest,
         openNodeTaskDetails,
+        previews: previews?.canvasId === projectId ? previews : undefined,
+        rememberGenerationPreview,
         retrieveTaskResult,
         retrievingTaskId,
         runningNodeId,

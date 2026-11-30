@@ -66,6 +66,7 @@ import { useCanvasWorkflowInstances } from "./use-canvas-workflow-instances";
 import { workflowDropSlot } from "@/lib/canvas/reusable-workflow-instance";
 import { CanvasProjectWorldLayers } from "./canvas-project-world-layers";
 import { CanvasNodeActionContext, type CanvasNodeActionContextValue } from "@/components/canvas/canvas-node-action-context";
+import { CanvasGenerationPreviewContext } from "@/components/canvas/canvas-generation-preview-context";
 import { CanvasNodeGraphContext, type CanvasNodeGraphContextValue } from "@/components/canvas/canvas-node-graph-context";
 import { CanvasRefreshShell } from "./canvas-refresh-shell";
 import type { CanvasImageEmotionPayload } from "@/components/canvas/canvas-node-emotion-panel";
@@ -564,6 +565,7 @@ function InfiniteCanvasPage() {
         getCanvasCenter,
         createHandoffNodes: createAssetPayloadNodes,
         applyGenerationTaskResult,
+        rememberGenerationPreview: generation.rememberGenerationPreview,
         startGenerationRequest,
         finishGenerationRequest,
     });
@@ -1319,7 +1321,7 @@ function InfiniteCanvasPage() {
     if (!projectLoaded) return <CanvasRefreshShell />;
 
     return (
-        <>
+        <CanvasGenerationPreviewContext.Provider value={versions.preview ? undefined : generation.previews}>
             {projectMenu.deletingCanvas ? <CanvasDeleteConfirmation title="删除画布？"
                 description={`将删除「${projectMenu.deletingCanvasTitle}」，里面的节点和连线也会一起移除。`}
                 onCancel={projectMenu.cancelDeleteCanvas} onConfirm={projectMenu.confirmDeleteCanvas} /> : null}
@@ -1975,6 +1977,6 @@ function InfiniteCanvasPage() {
                     onInstantiate={workflowInstances.add}
                 />
             </main>
-        </>
+        </CanvasGenerationPreviewContext.Provider>
     );
 }

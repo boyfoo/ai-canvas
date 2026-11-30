@@ -74,7 +74,7 @@ export type CanvasHistoryEntry = {
 
 function canvasHistoryEntry(id: string, row: CloudCanvasRevision): CanvasHistoryEntry {
     return {
-        id: row.id,
+        id: String(row.id),
         canvasId: id,
         revision: row.revision,
         title: row.title,

@@ -1,5 +1,5 @@
 import { TaskDetailItem } from "@/pages/canvas/canvas-project-feedback";
-import type { BrowserGenerationSubmission } from "@/services/browser-generation-tasks";
+import type { ArkGenerationSubmission } from "@/services/api/ark-tasks";
 
 const PARAMETER_LABELS: Record<string, string> = {
     model: "提交模型",
@@ -21,10 +21,10 @@ const PARAMETER_LABELS: Record<string, string> = {
     output_format: "输出格式",
 };
 
-/** 历史详情的只读信息区；仅展示调用方提供的安全字段和本地提交参数白名单。 */
+/** 历史详情的只读信息区，仅展示调用方提供的安全字段和提交参数白名单。 */
 export function GenerationHistoryDetails({ fields, submission, prompt, loading = false, error = false, emptyPromptMessage }: {
     fields: Array<{ label: string; value: string }>;
-    submission?: BrowserGenerationSubmission;
+    submission?: ArkGenerationSubmission;
     prompt?: string;
     loading?: boolean;
     error?: boolean;
@@ -49,9 +49,9 @@ export function GenerationHistoryDetails({ fields, submission, prompt, loading =
                     <h2 className="text-sm font-medium">提示词</h2>
                     {savedPrompt !== undefined ? <span className="text-xs text-foreground/45">本应用记录</span> : null}
                 </div>
-                {loading ? <p role="status" className="text-xs text-foreground/55">正在读取本地提交记录…</p> : savedPrompt?.trim() ? (
+                {loading ? <p role="status" className="text-xs text-foreground/55">正在读取提交记录…</p> : savedPrompt?.trim() ? (
                     <div className="max-h-72 select-text overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-surface-hover p-3 text-xs leading-6">{savedPrompt}</div>
-                ) : <p className="text-xs leading-6 text-foreground/55">{error ? "本地提交记录暂时无法读取，请关闭详情后重试。" : savedPrompt !== undefined ? "此任务未记录文字提示词。" : emptyPromptMessage}</p>}
+                ) : <p className="text-xs leading-6 text-foreground/55">{error ? "提交记录暂时无法读取，请关闭详情后重试。" : savedPrompt !== undefined ? "此任务未记录文字提示词。" : emptyPromptMessage}</p>}
             </section>
             <section className="min-w-0">
                 <h2 className="mb-3 text-sm font-medium">任务信息</h2>

@@ -5,16 +5,12 @@ import { scopedStorageKey } from "@/lib/user-scope";
 
 export const INFINITE_CANVAS_DB_NAME = "infinite-canvas";
 export const APP_STATE_STORE_NAME = "app_state";
-export const RESOURCE_BLOBS_STORE_NAME = "resource_blobs";
-export const RESOURCE_BLOB_META_STORE_NAME = "resource_blob_meta";
 export const DRAWING_DOCUMENTS_STORE_NAME = "drawing_documents";
 export const DRAWING_PREVIEWS_STORE_NAME = "drawing_previews";
 export const DRAWING_GENERATION_RENDERS_STORE_NAME = "drawing_generation_renders";
 
 export const INFINITE_CANVAS_OBJECT_STORES = [
     APP_STATE_STORE_NAME,
-    RESOURCE_BLOBS_STORE_NAME,
-    RESOURCE_BLOB_META_STORE_NAME,
     DRAWING_DOCUMENTS_STORE_NAME,
     DRAWING_PREVIEWS_STORE_NAME,
     DRAWING_GENERATION_RENDERS_STORE_NAME,

@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
+import { databaseId } from "./database.ts";
 
 interface OwnerRow extends RowDataPacket {
-    id: string;
+    id: number;
     username: string;
     password_hash: string;
 }
@@ -10,7 +10,9 @@ interface OwnerRow extends RowDataPacket {
 export async function findOwner(database: Pool | PoolConnection): Promise<OwnerRow | undefined> {
     const [rows] = await database.execute<OwnerRow[]>("SELECT id, username, password_hash FROM users LIMIT 2");
     if (rows.length > 1) throw new Error("当前工作区只支持一个登录账号");
-    return rows[0];
+    const owner = rows[0];
+    if (!owner) return undefined;
+    return { ...owner, id: databaseId(owner.id) };
 }
 
 const OWNER_CREATION_LOCK = "SHA2(CONCAT(DATABASE(), '/canvas/create-owner'), 256)";
@@ -27,7 +29,7 @@ export async function insertOwner(pool: Pool, username: string, passwordHash: st
         if (lock?.result !== 1) throw new Error("无法锁定工作区账号创建，请稍后重试");
         acquired = true;
         if (await findOwner(connection)) throw new Error("工作区账号已存在");
-        await connection.execute("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)", [randomUUID(), username, passwordHash]);
+        await connection.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", [username, passwordHash]);
     } finally {
         let released = false;
         if (acquired) {

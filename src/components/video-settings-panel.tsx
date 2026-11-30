@@ -7,7 +7,6 @@ import type { ReactNode } from "react";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceRatio } from "@/lib/seedance-video";
-import { channelSupportsPrivateAssetSync } from "@/lib/model-service-presets";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { formatVideoResolutionLabel, isVideoResolutionMatch, normalizeVideoDuration, sortVideoResolutionOptions, videoAspectDimensions, videoDimensionsForRatioAndResolution, VIDEO_DURATION_MIN } from "@/lib/video-generation-options";
 import { modelCapabilityConfigFor, normalizeVideoValue, resolveVideoRatioValue, resolveVideoResolutionValue, VIDEO_CAPABILITIES_UNAVAILABLE, videoDurationOptions, type VideoCapabilityConfig } from "@/lib/model-capabilities";
@@ -167,8 +166,6 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, he
     });
     const generateAudio = boolConfig(config.videoGenerateAudio, profile.generateAudio.default);
     const watermark = boolConfig(config.videoWatermark, profile.watermark.default);
-    const useArkPrivateAssets = boolConfig(config.videoArkPrivateAssetUpload, true);
-    const canSyncPrivateAssets = channelSupportsPrivateAssetSync(resolveModelChannel(config, config.model), model);
 
     return (
         <ImageSettingsTheme theme={theme}>
@@ -230,13 +227,6 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, he
                         {profile.watermark.supported ? <SwitchRow label="添加水印" checked={watermark} theme={theme} onChange={(checked) => onConfigChange("videoWatermark", String(checked))} /> : null}
                     </div>
                 </SettingGroup>
-                ) : null}
-                {canSyncPrivateAssets ? (
-                    <SettingGroup title="参考图" color={theme.node.muted}>
-                        <div className="rounded-md px-2" style={{ background: theme.toolbar.itemHover }}>
-                            <SwitchRow label="自动同步可信素材（确认拥有使用权）" checked={useArkPrivateAssets} theme={theme} onChange={(checked) => onConfigChange("videoArkPrivateAssetUpload", String(checked))} />
-                        </div>
-                    </SettingGroup>
                 ) : null}
             </div>
         </ImageSettingsTheme>

@@ -11,7 +11,7 @@ import { withGenerationConsumersPaused } from "@/services/generation-consumer-li
 import { hydrateModelConfig } from "@/services/model-config-repository";
 import { hydrateStorageProviderConfig } from "@/services/storage-provider";
 
-export type CloudAccount = { id: string; username: string };
+export type CloudAccount = { id: number; username: string };
 
 export async function applyUserSession(account: CloudAccount, signal?: AbortSignal) {
     // Drain old result writers before changing the persistence namespace or stores.

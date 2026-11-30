@@ -516,6 +516,16 @@ function classifyUnknown(error: unknown, context: GenerationFailureContext): Cla
         if (["node_task_mismatch", "node_mismatch", "canvas_mismatch", "node_deleted"].includes(String(record.reason || ""))) {
             return { category: "result_target_unavailable", status: numericStatus(record.status), fromCode: true, retryable: false };
         }
+        if (record.code === "result_storage_failed") {
+            const dnsIssue = typeof record.message === "string" && /公网访问|服务端 DNS/.test(record.message);
+            return {
+                category: "download_failed",
+                reason: "生成已完成，结果尚未保存",
+                action: dnsIssue ? "请检查服务端 DNS 或代理设置，再点击「继续取回」" : "请检查生成结果的读取与对象存储配置，再点击「继续取回」",
+                fromCode: true,
+                retryable: false,
+            };
+        }
         const backendFailure = backendTaskFailure(record);
         if (backendFailure) return backendFailure;
         if (record.code === "download_failed" || record.code === "result_apply_failed" || record.code === "result_target_unavailable") {

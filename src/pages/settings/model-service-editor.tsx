@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Checkbox, Collapse, Form, Input, Select, Spin, Switch, Tabs, Tag } from "antd";
+import { Alert, Button, Checkbox, Collapse, Form, Input, Select, Spin, Tabs, Tag } from "antd";
 import { Check, KeyRound, Search } from "lucide-react";
 import { ModelLogo } from "@/components/model-logo";
 import { ChannelHeadersEditor, validateChannelHeaders } from "@/components/channel-headers-editor";
 import { fetchChannelModels, type ChannelModelFetchResult } from "@/services/api/image-models";
 import { fetchPluginProviderCatalog } from "@/services/api/plugin-catalog";
 import { mergeFetchedChannelModelProfiles, type ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
+import { ARK_VIDEO_FAMILIES, arkVideoModelCatalog, arkVideoModelProfile } from "@/lib/ark-video-models";
 import {
+    ARK_BASE_URL,
+    ARK_PLAN_BASE_URL,
     CAPABILITY_LABELS,
     MODEL_SERVICE_PRESETS,
+    arkChannelProtocol,
     isTopazUpscaleChannel,
     modelCatalogRequestURL,
     modelProviderDefinition,
-    channelSupportsPrivateAssetSync,
+    providerPresetModelProfile,
     serviceConnectionError,
     serviceModelProfile,
     servicePresetFor,
@@ -21,8 +25,7 @@ import {
 import { modelParameterError } from "@/lib/generation-parameters";
 import { serviceCredentialGuide } from "@/lib/service-credentials";
 import type { ModelProtocolDefinition } from "@/lib/model-protocols";
-import { seedancePortraitLabel } from "@/lib/seedance-portrait";
-import { createModelChannel, isBuiltinBeefAPIChannel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { channelModelDisplayName, createModelChannel, isBuiltinBeefAPIChannel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 import { ChannelModelSettings } from "./channel-model-settings";
 import { getTransportFailureKind } from "@/services/api/request";
 import { ModelDirectTestModal } from "./model-direct-test-modal";
@@ -37,6 +40,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
     const [tab, setTab] = useState(initial && !initial.models.length ? "models" : "connection");
     const [catalog, setCatalog] = useState<ChannelModelCatalogItem[]>(() => (initial?.models || []).map((id) => ({ id })));
     const [catalogOpen, setCatalogOpen] = useState(false);
+    const [catalogSource, setCatalogSource] = useState<"remote" | "preset">("remote");
     const [catalogState, setCatalogState] = useState<"idle" | "success" | "error">("idle");
     const [protocols, setProtocols] = useState<ModelProtocolDefinition[]>([]);
     const [protocolLoading, setProtocolLoading] = useState(true);
@@ -47,14 +51,22 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
     const [query, setQuery] = useState("");
-    const [manualName, setManualName] = useState("");
+    const [manualModelId, setManualModelId] = useState("");
+    const [manualDisplayName, setManualDisplayName] = useState("");
     const [manualCapability, setManualCapability] = useState<ModelCapability>();
     const [manualFamily, setManualFamily] = useState<string>();
     const requestRef = useRef<AbortController | null>(null);
     const alive = useRef(true);
     const provider = modelProviderDefinition(draft);
     const credential = serviceCredentialGuide(draft, protocols);
-    const presetCatalog = provider.catalogSource === "preset";
+    const ark = provider.id === "ark";
+    const plan = ark && draft.baseUrl.trim().replace(/\/+$/, "") === ARK_PLAN_BASE_URL;
+    const canUseSavedArk = !ark || Boolean(initial && !dirty && draft.hasApiKey);
+    const manualPreset = ark ? providerPresetModelProfile(draft, manualModelId.trim()) : undefined;
+    const manualNeedsFamily = ark && manualCapability === "video" && !manualPreset;
+    const manualCapabilities = Object.entries(CAPABILITY_LABELS)
+        .filter(([value]) => !ark || Boolean(arkChannelProtocol(draft, value as ModelCapability)))
+        .map(([value, label]) => ({ value, label }));
     const managed = isBuiltinBeefAPIChannel(draft) || draft.scope === "system";
     const topaz = isTopazUpscaleChannel(draft);
 
@@ -102,6 +114,9 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
             baseUrl: definition.baseUrl,
         });
         setCatalog([]);
+        setManualModelId("");
+        setManualDisplayName("");
+        setManualCapability(undefined);
         setManualFamily(undefined);
         setCatalogState("idle");
         setCatalogOpen(false);
@@ -110,7 +125,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
         setDirty(true);
     };
     const validateConnection = (requireCredential = true, channel = draft) => {
-        const problem = managed ? "" : serviceConnectionError(channel, { protocols, requireCredential }) || validateChannelHeaders(channel.headers);
+        const problem = managed ? "" : serviceConnectionError(channel, { protocols, requireCredential }) || (!ark ? validateChannelHeaders(channel.headers) : "");
         if (problem) {
             setError(problem);
             setTab("connection");
@@ -122,24 +137,27 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
         for (const item of result.catalog) byId.set(item.id, item);
         for (const id of result.models) if (!byId.has(id)) byId.set(id, { id });
         const next = [...byId.values()];
-        const enriched = mergeFetchedChannelModelProfiles({ ...draft, modelProfiles: [] }, result.catalog);
-        const existing = new Set(draft.modelProfiles?.map((item) => item.model));
-        const profiles = next.map((item) => {
-            const profile = serviceModelProfile(draft, item, protocols);
-            const metadata = enriched.find((candidate) => candidate.model === profile.model);
-            return presetCatalog || existing.has(profile.model) || !metadata?.capabilityConfig
-                ? profile
-                : { ...profile, capabilityConfig: metadata.capabilityConfig };
-        });
-        patch({ modelProfiles: profiles });
+        if (!ark) {
+            const enriched = mergeFetchedChannelModelProfiles({ ...draft, modelProfiles: [] }, result.catalog);
+            const existing = new Set(draft.modelProfiles?.map((item) => item.model));
+            const profiles = next.map((item) => {
+                const profile = serviceModelProfile(draft, item, protocols);
+                const metadata = enriched.find((candidate) => candidate.model === profile.model);
+                return existing.has(profile.model) || !metadata?.capabilityConfig
+                    ? profile
+                    : { ...profile, capabilityConfig: metadata.capabilityConfig };
+            });
+            patch({ modelProfiles: profiles });
+        }
         setCatalog(next);
+        setCatalogSource("remote");
         setCatalogState("success");
         setCatalogOpen(true);
         setTab("models");
-        setNotice(presetCatalog ? "预置模型不代表账号已开通；请选择需要使用的模型。" : `已读取 ${result.models.length} 个模型。目录读取与生成验证分别记录。`);
+        setNotice(`已读取 ${result.models.length} 个模型。目录读取与生成验证分别记录。`);
     };
     const fetchModels = async () => {
-        if ((!presetCatalog && !validateConnection()) || topaz) return;
+        if (!canUseSavedArk || !validateConnection() || topaz) return;
         requestRef.current?.abort();
         const request = new AbortController();
         requestRef.current = request;
@@ -157,7 +175,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                     kind === "timeout"
                         ? "模型目录读取超时"
                         : kind === "network"
-                          ? "模型目录请求失败，可能是网络连接或该接口的跨域限制"
+                           ? ark ? "无法连接画布服务，请检查网络后重试" : "模型目录请求失败，可能是网络连接或该接口的跨域限制"
                           : failure instanceof Error
                             ? failure.message
                             : "模型目录读取失败",
@@ -176,37 +194,39 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
         });
     };
     const addManual = () => {
-        const id = manualName.trim();
+        const id = manualModelId.trim();
         if (!id) return;
         if (draft.models.includes(id)) {
             setError("这个模型已启用");
             return;
         }
-        if (provider.families && !manualFamily) {
+        if (manualNeedsFamily && !manualFamily) {
             setError("请选择模型系列");
             return;
         }
-        if (!provider.createProfile && !manualCapability) {
+        if (!manualPreset && !manualCapability) {
             setError("请选择模型类型");
             return;
         }
         let profile: ReturnType<typeof serviceModelProfile>;
         try {
-            profile = provider.createProfile ? provider.createProfile(id, manualFamily) : serviceModelProfile(draft, { id }, protocols, manualCapability);
+            profile = manualPreset || (manualNeedsFamily ? arkVideoModelProfile(id, manualFamily, arkChannelProtocol(draft, "video")) : serviceModelProfile(draft, { id }, protocols, manualCapability));
         } catch (failure) {
             setError(failure instanceof Error ? failure.message : "模型系列与调用 ID 不一致");
             return;
         }
+        const display_name_override = manualDisplayName.trim() || draft.modelProfiles?.find((item) => item.model === id)?.display_name_override;
         setCatalog((current) => (current.some((item) => item.id === id) ? current : [...current, { id, modelType: profile.capability }]));
-        patch({ models: [...draft.models, id], modelProfiles: [...(draft.modelProfiles || []).filter((item) => item.model !== id), profile] });
-        setManualName("");
+        patch({ models: [...draft.models, id], modelProfiles: [...(draft.modelProfiles || []).filter((item) => item.model !== id), { ...profile, display_name_override }] });
+        setManualModelId("");
+        setManualDisplayName("");
         setManualCapability(undefined);
         setManualFamily(undefined);
         if (!profile.protocol) setNotice("请编辑刚添加的模型，选择请求协议。");
     };
     const save = async () => {
         if (!validateConnection()) return;
-        if (!draft.models.length) {
+        if (!ark && !draft.models.length) {
             setError("请至少启用一个模型");
             setTab("models");
             return;
@@ -215,7 +235,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
             ? draft.modelProfiles || []
             : draft.models.map((id) => serviceModelProfile(draft, catalog.find((item) => item.id === id) || { id }, protocols));
         const invalid = profiles.find(
-            (profile) => !profile.protocol || (provider.fixedProtocol && profile.protocol !== provider.fixedProtocol) || modelParameterError(draft, profile),
+            (profile) => !profile.protocol || modelParameterError(draft, profile),
         );
         if (invalid) {
             setError(
@@ -230,17 +250,19 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
             modelProfiles: [...profiles, ...(draft.modelProfiles || []).filter((profile) => !draft.models.includes(profile.model))],
         };
         if (!validateConnection(true, next)) return;
+        const savedDraft = {
+            ...next,
+            name: draft.name.trim() || provider.name,
+            baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
+            apiKey: draft.apiKey.trim(),
+            secretKey: draft.secretKey?.trim(),
+        };
         setSaving(true);
         setError("");
         try {
-            await onSave({
-                ...next,
-                name: draft.name.trim() || provider.name,
-                baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
-                apiKey: draft.apiKey.trim(),
-                secretKey: draft.secretKey?.trim(),
-            });
+            await onSave(savedDraft);
             if (alive.current) {
+                if (ark) setDraft({ ...savedDraft, apiKey: "", hasApiKey: true });
                 setDirty(false);
                 setNotice("连接和模型配置已保存。");
             }
@@ -250,7 +272,9 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
             if (alive.current) setSaving(false);
         }
     };
-    const visibleModels = catalog.filter((item) => `${item.id} ${item.displayName || ""}`.toLowerCase().includes(query.toLowerCase()));
+    const visibleModels = (catalogSource === "preset" ? arkVideoModelCatalog() : catalog)
+        .map((item) => ({ ...item, label: channelModelDisplayName(draft, item.id, item.displayName) || item.id }))
+        .filter((item) => `${item.id} ${item.label}`.toLowerCase().includes(query.toLowerCase()));
 
     return (
         <section className="model-service-editor" aria-label={initial ? `编辑连接 ${initial.name}` : "添加连接"}>
@@ -329,7 +353,23 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                     />
                                                 </Form.Item>
                                             )}
-                                            <Form.Item label="服务地址" tooltip="模型服务的基础地址，例如 https://api.example.com/v1，不要填写具体的生成接口路径。">
+                                            {ark ? <Form.Item label="接入方式">
+                                                <Select
+                                                    aria-label="火山方舟接入方式"
+                                                    value={draft.baseUrl.trim().replace(/\/+$/, "")}
+                                                    options={[{ value: ARK_BASE_URL, label: "方舟 API" }, { value: ARK_PLAN_BASE_URL, label: "Agent Plan" }]}
+                                                    onChange={(baseUrl) => {
+                                                        const changed = { ...draft, baseUrl };
+                                                        const modelProfiles = draft.modelProfiles?.map((profile) => serviceModelProfile(changed, { id: profile.model }, protocols));
+                                                        patch({ baseUrl, apiKey: "", hasApiKey: false, modelProfiles });
+                                                        setCatalog(draft.models.map((id) => ({ id })));
+                                                        setManualCapability(undefined);
+                                                        setManualFamily(undefined);
+                                                        setCatalogOpen(false);
+                                                        setCatalogState("idle");
+                                                    }}
+                                                />
+                                            </Form.Item> : <Form.Item label="服务地址" tooltip="模型服务的基础地址，例如 https://api.example.com/v1，不要填写具体的生成接口路径。">
                                                 <Input
                                                     id={`channel-${draft.id}-base-url`}
                                                     aria-label="服务地址"
@@ -338,8 +378,8 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                     placeholder="https://api.example.com/v1"
                                                     onChange={(event) => patch({ baseUrl: event.target.value })}
                                                 />
-                                            </Form.Item>
-                                            <Collapse
+                                            </Form.Item>}
+                                            {!ark && <Collapse
                                                 ghost
                                                 items={[
                                                     {
@@ -361,20 +401,11 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                                     </Form.Item>
                                                                 )}
                                                                 <ChannelHeadersEditor value={draft.headers} onChange={(headers) => patch({ headers })} />
-                                                                {channelSupportsPrivateAssetSync(draft) && (
-                                                                    <Form.Item label="自动同步可信素材" tooltip="用于原方舟生成通道，需要对应执行服务支持。请确认拥有素材使用权。">
-                                                                        <Switch
-                                                                            aria-label="自动同步可信素材"
-                                                                            checked={draft.syncPrivateAssets !== false}
-                                                                            onChange={(syncPrivateAssets) => patch({ syncPrivateAssets })}
-                                                                        />
-                                                                    </Form.Item>
-                                                                )}
                                                             </div>
                                                         ),
                                                     },
                                                 ]}
-                                            />
+                                            />}
                                         </>
                                     )}
                                 </Form>
@@ -387,19 +418,18 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                 <div className="model-service-models">
                                     <div className="model-service-catalog-header">
                                         <h3>已启用模型</h3>
-                                        {!topaz && (
-                                            <Button loading={busy} disabled={protocolLoading || saving} onClick={() => void fetchModels()}>
-                                                {presetCatalog ? "选择预置模型" : "刷新目录"}
-                                            </Button>
-                                        )}
+                                        {!topaz && <div className="flex flex-wrap items-center gap-2">
+                                            {ark && !plan && <Button disabled={protocolLoading || saving || busy} onClick={() => { setCatalogSource("preset"); setCatalogOpen(true); setQuery(""); }}>选择预置 Seedance</Button>}
+                                            <Button loading={busy} disabled={protocolLoading || saving || !canUseSavedArk} onClick={() => void fetchModels()}>刷新目录</Button>
+                                        </div>}
                                     </div>
                                     {!topaz && (
                                         <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
-                                            <Tag>{presetCatalog ? "内置预设" : "接口目录"}</Tag>
+                                            <Tag>{catalogSource === "preset" && catalogOpen ? "内置预设" : "接口目录"}</Tag>
                                             <span className="text-foreground/50">
-                                                {presetCatalog
+                                                {catalogSource === "preset" && catalogOpen
                                                     ? "预置列表不代表账号已开通"
-                                                    : catalogState === "success"
+                                                    : !canUseSavedArk ? "保存连接后可读取目录并验证模型" : catalogState === "success"
                                                       ? "本次目录读取成功"
                                                       : catalogState === "error"
                                                         ? "本次目录读取失败"
@@ -426,8 +456,8 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                                             onChange={(event) => toggleModel(item.id, event.target.checked)}
                                                         />
                                                         <span>
-                                                            <strong>{seedancePortraitLabel(item.id) || item.displayName || item.id}</strong>
-                                                            {item.displayName && <small>{item.id}</small>}
+                                                            <strong>{item.label}</strong>
+                                                            {item.label !== item.id && <small>{item.id}</small>}
                                                         </span>
                                                     </label>
                                                 ))}
@@ -442,32 +472,42 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                     )}
                                     {!topaz && (
                                         <div className="model-service-manual mb-5">
-                                            <Input
-                                                aria-label="模型 ID"
-                                                placeholder="手动输入 Model ID / Endpoint ID"
-                                                value={manualName}
-                                                disabled={busy}
-                                                onChange={(event) => setManualName(event.target.value)}
-                                                onPressEnter={addManual}
-                                            />
-                                            {provider.families ? (
-                                                <Select
-                                                    aria-label="模型系列"
-                                                    placeholder="模型系列"
-                                                    value={manualFamily}
-                                                    options={provider.families}
-                                                    onChange={setManualFamily}
+                                            <div className="flex min-w-0 flex-col gap-2">
+                                                <Input
+                                                    aria-label="模型 ID"
+                                                    placeholder="手动输入 Model ID / Endpoint ID"
+                                                    value={manualModelId}
+                                                    disabled={busy}
+                                                    onChange={(event) => setManualModelId(event.target.value)}
+                                                    onPressEnter={addManual}
                                                 />
-                                            ) : (
+                                                <Input
+                                                    aria-label="新模型的显示名称"
+                                                    placeholder="显示名称（选填）"
+                                                    value={manualDisplayName}
+                                                    disabled={busy}
+                                                    onChange={(event) => setManualDisplayName(event.target.value)}
+                                                    onPressEnter={addManual}
+                                                />
+                                            </div>
+                                            <div className="flex min-w-0 flex-col gap-2">
                                                 <Select
                                                     aria-label="模型类型"
                                                     placeholder="模型类型"
-                                                    value={manualCapability}
-                                                    options={Object.entries(CAPABILITY_LABELS).map(([value, label]) => ({ value, label }))}
-                                                    onChange={setManualCapability}
+                                                    value={manualPreset?.capability || manualCapability}
+                                                    disabled={Boolean(manualPreset)}
+                                                    options={manualCapabilities}
+                                                    onChange={(capability: ModelCapability) => { setManualCapability(capability); setManualFamily(undefined); }}
                                                 />
-                                            )}
-                                            <Button disabled={busy || protocolLoading || !manualName.trim()} onClick={addManual}>
+                                                {manualNeedsFamily && <Select
+                                                    aria-label="模型系列"
+                                                    placeholder="模型系列"
+                                                    value={manualFamily}
+                                                    options={ARK_VIDEO_FAMILIES}
+                                                    onChange={setManualFamily}
+                                                />}
+                                            </div>
+                                            <Button disabled={busy || protocolLoading || !manualModelId.trim()} onClick={addManual}>
                                                 添加
                                             </Button>
                                         </div>
@@ -482,6 +522,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                         <ChannelModelSettings
                                             channel={draft}
                                             protocols={protocols}
+                                            canVerify={canUseSavedArk}
                                             onChange={(profile) => {
                                                 setDraft((current) => ({ ...current, modelProfiles: [...(current.modelProfiles || []).filter((item) => item.model !== profile.model), profile] }));
                                                 setDirty(true);
@@ -490,7 +531,7 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                                             onRemove={(model) => patch({ models: draft.models.filter((item) => item !== model) })}
                                         />
                                     )}
-                                    {modelCatalogRequestURL(draft) && (
+                                    {!ark && modelCatalogRequestURL(draft) && (
                                         <p className="mt-5 break-all text-xs text-foreground/40">目录地址：{modelCatalogRequestURL(draft)}</p>
                                     )}
                                 </div>
@@ -506,12 +547,12 @@ export function ModelServiceEditor({ initial, onClose, onSave, onDirtyChange }: 
                 </div>
             )}
             <div className="model-service-footer flex-wrap">
-                <span>{dirty ? "更改尚未保存" : "配置已保存"}</span>
+                <span>{dirty ? "更改尚未保存" : initial ? "配置已保存" : "连接尚未保存"}</span>
                 <div>
                     <Button disabled={saving || busy} onClick={onClose}>
                         取消
                     </Button>
-                    {!managed && !topaz && <Button disabled={saving || busy} title="使用当前填写的连接信息检查接口，无需先保存。" onClick={() => { if (validateConnection(false)) setDirectTestOpen(true); }}>检查连接</Button>}
+                    {!managed && !topaz && <Button disabled={saving || busy || !canUseSavedArk} title={ark ? "保存后由后端检查连接" : "使用当前填写的连接信息检查接口，无需先保存。"} onClick={() => { if (validateConnection(false)) setDirectTestOpen(true); }}>检查连接</Button>}
                     <Button type="primary" icon={<Check size={14} />} loading={saving} disabled={busy || protocolLoading || !dirty} onClick={() => void save()}>
                         保存
                     </Button>

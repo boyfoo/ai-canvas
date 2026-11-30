@@ -1,8 +1,13 @@
 import type { ImageCapabilityConfig } from "./model-capabilities";
-import { modelConfigFor, modelConfigsFor } from "./model-config-files";
+import seedream40 from "@/contracts/models/seedream/seedream-4-0/config.json";
+import seedream45 from "@/contracts/models/seedream/seedream-4-5/config.json";
+import seedream50 from "@/contracts/models/seedream/seedream-5-0/config.json";
+import seedream50Flash from "@/contracts/models/seedream/seedream-5-0-flash/config.json";
+import seedream50Pro from "@/contracts/models/seedream/seedream-5-0-pro/config.json";
 
 type SeedreamModelConfig = {
     model: string;
+    name: string;
     family: "pro" | "flash" | "lite" | "4.5" | "4.0";
     model_prefixes?: string[];
     references: { prompt_max_chars: number; max_images: number; max_image_bytes: number };
@@ -18,7 +23,7 @@ type SeedreamModelConfig = {
     generation_defaults: { mode: string; max_images: string; output_format: string; prompt_optimization: string; watermark: string };
 };
 
-const configs = modelConfigsFor<SeedreamModelConfig>("seedream");
+const configs = [seedream40, seedream45, seedream50, seedream50Flash, seedream50Pro] as SeedreamModelConfig[];
 const familyPrefixes = configs
     .flatMap((config) => (config.model_prefixes || []).map((prefix) => ({ prefix, config })))
     .sort((a, b) => b.prefix.length - a.prefix.length);
@@ -26,15 +31,21 @@ const familyPrefixes = configs
 // 与后端 providerpreset.SeedreamFamily 保持同一套识别规则：国内官方型号带
 // doubao- 前缀，去掉后使用最具体的系列前缀，再使用通用 5.0 前缀。
 export function seedreamModelConfig(model = ""): SeedreamModelConfig | undefined {
-    const name = (model.split("::").pop() || "").trim().toLowerCase();
-    const exact = modelConfigFor<SeedreamModelConfig>("seedream", name);
-    if (exact && !exact.model_prefixes) return exact;
+    const name = (model.split("::").pop() || "").trim().toLowerCase().replace(/\./gu, "-");
+    const exact = configs.find(config => config.model === name || config.model === name.replace(/^doubao-/u, ""));
+    if (exact) return exact;
     const familyName = name.replace(/^doubao-/, "");
     return familyPrefixes.find(({ prefix }) => familyName.startsWith(prefix))?.config;
 }
 
 export function seedreamFamily(model = "") {
     return seedreamModelConfig(model)?.family || "";
+}
+
+export function seedreamModelDisplayName(model: string) {
+    const id = model.trim().toLowerCase().replace(/\./gu, "-")
+        .replace(/^(?:doubao|dola)-/u, "").replace(/-(?:\d{6}|\d{8})$/u, "");
+    return configs.find(({ model }) => model === id || (model === "seedream-5-0" && id === "seedream-5-0-lite"))?.name;
 }
 
 export function seedreamGenerationDefaults(model: string) {

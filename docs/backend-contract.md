@@ -1,6 +1,6 @@
 # 后端与宿主合同
 
-[MySQL 云端画布](../README.md#mysql-云端画布) 通过同源 `/canvas-sync` 提供登录、项目与画布、版本记录、回收站、画板和文件登记。文件读写使用工作区配置的对象存储，MySQL 保存文件位置与引用关系。模型目录和底层模型传输直接请求服务商。
+[MySQL 云端画布](../README.md#mysql-云端画布) 通过同源 `/canvas-sync` 提供登录、项目与画布、版本记录、回收站、画板、文件登记和方舟生成任务。方舟请求由 Bun 服务执行。文件读写使用工作区配置的对象存储，MySQL 保存文件位置与引用关系。
 
 本文记录保留的可选工具与尚未改造的业务服务接口。原生桥接已经移除，这些服务功能通过 HTTP 或宿主注入的异步方法接入。原生成任务队列和助手执行尚未全部改为浏览器直连；不要将测试接口数据用于生产执行。
 
@@ -14,6 +14,8 @@
 | --- | --- | --- |
 | 工作区登录 | `/canvas-sync/session` | 服务端读取 `users` 并校验密码哈希，登录成功后签发 JWT |
 | 模型和对象存储设置 | `/canvas-sync/settings/models`、`/canvas-sync/settings/storage` | 按已登录账号读取和加密保存设置，保存时校验版本 |
+| 方舟服务 | `/canvas-sync/ark/catalog`、`/canvas-sync/ark/check`、`/canvas-sync/ark/history` | 查询同账号已保存连接，使用服务端凭证 |
+| 方舟生成 | `/canvas-sync/generation-tasks/*` | 提交、查询、取消、重试、取回、样片转正式和关联未知提交 |
 | 画布 | `/canvas-sync/canvases/*`、`/canvas-sync/deleted-canvases` | 版本检查、历史恢复、回收站和增量保存 |
 | 工作区文件 | `/canvas-sync/files/*`、存储提供者 | 预留、上传确认、删除引用校验和文件读取 |
 | 工具资源 | `/resources/*` | 需要资源 ID 的工具登记对象存储地址，工具资源播放和读取按宿主合同执行 |
@@ -29,7 +31,17 @@
 
 设置接口的 `GET` 返回 `config_json` 和 `revision`，首次读取时分别为 `null` 和 `0`。`PUT` 提交配置 JSON 字符串 `config_json` 及读取到的 `base_revision`，保存成功后返回 `revision`。如果另一页面已保存，接口返回 `409`，页面可重新加载数据库中的设置。
 
+模型设置读取时，方舟连接的 API Key 和请求头在服务端清除，凭证状态以布尔值回显。保存同一连接和 API 地址时，空密钥字段表示沿用原密钥。其他方舟接口接收连接标识，由服务端按登录账号读取 Key。
+
+提交方舟任务使用 `channel_id`、`model`、`mode`、`prompt`、`client_operation_id`，可附 `canvas_id`、`parameters`、`reference_images`、`reference_videos`、`reference_audios`。同账号、同操作标识和同一提交内容返回同一任务。任务 ID 是字符串，任务时间使用 UTC `YYYY-MM-DD HH:mm:ss`。媒体写入对象存储后，任务标记为就绪。恢复取回只处理已提交的任务结果。
+
+方舟已返回媒体地址、对象存储尚未保存正式结果时，任务查询可返回 `preview.images` 或 `preview.video`。图片项含 `output_index`（从 `0` 开始）和 `url`，可附 `width`、`height`。视频项含 `url`，可附 `duration_ms`。临时 HTTPS 地址只供当前画布预览。转存成功后仍通过 `result_json` 返回正式结果，画布继续播放当前可用的临时地址，下次打开时读取正式地址。
+
 画布 API 使用 `project_title` 表示项目名称，使用 `canvas_title` 表示画布名称。`canvas_title` 为空时，前端显示画布序号。`PATCH` 使用 `base_revision` 校验当前画布版本，在事务内更新变更的节点、连线与时间线数据及其关联。画板通过独立接口读写。版本预览保留当时的名称，恢复历史时更新当前画布名称和内容。
+
+`/canvas-sync` 中的正式实体 ID 是 JSON 正安全整数。`POST /canvas-sync/canvases` 省略 `project_id` 时创建项目，指定数字 `project_id` 时在现有项目下创建画布。返回的 `id` 和 `project_id` 由 MySQL 分配。画板通过 `POST /canvas-sync/canvases/{id}/drawings` 创建，后续按返回的数字 `id` 读写。
+
+增量保存时，已存在的实体使用数字 ID，新节点、连线和剪辑片段使用请求内唯一的草稿字符串。连线端点、父节点等字段可以指向同一请求中创建的节点。服务端在事务内分配 ID、解析关联并保存，响应的 `id_maps.nodes`、`id_maps.connections`、`id_maps.clips` 各自记录本次从草稿字符串到正式数字 ID 的对应。浏览器保留本机草稿的引用，后续请求使用这些正式 ID。
 
 `file_references` 按 `canvas_id`、`owner_type`、`owner_id` 和 `file_id` 识别引用。画布仓库校验连线端点和文件归属，在同一事务维护引用关系。文件删除前依据 `file_id` 查找引用。回收站中的画布及版本保留引用，画布永久删除后清理这些引用。
 
@@ -67,7 +79,7 @@ await import("./src/main");
 ## 存储与部署
 
 - 在「设置 → 存储设置」配置存储提供者后即可上传。需要资源 ID 的可选宿主工具使用 `/resources/import` 按提供者 URL 登记输入，画布素材使用同一个对象地址。
-- IndexedDB 用于浏览器草稿、缓存和配置。画布保存状态由 `/canvas-sync` 的写入结果确认。
+- IndexedDB 用于浏览器草稿、画板文档及本地状态。图片和视频通过 URL 使用浏览器的 HTTP 缓存。画布保存状态由 `/canvas-sync` 的写入结果确认。
 - 推荐同源 API。跨域服务必须正确配置 Cookie、CORS、媒体和 SSE；前端不会把 API Token 拼入 URL。
 - 生产前端路由需要 SPA fallback，但 `/api` 不得回退成 HTML。文本 SSE 需要关闭该路径的代理缓冲；不要对全部 API 统一配置长超时。
 - 未提供工具服务时，画布使用 MySQL 正常启动，需要单独部署的工具显示服务未配置。

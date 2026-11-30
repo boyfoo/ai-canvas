@@ -53,8 +53,8 @@ export function createDefaultMediaConversionState(): MediaConversionNodeState {
 
 export function mediaConversionSourceFingerprint(node: CanvasNodeData) {
     const metadata = node.metadata;
+    // 来源节点由 sourceNodeId 单独校验。媒体指纹不随节点从草稿转为正式记录而变化。
     const source = [
-        node.id,
         metadata?.storageKey || "",
         compactSource(metadata?.content || metadata?.previewContent || ""),
         metadata?.mimeType || "",
@@ -68,7 +68,7 @@ export function mediaConversionSourceFingerprint(node: CanvasNodeData) {
         hash ^= source.charCodeAt(index);
         hash = Math.imul(hash, 16777619);
     }
-    return `v1-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+    return `v2-${(hash >>> 0).toString(16).padStart(8, "0")}`;
 }
 
 export function mediaConversionOperationLabel(operation: MediaConversionOperation) {

@@ -2,8 +2,6 @@ import { useEffect, useRef, type RefObject } from "react";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { TimelineClip, TimelineTrack } from "@/types/timeline";
 import { resolveMediaUrl } from "@/services/file-storage";
-import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
 
 export type TimelinePreviewPlaybackOptions = {
     clips: TimelineClip[];
@@ -28,14 +26,6 @@ function mediaSource(clip: TimelineClip, nodes: CanvasNodeData[]) {
     return direct
         ? { storageKey: direct.storageKey || "", fallback: direct.url || direct.dataUrl || direct.content || "" }
         : { storageKey: node?.metadata?.storageKey || "", fallback: node?.metadata?.content || "" };
-}
-
-async function sourceUrl(source: ReturnType<typeof mediaSource>) {
-    if (resourceIdFromStorageKey(source.storageKey)) {
-        const cached = await cacheResourceObjectUrl(source.storageKey).catch(() => "");
-        if (cached) return cached;
-    }
-    return resolveMediaUrl(source.storageKey, source.fallback);
 }
 
 /** Same linear, sequential fade envelopes used by the two timeline exporters. */
@@ -195,7 +185,7 @@ class TimelinePreviewPlayback {
             element.addEventListener("loadedmetadata", record.loaded);
             element.addEventListener("error", record.failed);
             this.audios.set(clip.id, record);
-            void sourceUrl(source).then(url => {
+            void resolveMediaUrl(source.storageKey, source.fallback).then(url => {
                 if (record.disposed || this.disposed) return;
                 if (!url) { record.failed(); return; }
                 element.src = url;

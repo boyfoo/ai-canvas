@@ -1,6 +1,6 @@
 import { generationErrorMessage } from "@/lib/generation-error";
 import { hasCanvasBackend } from "@/lib/canvas-host-config";
-import { browserTaskLogs, cancelBrowserGenerationTask, deleteBrowserGenerationTask, isBrowserGenerationTask, listBrowserGenerationTasks, queryBrowserGenerationTask } from "@/services/browser-generation-tasks";
+import { deleteArkGenerationTask, findArkGenerationTask, isArkGenerationTask, listArkGenerationTasks, queryArkGenerationTask, runArkTaskAction } from "@/services/api/ark-tasks";
 import { GENERATION_RESULT_FETCH_STAGE } from "@/lib/generation-delivery-progress";
 import { ApiError, http, apiBaseURL, type BackendEnvelope, type HttpRequestConfig } from "@/services/api/request";
 import { consumeTaskTextStream, createTaskTextStreamParser, type TaskTextStreamEvent } from "@/services/api/task-text-stream";
@@ -29,6 +29,11 @@ export type GenerationTaskDeliveryProgress = {
     bytesPerSecond: number;
     updatedAt?: number;
     state: "downloading" | "retrying" | "waiting";
+};
+
+export type GenerationTaskPreview = {
+    images?: { outputIndex: number; url: string; width?: number; height?: number }[];
+    video?: { url: string; durationMs?: number };
 };
 
 export type GenerationTask = {
@@ -60,6 +65,8 @@ export type GenerationTask = {
     previewUrl?: string;
     previewKind?: "image" | "video";
     previewPosterUrl?: string;
+    /** 临时预览，供画布在正式文件归档前展示。 */
+    preview?: GenerationTaskPreview;
     inputJson?: string;
     resultJson?: string;
     resultState?: GenerationTaskResultState;
@@ -154,8 +161,8 @@ export type GenerationTaskPageRequest = {
 /** A missing receipt never authorizes another paid generation. */
 export async function findGenerationTaskByOperation(operationId: string, projectId: string, signal?: AbortSignal): Promise<GenerationTask | undefined> {
     if (typeof operationId !== "string" || !operationId.trim()) throw new Error("缺少提交标识，无法查询原任务");
-    const browserTask = (await listBrowserGenerationTasks()).find(task => task.clientOperationId === operationId && task.projectId === projectId);
-    if (browserTask || !hasCanvasBackend()) return browserTask;
+    const arkTask = await findArkGenerationTask(operationId, projectId, signal);
+    if (arkTask || !hasCanvasBackend()) return arkTask;
     try {
         return await http.get<GenerationTask>(`/tasks/by-operation/${encodeURIComponent(operationId)}`, { params: { projectId }, signal });
     } catch (error) {
@@ -202,11 +209,26 @@ export async function listGenerationTasks(limit = 30, options?: { projectId?: st
                     pageSignal,
                 )) ?? [],
         }));
-    const backendTasks = !hasCanvasBackend() && dependencies === defaultGenerationTaskListDependencies ? [] : await collectGenerationTaskPages(backendPageReader, baseRequest, boundedLimit, signal);
-    const browserTasks = await listBrowserGenerationTasks();
+    const includeArk = dependencies === defaultGenerationTaskListDependencies;
+    const includeHost = !includeArk || hasCanvasBackend();
+    const [hostResult, arkResult] = await Promise.allSettled([
+        includeHost ? collectGenerationTaskPages(backendPageReader, baseRequest, boundedLimit, signal) : [],
+        includeArk
+            ? collectGenerationTaskPages((page, pageSignal) => listArkGenerationTasks({
+                canvas_id: page.projectId,
+                active_only: page.activeOnly,
+                limit: page.limit,
+                cursor: page.cursor,
+            }, pageSignal), baseRequest, boundedLimit, signal)
+            : [],
+    ]);
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (arkResult.status === "rejected" && (!includeHost || hostResult.status === "rejected")) throw arkResult.reason;
+    if (hostResult.status === "rejected" && !includeArk) throw hostResult.reason;
+    const backendTasks = hostResult.status === "fulfilled" ? hostResult.value : [];
+    const arkTasks = arkResult.status === "fulfilled" ? arkResult.value : [];
     backendTasks.forEach(task => publishTaskReferenceProgress(task, observationRequest));
-    return [...backendTasks, ...browserTasks]
+    return [...backendTasks, ...arkTasks]
         .filter((task) => !options?.projectId || task.projectId === options.projectId)
         .filter((task) => !options?.activeOnly || task.status === "queued" || task.status === "running")
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id))
@@ -230,7 +252,7 @@ async function collectGenerationTaskPages<T>(readPage: (request: GenerationTaskP
 }
 
 export function queryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
-    if (isBrowserGenerationTask(id)) return queryBrowserGenerationTask(id, options?.signal);
+    if (isArkGenerationTask(id)) return queryArkGenerationTask(id, options?.signal);
     const observationRequest = beginTaskReferenceObservation();
     return http.get<GenerationTask>(`/tasks/${encodeURIComponent(id)}`, { signal: options?.signal }).then(task => {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -333,35 +355,41 @@ export function queryTaskTextReplay(id: string, after = 0) {
 }
 
 export function retryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
-    if (isBrowserGenerationTask(id)) return Promise.reject<GenerationTask>(new Error("请在画布中重新生成，以重新校验素材和参数；未确认的任务请先关联方舟任务 ID"));
+    if (isArkGenerationTask(id)) return runArkTaskAction(id, "retry", options).then(task => { notifyCanvasTaskCreated(task); return task; });
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/retry`, undefined, options);
 }
 
 export function recoverTask(id: string, options?: { signal?: AbortSignal }) {
-    if (isBrowserGenerationTask(id)) return queryBrowserGenerationTask(id, options?.signal);
+    if (isArkGenerationTask(id)) return runArkTaskAction(id, "restore", options);
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/recover`, undefined, options);
 }
 
 export function cancelGenerationTask(id: string) {
-    if (isBrowserGenerationTask(id)) return cancelBrowserGenerationTask(id);
-    return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/cancel`).then((task) => {
+    const cancellation = isArkGenerationTask(id) ? runArkTaskAction(id, "cancel") : http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/cancel`);
+    return cancellation.then((task) => {
         window.dispatchEvent(new CustomEvent("canvas:task-cancelled", { detail: { task } }));
         return task;
     });
 }
 
 export function refreshGenerationTaskStatus(id: string, options?: { signal?: AbortSignal }) {
-    if (isBrowserGenerationTask(id)) return queryBrowserGenerationTask(id, options?.signal);
+    if (isArkGenerationTask(id)) return queryArkGenerationTask(id, options?.signal);
     return http.get<GenerationTask>(`/tasks/${encodeURIComponent(id)}`, { signal: options?.signal });
 }
 
 export function deleteGenerationTask(id: string) {
-    if (isBrowserGenerationTask(id)) return deleteBrowserGenerationTask(id);
+    if (isArkGenerationTask(id)) return deleteArkGenerationTask(id);
     return http.delete<void>(`/tasks/${encodeURIComponent(id)}`);
 }
 
 export async function listTaskLogs(id: string, options?: { signal?: AbortSignal }) {
-    if (isBrowserGenerationTask(id)) return browserTaskLogs(id);
+    if (isArkGenerationTask(id)) {
+        const task = await queryArkGenerationTask(id, options?.signal);
+        return [{
+            id: task.id, taskId: task.id, level: task.error ? "error" : "info", stage: task.stage || task.status,
+            errorCode: task.errorCode, provenance: "task_state", createdAt: task.updatedAt,
+        }] satisfies TaskLog[];
+    }
     const raw = await http.get<Array<{ summary?: unknown; level?: unknown; message?: unknown; payload?: unknown; createdAt?: unknown }>>(`/tasks/${encodeURIComponent(id)}/logs`, { signal: options?.signal });
     return raw.map((log, index) => projectBackendSafeTaskLog(id, log, index));
 }
@@ -420,12 +448,14 @@ export function shouldUseTaskTextEvents(options?: Pick<WaitForGenerationTaskOpti
 }
 
 export async function waitForGenerationTask(id: string, options?: WaitForGenerationTaskOptions) {
-    if (!isBrowserGenerationTask(id) && shouldUseTaskTextEvents(options)) return waitForGenerationTaskTextEvents(id, options || {});
+    const ark = isArkGenerationTask(id);
+    if (!ark && shouldUseTaskTextEvents(options)) return waitForGenerationTaskTextEvents(id, options || {});
     const startedAt = Date.now();
     const intervalMs = options?.intervalMs || 2000;
     let lastTask = options?.initialTask;
     let lastQueryError: unknown;
     let consecutiveFailures = 0;
+    let observedText = options?.initialTask?.textDraft || "";
     // Only the progress this waiter published is cleared on exit, so a second
     // waiter for the same task keeps its own view.
     let publishedDelivery = false;
@@ -450,7 +480,14 @@ export async function waitForGenerationTask(id: string, options?: WaitForGenerat
                 await delay(intervalMs, options?.signal);
                 continue;
             }
-            if (isBrowserGenerationTask(id) && task.stage === "submission_unknown") throw Object.assign(new Error(task.error || "提交结果未确认，请关联原方舟任务"), { code: "submission_uncertain", taskOutcome: task.outcome });
+            if (ark && task.stage === "submission_unknown") throw Object.assign(new Error(task.error || "提交结果未确认，请关联原方舟任务"), { code: "submission_uncertain", taskOutcome: task.outcome });
+            if (ark && options?.onTextDelta && task.type === "canvas_text") {
+                const text = task.status === "succeeded" && task.resultJson ? (JSON.parse(task.resultJson) as { text?: string }).text : task.textDraft;
+                if (typeof text === "string" && text !== observedText) {
+                    options.onTextDelta(text);
+                    observedText = text;
+                }
+            }
             if (task.status === "queued" || task.status === "running") {
                 const progress = task.delivery?.outputs[0];
                 if (progress) {
@@ -642,7 +679,7 @@ function delay(ms: number, signal?: AbortSignal) {
     });
 }
 
-function notifyCanvasTaskCreated(task: GenerationTask) {
+export function notifyCanvasTaskCreated(task: GenerationTask) {
     if (typeof window === "undefined" || !task.projectId) return;
     window.dispatchEvent(new CustomEvent("canvas:task-created", { detail: { task } }));
 }

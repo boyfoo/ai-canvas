@@ -1,5 +1,6 @@
 {
   "model": "seedream-5-0",
+  "name": "Seedream 5.0 Lite",
   "family": "lite",
   "model_prefixes": [
     "seedream-5-0-"

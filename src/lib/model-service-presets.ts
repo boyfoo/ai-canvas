@@ -1,36 +1,30 @@
 import type { ModelChannel, ModelCapability } from "@/stores/use-config-store";
 import { buildApiUrl } from "@/stores/use-config-store";
 import { defaultModelCapabilityConfig } from "@/lib/model-capabilities";
-import { inferProtocolCapabilityFromModel, isVolcengineArkVideoProtocol, type ModelProtocolDefinition } from "@/lib/model-protocols";
-import { hasCanvasBackend } from "@/lib/canvas-host-config";
+import { inferProtocolCapabilityFromModel, type ModelProtocol, type ModelProtocolDefinition } from "@/lib/model-protocols";
 import { catalogEndpointCapability, type ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
 import { serviceCredentialGuide } from "@/lib/service-credentials";
-import { ARK_VIDEO_MODELS, arkVideoModelCatalog, arkVideoModelProfile } from "@/lib/ark-video-models";
+import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
+import { arkVideoModelProfile } from "@/lib/ark-video-models";
+import { ARK_BASE_URL, ARK_PLAN_BASE_URL, isArkServiceUrl, officialArkEndpoint } from "@/lib/ark-endpoint";
 
 export type ProviderDefinition = {
-    id: "compatible" | "openai" | "gemini" | "ark" | "ark-video";
+    id: "compatible" | "openai" | "gemini" | "ark";
     name: string;
     subtitle: string;
     icon: string;
     baseUrl: string;
     apiFormat: ModelChannel["apiFormat"];
-    catalogSource: "remote" | "preset";
-    generationExecution: "browser" | "task-service";
     protocols: Partial<Record<ModelCapability, string>>;
-    fixedProtocol?: string;
-    families?: Array<{ value: string; label: string }>;
-    createProfile?: (model: string, family?: string) => NonNullable<ModelChannel["modelProfiles"]>[number];
-    privateAssets?: boolean;
-    presetCatalog?: () => ChannelModelCatalogItem[];
-    diagnosticPath?: string;
 };
 
+export { ARK_BASE_URL, ARK_PLAN_BASE_URL };
+
 export const MODEL_SERVICE_PRESETS: ProviderDefinition[] = [
-    { id: "compatible", name: "第三方模型服务", subtitle: "自定义兼容服务", icon: "OpenAI", baseUrl: "", apiFormat: "openai", catalogSource: "remote", generationExecution: "task-service", protocols: { text: "chat-completion", image: "openai-image", audio: "openai-audio" } },
-    { id: "openai", name: "OpenAI", subtitle: "文本 · 图片", icon: "OpenAI", baseUrl: "https://api.openai.com/v1", apiFormat: "openai", catalogSource: "remote", generationExecution: "task-service", protocols: { text: "openai-response", image: "openai-image", video: "newapi", audio: "openai-audio" } },
-    { id: "gemini", name: "Google Gemini", subtitle: "文本 · 图片", icon: "Gemini", baseUrl: "https://generativelanguage.googleapis.com", apiFormat: "gemini", catalogSource: "remote", generationExecution: "task-service", protocols: { text: "gemini-generate-content", image: "gemini-image", video: "gemini-veo" } },
-    { id: "ark", name: "火山方舟", subtitle: "文本 · 图片 · 视频", icon: "Volcengine", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "openai", catalogSource: "remote", generationExecution: "task-service", privateAssets: true, diagnosticPath: "/contents/generations/tasks", protocols: { text: "chat-completion", image: "volcengine-ark-image", video: "volcengine-ark-video" } },
-    { id: "ark-video", name: "火山方舟(视频版)", subtitle: "Seedance 视频 · 浏览器直连", icon: "Volcengine", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "openai", catalogSource: "preset", generationExecution: "browser", protocols: { video: "volcengine-ark-video" }, fixedProtocol: "volcengine-ark-video", families: ARK_VIDEO_MODELS.map(item => ({ value: item.family, label: item.name })), createProfile: arkVideoModelProfile, presetCatalog: arkVideoModelCatalog, diagnosticPath: "/contents/generations/tasks" },
+    { id: "compatible", name: "第三方模型服务", subtitle: "自定义兼容服务", icon: "OpenAI", baseUrl: "", apiFormat: "openai", protocols: { text: "chat-completion", image: "openai-image", audio: "openai-audio" } },
+    { id: "openai", name: "OpenAI", subtitle: "文本 · 图片", icon: "OpenAI", baseUrl: "https://api.openai.com/v1", apiFormat: "openai", protocols: { text: "openai-response", image: "openai-image", video: "newapi", audio: "openai-audio" } },
+    { id: "gemini", name: "Google Gemini", subtitle: "文本 · 图片", icon: "Gemini", baseUrl: "https://generativelanguage.googleapis.com", apiFormat: "gemini", protocols: { text: "gemini-generate-content", image: "gemini-image", video: "gemini-veo" } },
+    { id: "ark", name: "火山方舟", subtitle: "文本 · 图片 · 视频", icon: "Volcengine", baseUrl: ARK_BASE_URL, apiFormat: "openai", protocols: { text: "chat-completion", image: "volcengine-ark-image", video: "volcengine-ark-video" } },
 ];
 export type ModelServicePresetId = typeof MODEL_SERVICE_PRESETS[number]["id"];
 export const CAPABILITY_LABELS: Record<ModelCapability, string> = { text: "文本", image: "图片", video: "视频", audio: "音频" };
@@ -45,7 +39,7 @@ export function servicePresetFor(channel: ModelChannel): ModelServicePresetId {
         const host = new URL(channel.baseUrl).hostname;
         if (host === "api.openai.com") return "openai";
         if (host === "generativelanguage.googleapis.com") return "gemini";
-        if (/^ark\.[a-z0-9-]+\.volces\.com$/.test(host) || host === "ark.ap-southeast.bytepluses.com") return "ark";
+        if (isArkServiceUrl(channel.baseUrl)) return "ark";
     } catch { /* An unfinished connection has no provider identity yet. */ }
     return "compatible";
 }
@@ -54,33 +48,40 @@ export function modelProviderDefinition(channel: ModelChannel): ProviderDefiniti
     return MODEL_SERVICE_PRESETS.find(item => item.id === servicePresetFor(channel))!;
 }
 
-export function providerPresetModelProfile(channel: ModelChannel, model: string) {
-    const provider = modelProviderDefinition(channel);
-    return provider.createProfile && provider.presetCatalog?.().some(item => item.id === model) ? provider.createProfile(model) : undefined;
+export function arkChannelProtocol(channel: Pick<ModelChannel, "baseUrl">, capability: ModelCapability): ModelProtocol | undefined {
+    const plan = channel.baseUrl.trim().replace(/\/+$/, "") === ARK_PLAN_BASE_URL;
+    if (capability === "video") return plan ? "volcengine-ark-agent-plan-video" : "volcengine-ark-video";
+    if (capability === "image") return plan ? "volcengine-ark-agent-plan-image" : "volcengine-ark-image";
+    if (capability === "text" && !plan) return "chat-completion";
 }
 
-export function channelSupportsPrivateAssetSync(channel: ModelChannel, model?: string): boolean {
-    const provider = modelProviderDefinition(channel);
-    if (!provider.privateAssets || provider.generationExecution !== "task-service" || !hasCanvasBackend()) return false;
-    return (channel.modelProfiles || []).some(profile => channel.models.includes(profile.model)
-        && (!model || profile.model === model) && profile.capability === "video" && isVolcengineArkVideoProtocol(profile.protocol)
-        && (profile.capabilityConfig?.video?.references.maxImages || 0) > 0);
+export function providerPresetModelProfile(channel: ModelChannel, model: string) {
+    if (servicePresetFor(channel) !== "ark") return undefined;
+    const protocol = arkChannelProtocol(channel, "video");
+    const family = protocol === "volcengine-ark-agent-plan-video" ? arkPlanVideoFamily(model) : undefined;
+    if (!arkVideoModelConfigFor(model, family)) return undefined;
+    return arkVideoModelProfile(model, family, protocol);
 }
 
 // Endpoint metadata is a hint, only resolve to protocols the host actually offers.
 export function serviceModelProfile(channel: ModelChannel, item: ChannelModelCatalogItem, protocols: ModelProtocolDefinition[], explicitCapability?: ModelCapability): NonNullable<ModelChannel["modelProfiles"]>[number] {
     const existing = channel.modelProfiles?.find((profile) => profile.model === item.id);
-    const provider = modelProviderDefinition(channel);
-    if (provider.createProfile) {
+    const provider = servicePresetFor(channel);
+    if (provider === "ark") {
         const preset = providerPresetModelProfile(channel, item.id);
-        // 错配配置保留在编辑器中供用户显式修正；提交时仍拒绝，不在读取时改写数据。
-        if (existing && preset && existing.provider_model_family !== preset.provider_model_family) return existing;
-        return { ...existing, ...provider.createProfile(item.id, existing?.provider_model_family) };
+        const capability = preset?.capability || explicitCapability || existing?.capability || item.modelType || catalogEndpointCapability(item) || inferProtocolCapabilityFromModel(item.id);
+        const protocol = arkChannelProtocol(channel, capability);
+        const family = existing?.provider_model_family;
+        const displayName = existing?.displayName || item.displayName || preset?.displayName;
+        if (preset) return { ...existing, ...preset, displayName };
+        if (capability === "video" && arkVideoModelConfigFor(item.id, family)) {
+            return { ...existing, ...arkVideoModelProfile(item.id, family, protocol), displayName };
+        }
+        return { ...existing, model: item.id, displayName, capability, protocol, authType: undefined, capabilityConfig: protocol ? defaultModelCapabilityConfig(protocol, item.id) : undefined };
     }
     if (existing?.protocol && !explicitCapability) {
         const definition = protocols.find((protocol) => protocol.value === existing.protocol && protocol.enabled !== false);
-        if (definition && definition.authType !== existing.authType) return { ...existing, authType: definition.authType };
-        return existing;
+        return { ...existing, displayName: existing.displayName?.trim() || item.displayName, authType: definition ? definition.authType : existing.authType };
     }
     const fullvideoFull = ["sd-native-full-2.0", "sd-native-full-2.5", "原生不卡人脸-全参2.0", "原生不卡人脸-全参2.5"].includes(item.id);
     const capability = explicitCapability || existing?.capability || item.modelType || catalogEndpointCapability(item) || (fullvideoFull ? "video" : inferProtocolCapabilityFromModel(item.id));
@@ -116,6 +117,10 @@ export function serviceConnectionError(channel: ModelChannel, options?: { protoc
         if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return "请填写不含账号、查询参数或片段的 HTTP(S) 服务地址";
         if (/\/(chat\/completions|responses|images\/generations|models)\/?$/i.test(url.pathname)) return "请填写服务的基础地址，不要包含模型或生成接口路径";
     } catch { return "请填写完整的服务地址，例如 https://api.example.com/v1"; }
+    if (servicePresetFor(channel) === "ark") {
+        if (!officialArkEndpoint(channel.baseUrl)) return "请选择火山方舟的官方服务地址";
+        if (channel.headers?.length) return "火山方舟连接不支持自定义请求头";
+    }
     if (options?.requireCredential !== false) {
         const credential = serviceCredentialGuide(channel, options?.protocols);
         if (credential.conflict) return credential.conflict;
@@ -129,13 +134,9 @@ export function serviceConnectionError(channel: ModelChannel, options?: { protoc
 }
 
 export function modelCatalogRequestURL(channel: ModelChannel) {
-    if (!channel.baseUrl.trim() || modelCatalogSource(channel) === "preset") return "";
+    if (!channel.baseUrl.trim()) return "";
     try {
         if (channel.apiFormat === "gemini") return `${channel.baseUrl.replace(/\/+$/, "").replace(/\/v1beta$/, "")}/v1beta/models`;
         return buildApiUrl(channel.baseUrl, "/models");
     } catch { return ""; }
-}
-
-export function modelCatalogSource(channel: Pick<ModelChannel, "provider_id">): "remote" | "preset" {
-    return MODEL_SERVICE_PRESETS.find(item => item.id === channel.provider_id)?.catalogSource || "remote";
 }

@@ -2,8 +2,7 @@ import { nanoid } from "nanoid";
 import { readImageMeta } from "@/lib/image-utils";
 import { mediaMimeTypeFromName } from "@/lib/media-metadata";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { isResourceUrl, resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
-import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl } from "@/services/resource-blob-cache";
+import { getResourceBlob, isResourceUrl, resolveResourceUrl } from "@/services/api/resources";
 import { getStorageProviderBlob, isStorageProviderKey, storageProviderForUpload, storageProviderURL, storeProviderFile, type StorageProvider } from "@/services/storage-provider";
 
 export type UploadedImage = {
@@ -40,26 +39,13 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
     }
 }
 
-export async function resolveImageUrl(storageKey?: string, fallback = "", options?: { cacheMiss?: boolean }) {
-    if (!storageKey) return fallback;
-    const providerUrl = storageProviderURL(storageKey);
-    if (providerUrl) return providerUrl;
-    const resourceId = resourceIdFromStorageKey(storageKey);
-    if (resourceId) {
-        const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
-        if (cached) return cached;
-        if (options?.cacheMiss) {
-            const populated = await cacheResourceObjectUrl(storageKey).catch(() => "");
-            if (populated) return populated;
-        }
-        return resourceFileUrl(resourceId);
-    }
-    return fallback;
+export async function resolveImageUrl(storageKey?: string, fallback = "") {
+    return storageProviderURL(storageKey) ?? resolveResourceUrl(storageKey, fallback);
 }
 
 export async function getImageBlob(storageKey: string) {
     if (isStorageProviderKey(storageKey)) return getStorageProviderBlob(storageKey);
-    return resourceIdFromStorageKey(storageKey) ? getCachedResourceBlob(storageKey) : null;
+    return getResourceBlob(storageKey);
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string; name?: string; type?: string; mimeType?: string }) {

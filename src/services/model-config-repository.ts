@@ -1,5 +1,5 @@
 import { cloudRequest } from "@/services/canvas-cloud-client";
-import { defaultConfig, normalizeConfigSnapshot, type AiConfig } from "@/stores/use-config-store";
+import { defaultConfig, normalizeConfigSnapshot, redactSavedArkChannel, type AiConfig } from "@/stores/use-config-store";
 
 export type ModelConfigPersistenceState = {
     status: "idle" | "hydrating" | "saving" | "saved" | "error" | "conflict";
@@ -143,7 +143,24 @@ const repository = createModelConfigRepository({
 });
 
 export const hydrateModelConfig = repository.hydrate;
-export const commitModelConfig = repository.commit;
+let savedArkConfig: AiConfig | undefined;
+
+export function commitModelConfig(config: AiConfig) {
+    if (config === savedArkConfig) {
+        savedArkConfig = undefined;
+        return Promise.resolve();
+    }
+    return repository.commit(config);
+}
+
+/** Key 只随主动保存发送，写入成功后交给全局状态的配置已脱敏。 */
+export async function saveArkModelConfig(config: AiConfig): Promise<AiConfig> {
+    await repository.commit(config);
+    await requireModelConfigSaved();
+    const publicConfig = { ...config, channels: config.channels.map(redactSavedArkChannel) };
+    savedArkConfig = publicConfig;
+    return publicConfig;
+}
 export const flushModelConfig = repository.flush;
 export const getModelConfigPersistenceState = repository.getState;
 export const subscribeModelConfigPersistence = repository.subscribe;

@@ -1,6 +1,7 @@
 import { beefAPIVideoContract, isBeefAPIEndpoint } from "./beefapi-video-contracts";
 import { modelConfigFor } from "./model-config-files";
 import { arkVideoModelConfigFor } from "./providers/ark-video-capabilities";
+import { isVolcengineArkVideoProtocol } from "./model-protocols";
 import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 
 export type VideoModelOperationConfig = {
@@ -19,9 +20,9 @@ export function videoModelConfigFor(config: AiConfig): VideoModelConfig | undefi
     const selection = config.model || config.videoModel;
     const model = modelOptionName(selection);
     const channel = resolveModelChannel(config, selection);
-    if (channel.provider_id === "ark-video") {
-        const family = channel.modelProfiles?.find((item) => item.model === model)?.provider_model_family;
-        return arkVideoModelConfigFor(model, family);
+    const profile = channel.modelProfiles?.find((item) => item.model === model);
+    if (channel.provider_id === "ark" && profile?.capability === "video" && isVolcengineArkVideoProtocol(profile.protocol)) {
+        return arkVideoModelConfigFor(model, profile.provider_model_family);
     }
     const request = resolveModelRequestConfig(config, selection);
     const contract = beefAPIVideoContract(model);

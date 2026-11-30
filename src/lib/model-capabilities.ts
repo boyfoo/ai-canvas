@@ -1,3 +1,4 @@
+export { videoReferencesForOperation, videoDurationRequirement, videoDurationAllowed } from "@/lib/video-capability-validation";
 import { arkVideoReferenceCapabilities as overlayOfficialSeedance2References } from "@/lib/providers/ark-video-capabilities";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import { isVolcengineArkVideoProtocol, modelProtocolCapability, type ModelProtocol, type ModelProtocolWorkflow } from "@/lib/model-protocols";
@@ -389,9 +390,6 @@ export function versionedVideoCapability(value: unknown, version: string | undef
     return video;
 }
 
-export function videoReferencesForOperation(profile: VideoCapabilityConfig, operation: string): VideoCapabilityConfig["references"] {
-    return { ...profile.references, ...profile.operationReferences?.[operation] };
-}
 
 // Keep explicit pixel presets for each resolution tier so the settings panel can
 // switch between 1K, 2K and 4K without silently converting the requested ratio.
@@ -774,7 +772,7 @@ export function modelCapabilityConfigFor(
     // capability object while retaining the legacy entry as a fallback.
     const profile = channel?.modelProfiles?.find((item) => item.model === modelName && item.capabilityConfig && !Array.isArray(item.capabilityConfig)) || channel?.modelProfiles?.find((item) => item.model === modelName);
     const protocol = profile?.protocol || channel?.interfaceType;
-    const provider = providerGenerationDefinition(channel?.provider_id);
+    const provider = providerGenerationDefinition(channel?.provider_id, profile);
     if (provider?.capabilities && profile) return provider.capabilities(defaultModelCapabilityConfig(protocol, modelName), modelName, profile.provider_model_family);
     if (profile?.imageCapabilitiesVersion && profile.capabilityConfig?.image) return structuredClone(profile.capabilityConfig);
     const sourcedVideo = versionedVideoCapability(profile?.capabilityConfig?.video, profile?.videoCapabilitiesVersion);
@@ -1537,20 +1535,6 @@ function normalizeRangeDuration(profile: VideoCapabilityConfig, value: number) {
     return min + Math.min(maxStep, Math.max(0, Math.round((clamped - min) / step))) * step;
 }
 
-// 把模型支持的输出时长写成能照着改的说法：「4–15 秒」「5、10 秒」「自动 或 4–15 秒」。
-export function videoDurationRequirement(duration: VideoCapabilityConfig["duration"]): string {
-    if (duration.selection === "enum") {
-        const manual = (duration.values || []).filter((value) => value !== -1).map((value) => String(value));
-        const parts: string[] = [];
-        if ((duration.values || []).includes(-1)) parts.push("自动");
-        if (manual.length) parts.push(`${manual.join("、")} 秒`);
-        return parts.length ? parts.join(" 或 ") : "";
-    }
-    const min = duration.continuous ? duration.fractionalMin ?? duration.min ?? 1 : duration.min || 1;
-    const max = duration.max || min;
-    return `${duration.values?.includes(-1) ? "自动 或 " : ""}${min}–${max} 秒`;
-}
-
 export function videoDurationOptions(profile: VideoCapabilityConfig) {
     if (profile.duration.selection === "enum") return profile.duration.values || [];
     if (profile.duration.continuous) return [profile.duration.fractionalMin || profile.duration.min || .92,...Array.from({length:15},(_,i)=>i+1)];
@@ -1558,14 +1542,4 @@ export function videoDurationOptions(profile: VideoCapabilityConfig) {
     const max = profile.duration.max || min;
     const step = profile.duration.step || 1;
     return Array.from({ length: Math.floor((max - min) / step) + 1 }, (_, index) => min + index * step);
-}
-
-export function videoDurationAllowed(profile: VideoCapabilityConfig, value: number) {
-    if (profile.durationSupported === false) return true;
-    if (value === -1) return (profile.duration.values || []).includes(-1);
-    if (profile.duration.selection === "enum") return (profile.duration.values || []).includes(value);
-    const min = profile.duration.continuous ? profile.duration.fractionalMin || profile.duration.min || .92 : profile.duration.min || 1;
-    const max = profile.duration.max || min;
-    const step = profile.duration.step || 1;
-    return Number.isFinite(value) && value >= min && value <= max && (profile.duration.continuous || Math.abs((value-min)/step-Math.round((value-min)/step))<1e-7);
 }

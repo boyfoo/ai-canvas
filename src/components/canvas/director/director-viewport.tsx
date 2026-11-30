@@ -34,7 +34,8 @@ import { directorCameraAidDistance, directorCameraAidVisibility, directorCameraF
 import { DIRECTOR_DEFAULT_VIEW_MODE, directorViewFramingKey, resolveDirectorActiveCamera, resolveDirectorCameraLocalFraming, resolveDirectorCameraTransform, resolveDirectorEffectiveViewport, resolveDirectorOrthographicFraming, resolveDirectorOrthographicFrustum, resolveDirectorViewFraming, resolveDirectorViewUp, type DirectorOrthographicFraming, type DirectorViewFraming, type DirectorViewMode } from "@/lib/canvas/director/director-view-modes";
 import { DirectorViewToolbar } from "@/components/canvas/director/director-view-toolbar";
 import { resolveMediaUrl } from "@/services/file-storage";
-import { resolveImageUrl } from "@/services/image-storage";
+import { imageToDataUrl, resolveImageUrl } from "@/services/image-storage";
+import { resourceIdFromStorageKey } from "@/services/api/resources";
 import type { DirectorHumanoidBone, DirectorKeyframe, DirectorLight, DirectorObject, DirectorQuat, DirectorRenderMode, DirectorRig, DirectorScene, DirectorTransform, DirectorVec3 } from "@/types/director";
 
 export type DirectorPoseEvaluation = { objectId: string; pose: NonNullable<DirectorObject["pose"]>; time: number; rotations: Partial<Record<DirectorHumanoidBone, DirectorQuat>> };
@@ -666,8 +667,12 @@ function DirectorSceneContent({ scene, selectedObjectId, selectedObjectIds = [],
         threeScene.background = new Color(scene.background);
         invalidate();
         if (scene.panorama?.url) {
-            void resolveImageUrl(scene.panorama.storageKey, scene.panorama.url, { cacheMiss: true }).then((url) => {
-                if (cancelled) return;
+            const { storageKey, url } = scene.panorama;
+            // WebGL must be able to read pixels from the host resource even
+            // when its file endpoint redirects to a different origin.
+            const source = resourceIdFromStorageKey(storageKey) ? imageToDataUrl({ storageKey, url }) : resolveImageUrl(storageKey, url);
+            void source.then((url) => {
+                if (cancelled || !url) return;
                 new TextureLoader().load(url, (loaded) => {
                     if (cancelled) { loaded.dispose(); return; }
                     loaded.mapping = EquirectangularReflectionMapping;
@@ -686,6 +691,8 @@ function DirectorSceneContent({ scene, selectedObjectId, selectedObjectIds = [],
                     threeScene.add(backdrop);
                     invalidate();
                 });
+            }).catch(() => {
+                if (!cancelled) invalidate();
             });
         }
         return () => {

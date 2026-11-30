@@ -5,27 +5,16 @@ export type CanvasWorkspaceProjectRecord = {
     workspaceProjectId?: string;
 };
 
-/**
- * Legacy canvas documents predate project grouping. Treating a missing owner
- * as the canvas itself prevents unrelated historical canvases from collapsing
- * into one project during hydration.
- */
+/** An exported canvas without group information forms its own project. */
 export function canvasWorkspaceProjectId(canvas: Pick<CanvasWorkspaceProjectRecord, "id" | "workspaceProjectId">) {
-    return canvas.workspaceProjectId?.trim() || canvas.id;
+    return (typeof canvas.workspaceProjectId === "string" && canvas.workspaceProjectId.trim()) || canvas.id;
 }
 
 export function listCanvasWorkspaceProjectCanvases<T extends CanvasWorkspaceProjectRecord>(canvases: readonly T[], currentCanvasId: string): T[] {
     const current = canvases.find((canvas) => canvas.id === currentCanvasId);
     if (!current) return [];
     const workspaceProjectId = canvasWorkspaceProjectId(current);
-    return canvases
-        .filter((canvas) => canvasWorkspaceProjectId(canvas) === workspaceProjectId)
-        .slice()
-        .sort((left, right) => {
-            if (left.id === workspaceProjectId) return -1;
-            if (right.id === workspaceProjectId) return 1;
-            return compareCanvasCreationOrder(left, right);
-        });
+    return canvases.filter((canvas) => canvasWorkspaceProjectId(canvas) === workspaceProjectId).sort(compareCanvasCreationOrder);
 }
 
 export function listCanvasWorkspaceProjectRoots<T extends CanvasWorkspaceProjectRecord>(canvases: readonly T[]): T[] {
@@ -36,10 +25,7 @@ export function listCanvasWorkspaceProjectRoots<T extends CanvasWorkspaceProject
         if (group) group.push(canvas);
         else groups.set(workspaceProjectId, [canvas]);
     }
-    return [...groups.entries()].map(([workspaceProjectId, group]) =>
-        group.find((canvas) => canvas.id === workspaceProjectId)
-        || group.slice().sort(compareCanvasCreationOrder)[0],
-    );
+    return [...groups.values()].map((group) => group.sort(compareCanvasCreationOrder)[0]);
 }
 
 /** Collect media across every canvas in the workspace, before choosing a cover. */
@@ -63,6 +49,6 @@ export function canvasIdsForWorkspaceProjects<T extends CanvasWorkspaceProjectRe
 }
 
 function compareCanvasCreationOrder(left: CanvasWorkspaceProjectRecord, right: CanvasWorkspaceProjectRecord) {
-    const created = left.createdAt.localeCompare(right.createdAt);
-    return created || left.id.localeCompare(right.id);
+    const created = String(left.createdAt ?? left.updatedAt ?? "").localeCompare(String(right.createdAt ?? right.updatedAt ?? ""));
+    return created || left.id.localeCompare(right.id, undefined, { numeric: true });
 }

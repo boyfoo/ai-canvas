@@ -42,7 +42,7 @@ function useResolvedCanvasImageUrl(node: CanvasNodeData | null) {
             };
         }
 
-        void resolveImageUrl(storageKey, content, { cacheMiss: true }).then((resolved) => {
+        void resolveImageUrl(storageKey, content).then((resolved) => {
             if (active) setUrl(resolved || content);
         }).catch(() => {
             if (active) setUrl(content);

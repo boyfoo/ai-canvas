@@ -9,6 +9,7 @@ import {
 } from "@/lib/localforage-storage";
 import { ApiError } from "@/services/api/request";
 import { cloudRequest, cloudUtcTimestamp } from "@/services/canvas-cloud-client";
+import { assertDrawingScope, ensureCloudDrawingId, readCloudDrawingId } from "@/services/canvas-drawing-identity";
 import { imageToDataUrl } from "@/services/image-storage";
 import { getActiveStorageProvider, getStorageProviderBlob, storageProviderURL, storeProviderFile } from "@/services/storage-provider";
 import { saveLocalCanvasProject } from "@/services/local-workspace-repository";
@@ -323,10 +324,10 @@ function isNotFoundDrawingError(error: unknown) {
     return error instanceof ApiError && (error.status === 404 || error.code === 404);
 }
 
-type CloudDrawingRow = { revision: number; engine: CanvasDrawingEngine; document_json: string; updated_at: string };
+type CloudDrawingRow = { id: number; revision: number; engine: CanvasDrawingEngine; document_json: string; updated_at: string };
 
-function cloudDrawingPath(canvasId: string, drawingId: string): `/${string}` {
-    return `/canvases/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`;
+function cloudDrawingPath(canvasId: string, drawingId: number): `/${string}` {
+    return `/canvases/${encodeURIComponent(canvasId)}/drawings/${drawingId}`;
 }
 
 async function mapDrawingImages(snapshot: unknown, map: (url: string) => Promise<string>) {
@@ -354,12 +355,17 @@ async function fromCloudDrawing(row: CloudDrawingRow): Promise<CanvasDrawingSnap
 
 export async function loadCanvasDrawing(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return null;
-    const key = drawingKey(projectId, drawingId, getActiveUserScope());
+    const scope = getActiveUserScope();
+    const key = drawingKey(projectId, drawingId, scope);
     return withEnvelopeLock(key, async () => {
         const live = await readEnvelope(key);
         if (live.draft) return publishSnapshot(live, "draft");
         try {
-            const remote = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, drawingId));
+            const cloudId = await readCloudDrawingId(projectId, drawingId, scope);
+            assertDrawingScope(scope);
+            if (!cloudId) return null;
+            const remote = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, cloudId));
+            assertDrawingScope(scope);
             if ((live.committed?.revision || 0) >= remote.revision) return publishSnapshot(live, "canonical");
             const committed = await fromCloudDrawing(remote);
             if (live.committed?.previewStorageKey !== committed.previewStorageKey) await drawingPreviewStore.removeItem(key);
@@ -386,7 +392,8 @@ export async function saveCanvasDrawing(
     preview?: Blob | null,
     render?: CanvasDrawingRenderDraft | null,
 ) {
-    const key = drawingKey(projectId, drawingId, getActiveUserScope());
+    const scope = getActiveUserScope();
+    const key = drawingKey(projectId, drawingId, scope);
     const summary = summarizeCanvasDrawing(engine, snapshot);
     if (stageBarrierForTests) {
         await readEnvelope(key);
@@ -437,12 +444,13 @@ export async function saveCanvasDrawing(
         return generation;
     });
 
-    return enqueueDrawingCommit(key, () => commitDrawingDraft(projectId, drawingId, key, generation, preview, render));
+    return enqueueDrawingCommit(key, () => commitDrawingDraft(projectId, drawingId, scope, key, generation, preview, render));
 }
 
 async function commitDrawingDraft(
     projectId: string,
     drawingId: string,
+    scope: string,
     key: string,
     generation: number,
     preview: Blob | null | undefined,
@@ -466,7 +474,7 @@ async function commitDrawingDraft(
         const stagedRender = await drawingRenderStore.getItem(generationBlobKey(key, generation));
         const persistPreview = stagedPreview ?? preview;
         const persistRender = stagedRender ?? render;
-        const saved = await persistCloudDrawing(projectId, drawingId, draft.document, envelope.committed, persistPreview, persistRender);
+        const saved = await persistCloudDrawing(projectId, drawingId, scope, draft.document, envelope.committed, persistPreview, persistRender);
         const live = await readEnvelope(key);
         if ((live.draft?.generation || 0) !== generation) {
             const acked: DrawingCacheEnvelope = {
@@ -591,11 +599,14 @@ export async function loadCanvasDrawingRender(projectId: string, drawingId: stri
 
 export async function removeCanvasDrawing(projectId: string, drawingId: string) {
     if (!projectId || !drawingId) return;
-    const key = drawingKey(projectId, drawingId, getActiveUserScope());
+    const scope = getActiveUserScope();
+    const key = drawingKey(projectId, drawingId, scope);
     const generationBeforeDelete = generationHighWaterOf(await readEnvelope(key));
     await enqueueDrawingCommit(key, () => withEnvelopeLock(key, async () => {
         try {
-            await cloudRequest(cloudDrawingPath(projectId, drawingId), { method: "DELETE" });
+            const cloudId = await readCloudDrawingId(projectId, drawingId, scope);
+            assertDrawingScope(scope);
+            if (cloudId) await cloudRequest(cloudDrawingPath(projectId, cloudId), { method: "DELETE" });
         } catch (error) {
             if (!isNotFoundDrawingError(error)) throw error;
         }
@@ -610,7 +621,7 @@ export async function removeCanvasDrawing(projectId: string, drawingId: string) 
     }));
 }
 
-export async function cloneCanvasDrawing(projectId: string, sourceDrawingId: string, targetDrawingId: string) {
+export async function cloneCanvasDrawing(projectId: string, sourceDrawingId: string, targetDrawingId: string, targetProjectId = projectId) {
     const [source, preview, render] = await Promise.all([
         loadCanvasDrawing(projectId, sourceDrawingId),
         loadCanvasDrawingPreview(projectId, sourceDrawingId),
@@ -629,7 +640,7 @@ export async function cloneCanvasDrawing(projectId: string, sourceDrawingId: str
             url: render.url,
         } satisfies CanvasDrawingRenderDraft
         : undefined;
-    return saveCanvasDrawing(projectId, targetDrawingId, source.engine, source.snapshot, null, preview || undefined, renderDraft);
+    return saveCanvasDrawing(targetProjectId, targetDrawingId, source.engine, source.snapshot, null, preview || undefined, renderDraft);
 }
 
 export function summarizeCanvasDrawing(engine: CanvasDrawingEngine, snapshot: unknown) {
@@ -642,17 +653,22 @@ export function summarizeCanvasDrawing(engine: CanvasDrawingEngine, snapshot: un
 async function persistCloudDrawing(
     projectId: string,
     drawingId: string,
+    scope: string,
     document: CanvasDrawingSnapshot,
     committed: CanvasDrawingSnapshot | undefined,
     preview: Blob | null | undefined,
     render: CanvasDrawingRenderDraft | null | undefined,
 ) {
+    assertDrawingScope(scope);
     const provider = getActiveStorageProvider();
     const uploadDrawingImage = async (blob: Blob, purpose: "preview" | "render" | "image") => {
         if (!provider) throw new Error("请启用对象存储后重新保存画板图片，本地草稿已保留");
-        return storeProviderFile(blob, { kind: "image", key: `canvas-drawing-${purpose}:sha256:${await contentDigest(blob)}`, provider });
+        const digest = await contentDigest(blob);
+        assertDrawingScope(scope);
+        return storeProviderFile(blob, { kind: "image", key: `canvas-drawing-${purpose}:sha256:${digest}`, provider });
     };
     await saveLocalCanvasProject(projectId);
+    const cloudId = await ensureCloudDrawingId(projectId, drawingId, scope);
     let previewStorageKey = document.previewStorageKey;
     if (preview && !previewStorageKey) previewStorageKey = (await uploadDrawingImage(preview, "preview")).storageKey;
     let publishedRender = render;
@@ -672,9 +688,10 @@ async function persistCloudDrawing(
         background: publishedRender.background, storageKey: publishedRender.storageKey, url: publishedRender.url,
     } : publishedRender === null ? undefined : committed?.cloudRender;
     const fields = { ...documentFields(document), previewStorageKey, cloudRender };
-    const saved = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, drawingId), {
+    assertDrawingScope(scope);
+    const saved = await cloudRequest<CloudDrawingRow>(cloudDrawingPath(projectId, cloudId), {
         method: "PUT",
-        body: { base_revision: committed?.revision || 0, engine: document.engine, document_json: JSON.stringify({ ...fields, snapshot }) },
+        body: { base_revision: committed?.revision ?? 1, engine: document.engine, document_json: JSON.stringify({ ...fields, snapshot }) },
     });
     return { ...fields, revision: saved.revision, updatedAt: cloudUtcTimestamp(saved.updated_at) };
 }

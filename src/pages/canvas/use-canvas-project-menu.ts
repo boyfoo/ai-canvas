@@ -3,6 +3,7 @@ import { App } from "antd";
 import { useNavigate } from "react-router";
 
 import { appHref } from "@/lib/app-routing";
+import { copyCanvasProject } from "@/lib/canvas/canvas-copy";
 import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
 import { saveLocalCanvasProject } from "@/services/local-workspace-repository";
 import { deleteWorkspaceCanvasProjects } from "@/services/workspace-project-repository";
@@ -28,7 +29,6 @@ type CanvasProjectMenuOptions = {
 export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects, workspaceTitle, readLiveContent, renameCurrentProject, deleteCurrentProject }: CanvasProjectMenuOptions) {
     const { message } = App.useApp();
     const navigate = useNavigate();
-    const importCanvasProject = useCanvasStore((state) => state.importProject);
     const updateProject = useCanvasStore((state) => state.updateProject);
     const [titleDraft, setTitleDraft] = useState("");
     const [titleEditing, setTitleEditing] = useState(false);
@@ -36,23 +36,17 @@ export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects
 
     const duplicateCurrentProject = useCallback(async () => {
         if (!currentProject) return;
-        const now = new Date().toISOString();
-        const id = importCanvasProject({
-            ...currentProject,
-            title: `${currentProject.title || "未命名画布"} 副本`,
-            revision: 0,
-            remoteContentHash: undefined,
-            createdAt: now,
-            updatedAt: now,
-            ...readLiveContent(),
-        });
         try {
-            await saveLocalCanvasProject(id);
+            const { id } = await copyCanvasProject({
+                ...currentProject,
+                ...readLiveContent(),
+                title: `${currentProject.title || "未命名画布"} 副本`,
+            });
             navigate(`/canvas/${id}`);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "项目副本保存失败");
         }
-    }, [currentProject, importCanvasProject, message, navigate, readLiveContent]);
+    }, [currentProject, message, navigate, readLiveContent]);
 
     const openCanvasInNewWindow = useCallback((canvasId: string) => {
         window.open(appHref(`/canvas/${canvasId}`), "_blank", "noopener,noreferrer");
@@ -76,22 +70,16 @@ export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects
         }
         const sourceSnapshot = canvasId === projectId ? { ...source, ...readLiveContent() } : source;
         const fallbackTitle = canvasProjects.find((canvas) => canvas.id === canvasId)?.title || "画布";
-        const now = new Date().toISOString();
-        const id = importCanvasProject({
-            ...sourceSnapshot,
-            canvasTitle: `${sourceSnapshot.canvasTitle?.trim() || fallbackTitle} 副本`,
-            revision: 0,
-            remoteContentHash: undefined,
-            createdAt: now,
-            updatedAt: now,
-        }, canvasWorkspaceProjectId(sourceSnapshot));
         try {
-            await saveLocalCanvasProject(id);
+            await copyCanvasProject({
+                ...sourceSnapshot,
+                canvasTitle: `${sourceSnapshot.canvasTitle?.trim() || fallbackTitle} 副本`,
+            }, canvasWorkspaceProjectId(sourceSnapshot));
             message.success("画布副本已创建");
         } catch (error) {
             message.error(error instanceof Error ? error.message : "画布副本保存失败");
         }
-    }, [canvasProjects, importCanvasProject, message, projectId, readLiveContent]);
+    }, [canvasProjects, message, projectId, readLiveContent]);
 
     const requestDeleteCanvas = useCallback((id: string) => setDeletingCanvas({ id }), []);
     const cancelDeleteCanvas = useCallback(() => setDeletingCanvas(null), []);

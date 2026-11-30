@@ -1,9 +1,11 @@
 import { canvasUnconfirmedDiagnostic, type CanvasUnconfirmedState } from "@/lib/canvas/canvas-unconfirmed-edits";
-import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
+import { remapCanvasProjectIds, type CanvasIdMaps } from "@/lib/canvas/canvas-id-remap";
+import { DEFAULT_CANVAS_BACKGROUND_MODE, normalizeCanvasAppearance, readCanvasAppearanceDefault } from "@/lib/canvas/canvas-appearance";
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { ApiError } from "@/services/api/request";
 import { canvasCloudContentMatches, cloudCanvasPatch, createCloudCanvas, deleteCloudCanvas, getCloudCanvas, listCloudCanvases, patchCloudCanvas, purgeCloudCanvas, restoreCloudCanvasRevision } from "@/services/canvas-cloud-client";
+import { ensureCanvasDraftDrawingIds } from "@/services/canvas-drawing-identity";
 import { CanvasBackendSubmitPausedError, canvasBackendSubmitPaused, isCanvasRevisionConflict, pauseCanvasBackendSubmit } from "@/services/canvas-revision-conflict";
 import { preserveCanvasSyncDraft, readCanvasSyncDrafts } from "@/services/canvas-sync-drafts";
 import { notifyCanvasRefresh } from "@/services/local-workspace-sync";
@@ -15,9 +17,11 @@ import { projectSyncProgress, useSyncProgressStore } from "@/stores/use-sync-pro
 type LocalCanvasContent = Partial<Pick<CanvasProject, "canvasTitle" | "nodes" | "connections" | "chatSessions" | "activeChatId">>;
 type CanvasDocumentPersistPatch = Partial<Pick<CanvasProject, "nodes" | "connections" | "timeline" | "chatSessions" | "activeChatId" | "appearance" | "backgroundMode" | "showImageInfo" | "title" | "folderId" | "directorScenes">>;
 type SaveCanvasOptions = { checkpoint?: boolean };
+type CloudBaseline = { project: CanvasProject; ids: CanvasIdMaps };
+const emptyIds: CanvasIdMaps = { nodes: {}, connections: {}, clips: {}, drawings: {} };
 const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const canvasChanges = new Map<string, Promise<unknown>>();
-const cloudBaselines = new Map<string, CanvasProject | null>();
+const cloudBaselines = new Map<string, CloudBaseline | null>();
 const cloudDirectoryLoads = new Map<string, Promise<void>>();
 const loadedCloudDirectories = new Set<string>();
 
@@ -50,17 +54,22 @@ function withCloudCanvasChange<T>(scope: string, id: string, callback: () => Pro
 
 async function readCloudBaseline(scope: string, id: string) {
     const key = canvasKey(scope, id);
-    if (cloudBaselines.has(key)) return cloudBaselines.get(key) ?? undefined;
+    if (cloudBaselines.has(key)) return cloudBaselines.get(key)?.project;
     const raw = await localForageStorageForScope(scope).getItem(baselineKey(id));
-    const value = raw ? JSON.parse(raw) as CanvasProject : null;
+    const value = raw ? JSON.parse(raw) as CloudBaseline : null;
     cloudBaselines.set(key, value);
-    if (value) recordCanvasDocumentBase(value, scope);
-    return value ?? undefined;
+    if (value) recordCanvasDocumentBase(value.project, scope);
+    return value?.project;
 }
 
-async function rememberCloudBaseline(scope: string, project: CanvasProject) {
-    await localForageStorageForScope(scope).setItem(baselineKey(project.id), JSON.stringify(project));
-    cloudBaselines.set(canvasKey(scope, project.id), project);
+function canvasIds(scope: string, id: string) {
+    return cloudBaselines.get(canvasKey(scope, id))?.ids ?? emptyIds;
+}
+
+async function rememberCloudBaseline(scope: string, project: CanvasProject, ids = canvasIds(scope, project.id)) {
+    const baseline = { project, ids };
+    await localForageStorageForScope(scope).setItem(baselineKey(project.id), JSON.stringify(baseline));
+    cloudBaselines.set(canvasKey(scope, project.id), baseline);
     recordCanvasDocumentBase(project, scope);
 }
 
@@ -90,7 +99,7 @@ function unconfirmedState(id: string): CanvasUnconfirmedState {
     const progress = projectSyncProgress(id, scope);
     return {
         live: openLocalCanvasProject(id) ?? undefined,
-        durable: cloudBaselines.get(canvasKey(scope, id)) ?? undefined,
+        durable: cloudBaselines.get(canvasKey(scope, id))?.project,
         pending: progress?.phase === "pending" || progress?.phase === "saving" || progress?.phase === "error",
         blocked: progress?.phase === "conflict" || Boolean(canvasExternalRevisionConflict(scope, id)),
         inFlight: false,
@@ -153,8 +162,8 @@ function updateCloudSaveProgress(scope: string, remote: CanvasProject) {
     }
 }
 
-async function acknowledgeCloudSave(scope: string, remote: CanvasProject, submitted?: CanvasProject) {
-    await rememberCloudBaseline(scope, remote);
+async function acknowledgeCloudSave(scope: string, remote: CanvasProject, submitted?: CanvasProject, ids?: CanvasIdMaps) {
+    await rememberCloudBaseline(scope, remote, ids);
     assertCloudScope(scope);
     useCanvasStore.setState((state) => ({ projects: state.projects.map((project) => {
         if (project.id !== remote.id) return project;
@@ -182,6 +191,33 @@ async function getCloudCanvasIfPresent(id: string) {
     }
 }
 
+// 云端下发正式号。本机草稿使用原来的节点身份，撤销记录和在途动作可以继续定位它们。
+function projectWithDraftIds(project: CanvasProject, ids: CanvasIdMaps) {
+    const inverse = (entries: Readonly<Record<string, number>> = {}) => Object.fromEntries(Object.entries(entries).map(([draftId, id]) => [id, draftId]));
+    return remapCanvasProjectIds(project, {
+        nodes: inverse(ids.nodes), connections: inverse(ids.connections), clips: inverse(ids.clips), drawings: inverse(ids.drawings),
+    });
+}
+
+function recoverCommittedIds(submitted: CanvasProject, baseline: CanvasProject, remote: CanvasProject, ids: CanvasIdMaps): CanvasIdMaps | undefined {
+    if (remote.revision !== (baseline.revision ?? 0) + 1) return undefined;
+    function recover(current: readonly { id: string }[], previous: readonly { id: string }[], stored: readonly { id: string }[], aliases: Readonly<Record<string, number>>) {
+        if (current.length !== stored.length) return undefined;
+        const known = new Set(previous.map(({ id }) => id));
+        const resolved = new Map(Object.entries(aliases));
+        for (const [index, { id }] of current.entries()) {
+            const actual = Number(stored[index].id);
+            if (known.has(id) && actual !== (resolved.get(id) ?? Number(id))) return undefined;
+            if (!known.has(id)) resolved.set(id, actual);
+        }
+        return Object.fromEntries(resolved);
+    }
+    const nodes = recover(submitted.nodes, baseline.nodes, remote.nodes, ids.nodes);
+    const connections = recover(submitted.connections, baseline.connections, remote.connections, ids.connections);
+    const clips = recover(submitted.timeline?.clips ?? [], baseline.timeline?.clips ?? [], remote.timeline?.clips ?? [], ids.clips);
+    if (nodes && connections && clips) return { nodes, connections, clips, drawings: ids.drawings };
+}
+
 async function saveCloudCanvas(scope: string, id: string, options: SaveCanvasOptions) {
     let localSaved = false;
     try {
@@ -189,39 +225,33 @@ async function saveCloudCanvas(scope: string, id: string, options: SaveCanvasOpt
         localSaved = true;
         assertCloudScope(scope);
         if (canvasBackendSubmitPaused(id, scope) || canvasExternalRevisionConflict(scope, id)) throw new CanvasBackendSubmitPausedError();
-        let project = openLocalCanvasProject(id);
+        const project = openLocalCanvasProject(id);
         if (!project) throw new Error("本地画布不存在");
         setCloudProgress(scope, id, "saving", "正在同步到云端");
-        let baseline = await readCloudBaseline(scope, id);
+        const baseline = await readCloudBaseline(scope, id);
         assertCloudScope(scope);
         if (!baseline) {
-            try {
-                baseline = await createCloudCanvas(project);
-            } catch (error) {
-                if (!isCanvasRevisionConflict(error)) throw error;
-                const remote = await getCloudCanvasIfPresent(id);
-                assertCloudScope(scope);
-                const candidate = remote && canvasWorkspaceProjectId(project) !== id ? { ...project, title: remote.title } : project;
-                const skeleton = { ...candidate, nodes: [], connections: [], timeline: undefined };
-                if (!remote || !canvasCloudContentMatches(skeleton, remote) && !canvasCloudContentMatches(candidate, remote)) {
-                    markCloudCanvasConflict(scope, id, remote);
-                    throw new CanvasBackendSubmitPausedError();
-                }
-                baseline = remote;
-            }
-            await acknowledgeCloudSave(scope, baseline, project);
-            project = openLocalCanvasProject(id) ?? project;
+            throw new Error("本机缺少画布保存基线，请重新加载云端画布");
         }
         if (canvasCloudContentMatches(project, baseline) && !options.checkpoint) {
             if (project.revision === baseline.revision && project.createdAt === baseline.createdAt) updateCloudSaveProgress(scope, baseline);
             else await acknowledgeCloudSave(scope, baseline);
             return;
         }
-        const patch = cloudCanvasPatch(project, baseline, options.checkpoint);
+        const knownIds = canvasIds(scope, id);
+        const drawingIds = await ensureCanvasDraftDrawingIds(id, project, scope);
+        assertCloudScope(scope);
+        const ids = { ...knownIds, drawings: { ...knownIds.drawings, ...drawingIds } };
+        const patch = cloudCanvasPatch(project, baseline, ids, Boolean(options.checkpoint));
         try {
-            const result = await patchCloudCanvas(id, patch);
+            const { idMaps, ...result } = await patchCloudCanvas(id, patch);
             assertCloudScope(scope);
-            await acknowledgeCloudSave(scope, { ...project, ...result, createdAt: baseline.createdAt }, project);
+            await acknowledgeCloudSave(scope, { ...project, ...result, createdAt: baseline.createdAt }, project, {
+                nodes: { ...ids.nodes, ...idMaps.nodes },
+                connections: { ...ids.connections, ...idMaps.connections },
+                clips: { ...ids.clips, ...idMaps.clips },
+                drawings: ids.drawings,
+            });
             if (patch.project_title !== undefined) {
                 const pendingDirectory = cloudDirectoryLoads.get(scope) ?? Promise.resolve();
                 void pendingDirectory.catch(() => undefined).then(() => hydrateCloudCanvases(scope)).catch((error: unknown) => {
@@ -230,14 +260,16 @@ async function saveCloudCanvas(scope: string, id: string, options: SaveCanvasOpt
             }
         } catch (error) {
             if (!isCanvasRevisionConflict(error) && (!(error instanceof ApiError) || error.status !== 404)) throw error;
-            const remote = await getCloudCanvasIfPresent(id);
+            const stored = await getCloudCanvasIfPresent(id);
             assertCloudScope(scope);
+            const recovered = stored && !options.checkpoint ? recoverCommittedIds(project, baseline, stored, ids) : undefined;
+            const remote = stored && projectWithDraftIds(stored, recovered ?? ids);
             const candidate = remote && patch.project_title === undefined ? { ...project, title: remote.title } : project;
             if (remote && !options.checkpoint && canvasCloudContentMatches(candidate, remote)) {
-                await acknowledgeCloudSave(scope, remote, project);
+                await acknowledgeCloudSave(scope, remote, project, recovered ?? ids);
                 return;
             }
-            markCloudCanvasConflict(scope, id, remote);
+            markCloudCanvasConflict(scope, id, stored && projectWithDraftIds(stored, ids));
             throw new CanvasBackendSubmitPausedError();
         }
     } catch (error) {
@@ -249,16 +281,49 @@ async function saveCloudCanvas(scope: string, id: string, options: SaveCanvasOpt
     }
 }
 
-export function beginLocalCanvasProject(title: string, projectId?: string, initialContent?: LocalCanvasContent, workspaceProjectId?: string) {
-    const id = useCanvasStore.getState().createProject(title, projectId, workspaceProjectId);
-    if (initialContent) useCanvasStore.getState().updateProject(id, initialContent);
-    return { id, saved: saveLocalCanvasProject(id) };
+export async function createLocalCanvasDraft(source: Partial<CanvasProject>, workspaceProjectId?: string) {
+    const scope = getActiveUserScope();
+    assertCloudScope(scope);
+    const defaults = readCanvasAppearanceDefault();
+    const remote = await createCloudCanvas({
+        title: source.title || "未命名项目", projectId: source.projectId,
+        canvasTitle: source.canvasTitle,
+        appearance: source.appearance ? normalizeCanvasAppearance(source.appearance, "dark") : defaults?.appearance ?? { mode: "follow" },
+        backgroundMode: source.backgroundMode ?? defaults?.backgroundMode ?? DEFAULT_CANVAS_BACKGROUND_MODE,
+    }, workspaceProjectId);
+    assertCloudScope(scope);
+    return withCloudCanvasChange(scope, remote.id, async () => {
+        await rememberCloudBaseline(scope, remote, emptyIds);
+        assertCloudScope(scope);
+        const draft = {
+            ...remote,
+            canvasTitle: source.canvasTitle ?? remote.canvasTitle, folderId: source.folderId,
+            nodes: source.nodes ?? [], connections: source.connections ?? [], timeline: source.timeline,
+            chatSessions: source.chatSessions ?? [], activeChatId: source.activeChatId ?? null,
+            starterMode: source.starterMode, showImageInfo: source.showImageInfo ?? false,
+            viewport: source.viewport ?? remote.viewport, directorScenes: source.directorScenes ?? [],
+        } satisfies CanvasProject;
+        useCanvasStore.setState((state) => ({ projects: [draft, ...state.projects.filter(({ id }) => id !== draft.id)] }));
+        await flushCanvasStorePersistence();
+        assertCloudScope(scope);
+        return draft;
+    });
 }
 
 export async function createLocalCanvasProject(title: string, projectId?: string, initialContent?: LocalCanvasContent, workspaceProjectId?: string) {
-    const { id, saved } = beginLocalCanvasProject(title, projectId, initialContent, workspaceProjectId);
-    await saved;
-    return { id };
+    const draft = await createLocalCanvasDraft({ title, projectId, ...initialContent }, workspaceProjectId);
+    await saveLocalCanvasProject(draft.id);
+    return { id: draft.id, workspaceProjectId: draft.workspaceProjectId };
+}
+
+export async function verifyLocalCanvasSaved(id: string) {
+    const scope = getActiveUserScope();
+    return withCloudCanvasChange(scope, id, async () => {
+        const baseline = await readCloudBaseline(scope, id);
+        const remote = await getCloudCanvas(id);
+        assertCloudScope(scope);
+        return Boolean(baseline && canvasCloudContentMatches(baseline, projectWithDraftIds(remote, canvasIds(scope, id))));
+    });
 }
 
 export async function hydrateLocalCanvasProjects() {
@@ -333,6 +398,7 @@ async function reconcileCloudCanvas(scope: string, id: string, baseline: CanvasP
         await removeCloudCanvasFromCache(scope, id);
         return undefined;
     }
+    remote = projectWithDraftIds(remote, canvasIds(scope, id));
     if (baseline && (remote.revision ?? 0) < (baseline.revision ?? 0)) return local ?? undefined;
     if (!local) return applyCloudCanvas(scope, remote, undefined);
     if (!latest && baseline && baseline.title !== remote.title) {
@@ -388,17 +454,20 @@ async function refreshCloudDirectory(scope: string) {
     assertCloudScope(scope);
     const canvases = await listCloudCanvases();
     assertCloudScope(scope);
-    const remoteIds = new Set(canvases.map(({ id }) => id));
+    const remoteIds = new Set(canvases.map(({ id }) => String(id)));
     // 卡片和预览依赖完整图，缓存的画布版本和项目名称同时匹配时可直接复用。
     for (let offset = 0; offset < canvases.length; offset += 8) {
-        await Promise.all(canvases.slice(offset, offset + 8).map(({ id, revision, project_title }) => withCloudCanvasChange(scope, id, async () => {
-            const baseline = await readCloudBaseline(scope, id);
-            if (baseline?.revision === revision && baseline.title === project_title && openLocalCanvasProject(id)) {
-                if (!canvasBackendSubmitPaused(id, scope)) updateCloudSaveProgress(scope, baseline);
-                return;
-            }
-            await reconcileCloudCanvas(scope, id, baseline, await getCloudCanvasIfPresent(id));
-        })));
+        await Promise.all(canvases.slice(offset, offset + 8).map(({ id, revision, project_title }) => {
+            const canvasId = String(id);
+            return withCloudCanvasChange(scope, canvasId, async () => {
+                const baseline = await readCloudBaseline(scope, canvasId);
+                if (baseline?.revision === revision && baseline.title === project_title && openLocalCanvasProject(canvasId)) {
+                    if (!canvasBackendSubmitPaused(canvasId, scope)) updateCloudSaveProgress(scope, baseline);
+                    return;
+                }
+                await reconcileCloudCanvas(scope, canvasId, baseline, await getCloudCanvasIfPresent(canvasId));
+            });
+        }));
     }
     await Promise.all(cached.filter(({ id, baseline }) => baseline && !remoteIds.has(id)).map(({ id, baseline }) => withCloudCanvasChange(scope, id, async () => {
         if (baseline !== await readCloudBaseline(scope, id)) return;
@@ -461,7 +530,7 @@ export async function acceptExternalCanvasRevision(id: string) {
             throw new CanvasBackendSubmitPausedError("云端画布已删除，当前编辑已保留在本机");
         }
         const local = await preserveCurrentCanvasDraft(scope, id);
-        return applyCloudCanvas(scope, remote, local);
+        return applyCloudCanvas(scope, projectWithDraftIds(remote, canvasIds(scope, id)), local);
     });
 }
 
@@ -473,7 +542,7 @@ export async function restoreLocalCanvasProjectFromHistory(id: string, options: 
         const previous = await preserveCurrentCanvasDraft(scope, id);
         if (!snapshot) {
             const remote = await restoreCloudCanvasRevision(id, options.snapshotId, options.revision);
-            return applyCloudCanvas(scope, remote, previous);
+            return applyCloudCanvas(scope, projectWithDraftIds(remote, canvasIds(scope, id)), previous);
         }
         if (!previous) throw new Error("本地画布不存在");
         const restored = { ...snapshot.project, title: previous.title, revision: previous.revision, createdAt: previous.createdAt, viewport: previous.viewport };

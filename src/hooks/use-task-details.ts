@@ -7,17 +7,21 @@ import { listTaskLogs, queryGenerationTask, type GenerationTask, type TaskLog } 
 export function useTaskDetails(taskId: string | undefined, scope: string) {
     const client = useQueryClient();
     useEffect(() => {
-        const onCancelled = (event: Event) => {
+        const onTaskChanged = (event: Event) => {
             const task = (event as CustomEvent<{ task?: GenerationTask }>).detail?.task;
             if (task && task.id === taskId) {
                 const queryKey = ["task-details", scope, taskId];
-                // Keep the cancellation receipt even if the following log read fails.
+                // 接收任务更新回执后立即刷新详情及执行状态。
                 client.setQueryData<{ task: GenerationTask; logs: TaskLog[] }>(queryKey, (current) => ({ task, logs: current?.logs ?? [] }));
                 void client.invalidateQueries({ queryKey });
             }
         };
-        window.addEventListener("canvas:task-cancelled", onCancelled);
-        return () => window.removeEventListener("canvas:task-cancelled", onCancelled);
+        window.addEventListener("canvas:task-cancelled", onTaskChanged);
+        window.addEventListener("canvas:task-updated", onTaskChanged);
+        return () => {
+            window.removeEventListener("canvas:task-cancelled", onTaskChanged);
+            window.removeEventListener("canvas:task-updated", onTaskChanged);
+        };
     }, [client, scope, taskId]);
     return useQuery({
         queryKey: ["task-details", scope, taskId],

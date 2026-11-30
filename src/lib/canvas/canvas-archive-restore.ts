@@ -7,10 +7,10 @@ import {
     type OpenCanvasArchive,
 } from "@/lib/canvas/canvas-export";
 import { createCanvasLibraryFolder, deleteCanvasLibraryFolder, persistCanvasFolderCover } from "@/lib/canvas/canvas-folder-storage";
-import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft } from "@/lib/canvas/canvas-drawing-storage";
-import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
-import { canvasCloudContentMatches, getCloudCanvas } from "@/services/canvas-cloud-client";
-import { deleteLocalCanvasProjects, saveLocalCanvasProject } from "@/services/local-workspace-repository";
+import { rekeyCanvasProjectDrafts, saveCopiedCanvasDrawingMetadata } from "@/lib/canvas/canvas-copy";
+import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft, type CanvasDrawingSnapshot } from "@/lib/canvas/canvas-drawing-storage";
+import { canvasWorkspaceProjectId, listCanvasWorkspaceProjectRoots } from "@/lib/canvas/canvas-workspace-project";
+import { createLocalCanvasDraft, deleteLocalCanvasProjects, saveLocalCanvasProject, verifyLocalCanvasSaved } from "@/services/local-workspace-repository";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { deleteWorkspaceAsset } from "@/services/workspace-asset-repository";
 import { storageProviderURL, storeProviderFile } from "@/services/storage-provider";
@@ -82,11 +82,9 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, opt
     const folderIdMap = new Map<string, string>();
     const importedWorkspaceProjectIds = new Map<string, string>();
     const workspaceTitles = new Map<string, string>();
-    for (const { project } of archive.data.projects) {
-        const workspaceId = canvasWorkspaceProjectId(project);
-        if (workspaceId === project.id || !workspaceTitles.has(workspaceId)) {
-            workspaceTitles.set(workspaceId, typeof project.title === "string" && project.title.trim() || "导入项目");
-        }
+    for (const project of listCanvasWorkspaceProjectRoots(archive.data.projects.map(({ project }) => project))) {
+        const title = typeof project.title === "string" ? project.title.trim() : "";
+        workspaceTitles.set(canvasWorkspaceProjectId(project), title || "导入项目");
     }
     try {
         for (const folder of archive.data.folders || []) {
@@ -123,18 +121,22 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, opt
             const remappedTimeline = remapArchiveTimeline(item.project.timeline, storageKeyMap);
             const directorScenes = remapArchiveDirectorScenes(item.project.directorScenes, storageKeyMap);
             const sourceWorkspaceProjectId = canvasWorkspaceProjectId(item.project);
-            const project = remapStoredMedia({
+            const source = remapStoredMedia({
                 ...item.project,
                 projectId: undefined,
                 folderId: item.project.folderId ? folderIdMap.get(item.project.folderId) : undefined,
-                title: workspaceTitles.get(sourceWorkspaceProjectId),
+                title: workspaceTitles.get(sourceWorkspaceProjectId) ?? "导入项目",
                 nodes: remappedNodes,
+                connections: item.project.connections ?? [],
                 timeline: remappedTimeline,
                 directorScenes,
             }, storageKeyMap);
-            const importedProjectId = useCanvasStore.getState().importProject(project, importedWorkspaceProjectIds.get(sourceWorkspaceProjectId));
+            const documents = item.drawingDocuments ?? [];
+            const { project, drawings } = rekeyCanvasProjectDrafts(source, documents.map(({ drawingId }) => drawingId));
+            const draft = await createLocalCanvasDraft(project, importedWorkspaceProjectIds.get(sourceWorkspaceProjectId));
+            const importedProjectId = draft.id;
             projectIds.push(importedProjectId);
-            if (!importedWorkspaceProjectIds.has(sourceWorkspaceProjectId)) importedWorkspaceProjectIds.set(sourceWorkspaceProjectId, importedProjectId);
+            importedWorkspaceProjectIds.set(sourceWorkspaceProjectId, draft.workspaceProjectId);
             reportProgress(archiveProjectId, null);
             reportProgress(importedProjectId, {
                 projectId: importedProjectId,
@@ -146,12 +148,9 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, opt
             const bound = await bindRestoredMedia(importedProjectId, project.nodes, project.timeline, createdAssets);
             useCanvasStore.getState().updateProject(importedProjectId, bound.timeline ? { nodes: bound.nodes, timeline: bound.timeline } : { nodes: bound.nodes });
             try {
-                const project = useCanvasStore.getState().openProject(importedProjectId);
-                if (!project) throw new Error("画布未保存到工作区");
                 await saveLocalCanvasProject(importedProjectId);
-                const saved = await getCloudCanvas(importedProjectId);
-                if (!canvasCloudContentMatches(project, saved)) throw new Error("画布内容未完整保存到云端");
-                await restoreArchiveDrawings(importedProjectId, item.drawingDocuments || [], archive.files);
+                await restoreArchiveDrawings(importedProjectId, documents.map((document) => ({ ...document, drawingId: drawings[document.drawingId] })), archive.files);
+                if (!await verifyLocalCanvasSaved(importedProjectId)) throw new Error("画布内容未完整保存到云端");
             } catch (error) {
                 reportProgress(importedProjectId, {
                     projectId: importedProjectId,
@@ -457,9 +456,14 @@ async function restoreArchiveDrawings(
             }
             if (document.previewPath && !saved.previewStorageKey) throw new Error("画板预览未保存到工作区");
             if (document.generationRender && !saved.cloudRender?.storageKey) throw new Error("画板生成图未保存到工作区");
+            return { drawingId: document.drawingId, saved };
         }),
     );
     // Cleanup must not race a sibling drawing that is still being persisted.
-    const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (failure) throw failure.reason;
+    const savedDrawings = new Map<string, CanvasDrawingSnapshot>();
+    for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        savedDrawings.set(result.value.drawingId, result.value.saved);
+    }
+    await saveCopiedCanvasDrawingMetadata(projectId, savedDrawings);
 }

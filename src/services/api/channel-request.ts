@@ -1,10 +1,12 @@
 import type { AiConfig, ChannelHeader } from "@/stores/use-config-store";
+import { isArkServiceUrl } from "@/lib/ark-endpoint";
 
 type ChannelConfig = Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat"> & { headers?: ChannelHeader[]; credentialRef?: string };
 export type ChannelRequest = { url: string; headers: Record<string, string>; credentials: RequestCredentials };
 
 /** 模型请求直接发送至服务商，不经过工作区 API 或携带工作区 Cookie。 */
 export function channelRequest(config: ChannelConfig, upstreamUrl: string, headers: HeadersInit = {}): ChannelRequest {
+    if (isArkServiceUrl(config.baseUrl) || isArkServiceUrl(upstreamUrl)) throw new Error("火山方舟请求由画布后端执行");
     requireHttpUrl(config.baseUrl, "当前模型渠道 Base URL");
     const url = requireHttpUrl(upstreamUrl, "当前模型请求地址");
     const requestHeaders = new Headers(headers);

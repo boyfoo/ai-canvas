@@ -144,7 +144,8 @@ export function serviceCredentialGuide(channel: CredentialChannel, protocols: Mo
         const copy = SIGNATURE_CREDENTIALS[signatureAuth];
         return { kind: "signature", apiKeyLabel: copy.apiKeyLabel, apiKeyPlaceholder: `粘贴 ${copy.apiKeyLabel.replace(/（.*$/, "")}`, apiKeyHelp: copy.apiKeyHelp, secretKeyLabel: copy.secretKeyLabel, secretKeyHelp: copy.secretKeyHelp, secretKeyRequired: true };
     }
-    if (kinds.has("ark-agent-plan")) return { kind: "ark-agent-plan", apiKeyLabel: "Agent Plan 专属 Key", apiKeyPlaceholder: "粘贴 Agent Plan 专属 Key", apiKeyHelp: ARK_AGENT_PLAN_HELP, secretKeyLabel: "Secret Key（SK）", secretKeyRequired: false };
-    if (kinds.has("ark-native")) return { kind: "ark-native", apiKeyLabel: "方舟 API Key", apiKeyPlaceholder: "粘贴方舟 API Key", apiKeyHelp: ARK_NATIVE_HELP, secretKeyLabel: "Secret Key（SK）", secretKeyRequired: false };
+    const arkKind = kinds.size ? undefined : arkKeyKindFromPath(channel.baseUrl);
+    if (kinds.has("ark-agent-plan") || arkKind === "ark-agent-plan") return { kind: "ark-agent-plan", apiKeyLabel: "Agent Plan 专属 Key", apiKeyPlaceholder: "粘贴 Agent Plan 专属 Key", apiKeyHelp: ARK_AGENT_PLAN_HELP, secretKeyLabel: "Secret Key（SK）", secretKeyRequired: false };
+    if (kinds.has("ark-native") || arkKind === "ark-native") return { kind: "ark-native", apiKeyLabel: "方舟 API Key", apiKeyPlaceholder: "粘贴方舟 API Key", apiKeyHelp: ARK_NATIVE_HELP, secretKeyLabel: "Secret Key（SK）", secretKeyRequired: false };
     return { kind: "standard", apiKeyLabel: "API Key", apiKeyPlaceholder: "粘贴你的 API Key", apiKeyHelp: isArkHost(channel.baseUrl) ? ARK_KEY_HELP : STANDARD_KEY_HELP, secretKeyLabel: "Secret Key（SK）", secretKeyRequired: false };
 }

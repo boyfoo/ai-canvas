@@ -53,13 +53,12 @@ type StoreProviderOptions = StorageProviderRequest & {
 };
 
 type CloudFile = {
-    id: string;
+    id: number;
     object_key: string;
     public_url: string;
     status: "pending" | "ready" | "deleting" | "deleted";
 };
 
-type CloudFileTarget = CloudFile & { storage_target: string };
 type ProviderFileInfo = {
     kind: NonNullable<StoreProviderOptions["kind"]>;
     directory: string;
@@ -110,7 +109,9 @@ function httpsURL(value: string) {
 }
 
 function storageDestination(config: StorageProviderConfig) {
-    return config.type === "aliyun_oss" ? [config.type, config.region, config.bucket] : [config.type, config.write_endpoint];
+    return config.type === "aliyun_oss"
+        ? [config.type, config.region, config.bucket]
+        : [config.type, new URL(config.write_endpoint).href.replace(/\/+$/u, "")];
 }
 
 async function identifierDigest(value: string) {
@@ -118,10 +119,8 @@ async function identifierDigest(value: string) {
     return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function cloudStorageTarget(config: StorageProviderConfig) {
-    const destination = storageDestination(config);
-    if (config.type === "s3") destination[1] = new URL(config.write_endpoint).href.replace(/\/+$/u, "");
-    return identifierDigest(JSON.stringify(destination));
+function cloudObjectPublicUrl(config: StorageProviderConfig, objectKey: string) {
+    return httpsURL(`${config.public_base_url}/${objectKey}`)?.href;
 }
 
 function assertActiveStorageProvider(scope: string, provider: StorageProvider, signal?: AbortSignal) {
@@ -258,19 +257,18 @@ function* objectNameCandidates(directory: string, extension: string) {
 async function reserveCloudFile(
     config: StorageProviderConfig,
     file: ProviderFileInfo,
-    storage_target: string,
     upload_id: string,
     signal?: AbortSignal,
 ) {
     let collisions = 0;
     for (const object_key of objectNameCandidates(file.directory, file.extension)) {
         signal?.throwIfAborted();
-        const public_url = httpsURL(`${config.public_base_url}/${object_key}`)?.href;
+        const public_url = cloudObjectPublicUrl(config, object_key);
         if (!public_url) throw new Error("存储配置未提供有效的公开地址");
         try {
             return await cloudRequest<CloudFile>("/files/reserve", {
                 method: "POST",
-                body: { storage_target, object_key, public_url, upload_id, kind: file.kind, mime_type: file.mimeType, size_bytes: file.sizeBytes },
+                body: { object_key, public_url, upload_id, kind: file.kind, mime_type: file.mimeType, size_bytes: file.sizeBytes },
                 signal,
             });
         } catch (error) {
@@ -281,14 +279,14 @@ async function reserveCloudFile(
     throw new Error("云端对象名称暂不可用，请稍后重新上传");
 }
 
-async function cloudUploadId(scope: string, key: string | undefined, signal?: AbortSignal) {
+async function cloudUploadId(scope: string, config: StorageProviderConfig, key: string | undefined, signal?: AbortSignal) {
     if (!key) return createClientId();
     const namespaceKey = scopedStorageKey(UPLOAD_NAMESPACE_KEY, scope);
     const namespace = await navigator.locks.request(namespaceKey, { signal }, async () => {
         const existing = await objectNames.getItem<string>(namespaceKey);
         return existing || objectNames.setItem(namespaceKey, createClientId());
     });
-    return identifierDigest(JSON.stringify([namespace, key]));
+    return identifierDigest(JSON.stringify([storageDestination(config), namespace, key]));
 }
 
 async function storeCloudProviderFile(
@@ -300,12 +298,12 @@ async function storeCloudProviderFile(
 ) {
     const config = readStorageProviderSettings(scope)?.config;
     if (!config) throw new Error("请先配置工作区的存储提供者");
-    const [target, uploadId] = await Promise.all([cloudStorageTarget(config), cloudUploadId(scope, options.key, options.signal)]);
+    const uploadId = await cloudUploadId(scope, config, options.key, options.signal);
     // 重试复用本浏览器的上传标识；跨标签页只允许一个上传者写入对应对象。
-    return navigator.locks.request(`${UPLOAD_NAMESPACE_KEY}:${target}:${uploadId}`, { signal: options.signal }, async () => {
+    return navigator.locks.request(`${UPLOAD_NAMESPACE_KEY}:${uploadId}`, { signal: options.signal }, async () => {
         const assertCurrent = () => assertActiveStorageProvider(scope, provider, options.signal);
         assertCurrent();
-        const reservation = await reserveCloudFile(config, fileInfo, target, uploadId, options.signal);
+        const reservation = await reserveCloudFile(config, fileInfo, uploadId, options.signal);
         assertCurrent();
         if (reservation.status === "ready") return { storageKey: FILE_KEY_PREFIX + reservation.public_url, url: reservation.public_url };
         if (reservation.status !== "pending") throw new Error("云端文件已进入删除流程，请重新上传");
@@ -341,20 +339,23 @@ export async function deleteCloudProviderFile(storageKey: string, signal?: Abort
     const publicUrl = storageProviderURL(storageKey);
     if (!publicUrl) throw new Error("文件缺少可登记的存储地址");
     const scope = getActiveUserScope();
-    const registered = await cloudRequest<CloudFileTarget | null>(`/files/by-url?public_url=${encodeURIComponent(publicUrl)}`, { signal });
+    const registered = await cloudRequest<CloudFile | null>(`/files/by-url?public_url=${encodeURIComponent(publicUrl)}`, { signal });
     if (getActiveUserScope() !== scope) throw new DOMException("账号已切换", "AbortError");
     if (!registered) throw new Error("当前账号没有登记此文件");
+    if (registered.public_url !== publicUrl) throw new Error("云端文件的登记地址不一致");
     if (registered.status === "deleted") return;
     const provider = getActiveStorageProvider();
     const config = readStorageProviderSettings(scope)?.config;
     if (!provider || !config) throw new Error("请先配置保存此文件时使用的存储目标");
-    const expectedTarget = await cloudStorageTarget(config);
-    if (registered.storage_target !== expectedTarget) throw new Error("请切换到保存此文件时使用的存储目标");
+    if (cloudObjectPublicUrl(config, registered.object_key) !== registered.public_url) throw new Error("请切换到保存此文件时使用的存储配置");
     assertActiveStorageProvider(scope, provider, signal);
     const path = `/files/${encodeURIComponent(registered.id)}` as const;
-    const prepared = await cloudRequest<CloudFileTarget>(`${path}/prepare-delete`, { method: "POST", signal });
+    const prepared = await cloudRequest<CloudFile>(`${path}/prepare-delete`, { method: "POST", signal });
+    if (prepared.id !== registered.id || prepared.object_key !== registered.object_key || prepared.public_url !== registered.public_url) {
+        throw new Error("云端文件的删除登记不一致");
+    }
     if (prepared.status === "deleted") return;
-    if (prepared.status !== "deleting" || prepared.storage_target !== expectedTarget || prepared.object_key !== registered.object_key) throw new Error("无法确认云端文件的删除状态");
+    if (prepared.status !== "deleting") throw new Error("无法确认云端文件的删除状态");
     assertActiveStorageProvider(scope, provider, signal);
     await provider.remove(prepared.object_key, { signal });
     if (getActiveUserScope() !== scope) throw new DOMException("账号已切换", "AbortError");

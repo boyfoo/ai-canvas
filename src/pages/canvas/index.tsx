@@ -14,11 +14,12 @@ import { RecycleBinDialog } from "@/components/canvas/recycle-bin-dialog";
 import { LibraryCardShell } from "@/components/canvas/library-card-shell";
 import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
+import { copyCanvasProject } from "@/lib/canvas/canvas-copy";
 import { awaitCanvasExportStep, canvasExportProgressLabel, exportCanvasProjects, type CanvasExportProgress } from "@/lib/canvas/canvas-export";
 import { restoreCanvasArchive } from "@/lib/canvas/canvas-archive-restore";
 import { createCanvasLibraryFolder, deleteCanvasLibraryFolder, persistCanvasFolderCover, renameCanvasLibraryFolder } from "@/lib/canvas/canvas-folder-storage";
 import { loadCanvasProjectForEditing } from "@/services/local-workspace-sync";
-import { beginLocalCanvasProject, deleteLocalCanvasProjects, hydrateLocalCanvasProjects, saveLocalCanvasProject } from "@/services/local-workspace-repository";
+import { deleteLocalCanvasProjects, hydrateLocalCanvasProjects, saveLocalCanvasProject } from "@/services/local-workspace-repository";
 import { createWorkspaceCanvasProject } from "@/services/workspace-project-repository";
 import type { CanvasLibrarySummary } from "@/services/api/workspace-data";
 import { loadCanvasProjectPage } from "@/lib/workspace-route-modules";
@@ -38,6 +39,7 @@ export default function CanvasPage() {
     const [searchParams] = useSearchParams();
     const inputRef = useRef<HTMLInputElement>(null);
     const autoOpenRef = useRef(false);
+    const creatingRef = useRef(false);
     const [keyword, setKeyword] = useState("");
     const [folderFilter, setFolderFilter] = useState("all");
     const [folderDialogOpen, setFolderDialogOpen] = useState(false);
@@ -86,33 +88,43 @@ export default function CanvasPage() {
         },
         [forwardedQuery, navigate, preloadProject],
     );
-    const createAndEnter = () => {
+    const createAndEnter = useCallback(async (stayOnPage: boolean) => {
+        if (creatingRef.current) return;
+        creatingRef.current = true;
         setCreationError(false);
-        const { id, saved } = beginLocalCanvasProject("未命名项目");
-        void saved.then(() => {
-            if (searchParams.get("stay") !== "1") enterProject(id);
-        }).catch((error) => {
+        try {
+            const { id } = await createWorkspaceCanvasProject("未命名项目");
+            if (!stayOnPage) enterProject(id);
+        } catch (error) {
             setCreationError(true);
             message.error(error instanceof Error ? error.message : "创建项目失败，请重试");
-        });
-    };
+        } finally {
+            creatingRef.current = false;
+        }
+    }, [enterProject, message]);
     const duplicateCanvasProject = useCallback(async (project: CanvasLibrarySummary) => {
         const sourceCanvases = listCanvasWorkspaceProjectCanvases(localProjects, project.id);
         const title = `${project.title || "未命名项目"} 副本`;
+        const copiedCanvasIds: string[] = [];
         let copiedWorkspaceProjectId: string | undefined;
-        for (const source of sourceCanvases) {
-            const copy = await createWorkspaceCanvasProject(title, source.projectId, {
-                canvasTitle: source.canvasTitle,
-                nodes: source.nodes,
-                connections: source.connections,
-                chatSessions: source.chatSessions,
-                activeChatId: source.activeChatId,
-            }, copiedWorkspaceProjectId);
-            copiedWorkspaceProjectId ||= copy.id;
+        try {
+            for (const source of sourceCanvases) {
+                const copy = await copyCanvasProject({ ...source, title, folderId: undefined }, copiedWorkspaceProjectId);
+                copiedCanvasIds.push(copy.id);
+                copiedWorkspaceProjectId = copy.workspaceProjectId;
+            }
+        } catch (error) {
+            try {
+                await deleteLocalCanvasProjects(copiedCanvasIds, { purge: true });
+            } catch (cleanupError) {
+                throw new AggregateError([error, cleanupError], "项目复制失败，部分副本未能清理");
+            }
+            throw error;
         }
-        if (!copiedWorkspaceProjectId) throw new Error("项目不存在");
+        const firstCanvasId = copiedCanvasIds[0];
+        if (!firstCanvasId) throw new Error("项目不存在");
         message.success(`项目副本已创建，共 ${sourceCanvases.length} 张画布`);
-        enterProject(copiedWorkspaceProjectId);
+        enterProject(firstCanvasId);
     }, [enterProject, localProjects, message]);
     const filteredProjects = useMemo(() => {
         const query = keyword.trim().toLowerCase();
@@ -215,12 +227,8 @@ export default function CanvasPage() {
             enterProject(projects[0].id);
             return;
         }
-        const { id, saved } = beginLocalCanvasProject("未命名项目");
-        void saved.then(() => enterProject(id)).catch((error) => {
-            setCreationError(true);
-            message.error(error instanceof Error ? error.message : "创建项目失败，请重试");
-        });
-    }, [hydrated, message, mode, projects, canvasHealth, enterProject]);
+        void createAndEnter(false);
+    }, [hydrated, mode, projects, canvasHealth, enterProject, createAndEnter]);
 
     if (!creationError && !canvasHealth.error && (mode === "new" || mode === "recent" || mode === "handoff")) return <main className="flex h-full items-center justify-center bg-background text-sm text-stone-500">正在打开画布...</main>;
 
@@ -268,7 +276,7 @@ export default function CanvasPage() {
                 ) : visibleProjects.length || !keyword ? (
                     <CollectionGrid className="canvas-collection-grid">
                         <div className="libtv-create-project-entry">
-                            <article className="libtv-create-project-card" role="button" tabIndex={0} onClick={createAndEnter} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); createAndEnter(); } }}>
+                            <article className="libtv-create-project-card" role="button" tabIndex={0} onClick={() => void createAndEnter(searchParams.get("stay") === "1")} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void createAndEnter(searchParams.get("stay") === "1"); } }}>
                                 <div className="libtv-create-project-icon"><Plus /></div>
                                 <strong>开始创作</strong>
                             </article>

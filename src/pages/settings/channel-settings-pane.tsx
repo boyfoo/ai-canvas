@@ -13,9 +13,9 @@ import { ModelServiceEditor } from "./model-service-editor";
 import { currentModelConnectionReceipt, useModelConnectionTests } from "@/stores/use-model-connection-tests";
 import { ModelLogo } from "@/components/model-logo";
 import beefTVAppIcon from "@/assets/app-icon.png";
-import { MODEL_SERVICE_PRESETS, isTopazUpscaleChannel, channelAllowsEmptyAPIKey, modelCatalogSource, modelProviderDefinition, serviceConnectionError, servicePresetFor } from "@/lib/model-service-presets";
+import { MODEL_SERVICE_PRESETS, isTopazUpscaleChannel, channelAllowsEmptyAPIKey, serviceConnectionError, serviceModelProfile, servicePresetFor } from "@/lib/model-service-presets";
 import { localWorkspaceConfig } from "@/lib/user-session";
-import { getModelConfigPersistenceState, readModelConfig, requireModelConfigSaved, subscribeModelConfigPersistence, type ModelConfigPersistenceState } from "@/services/model-config-repository";
+import { getModelConfigPersistenceState, readModelConfig, requireModelConfigSaved, saveArkModelConfig, subscribeModelConfigPersistence, type ModelConfigPersistenceState } from "@/services/model-config-repository";
 import { createChannelCatalogRequests } from "@/services/channel-catalog-requests";
 import { getTransportFailureKind } from "@/services/api/request";
 import { beefAPIConnectionLabel, cancelBeefAPIConnection, disconnectBeefAPIConnection, getBeefAPIConnection, openBeefAPIWallet, startBeefAPIConnection, type BeefAPIConnectionSummary } from "@/services/api/beefapi-connection";
@@ -157,11 +157,17 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
         const channels = latest.channels.some((item) => item.id === channel.id)
             ? latest.channels.map((item) => item.id === channel.id ? channel : item)
             : [...latest.channels, channel];
-        updateChannels(channels, latest);
-        await requireModelConfigSaved();
-        setServiceEditor(channel);
+        if (channel.provider_id === "ark") {
+            const saved = await saveArkModelConfig(withChannels(latest, channels));
+            replaceConfig(saved);
+            setServiceEditor(saved.channels.find((item) => item.id === channel.id)!);
+        } else {
+            updateChannels(channels, latest);
+            await requireModelConfigSaved();
+            setServiceEditor(channel);
+        }
         setEditorDirty(false);
-        message.success("连接已保存，可在画布中选择模型");
+        message.success(channel.models.length ? "连接已保存，可在画布中选择模型" : "连接已保存，可刷新目录或手动添加模型");
     };
 
     const deleteChannel = async (id: string) => {
@@ -240,7 +246,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
     };
 
     const refreshAllModels = async () => {
-        const catalogChannels = userChannels.filter(channel => !isTopazUpscaleChannel(channel) && modelCatalogSource(channel) === "remote");
+        const catalogChannels = userChannels.filter(channel => !isTopazUpscaleChannel(channel));
         const runnable = catalogChannels.filter((channel) => !channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null));
         const skipped = catalogChannels.filter((channel) => channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null));
         if (!runnable.length) {
@@ -313,7 +319,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
         {Object.entries(deleteFailures).map(([id, detail]) => <Alert key={id} type="error" showIcon title={detail} action={<Button onClick={() => void deleteChannel(id)}>重试删除</Button>} />)}
         <PageHeader title="连接管理" actions={<div className="settings-pane-header-actions flex w-full flex-wrap gap-2 sm:w-auto">
             {onOpenDiagnostics && <Button icon={<Bug size={14} />} onClick={onOpenDiagnostics}>问题诊断</Button>}
-            <Button icon={<RefreshCw size={14} />} loading={loadingChannelIds.includes("all")} disabled={editorDirty || loadingChannelIds.some(id => id !== "all") || !userChannels.some(channel => !isTopazUpscaleChannel(channel) && modelCatalogSource(channel) === "remote")} onClick={() => void refreshAllModels()}>刷新接口目录</Button>
+            <Button icon={<RefreshCw size={14} />} loading={loadingChannelIds.includes("all")} disabled={editorDirty || loadingChannelIds.some(id => id !== "all") || !userChannels.some(channel => !isTopazUpscaleChannel(channel))} onClick={() => void refreshAllModels()}>刷新接口目录</Button>
             <Button type="primary" icon={<Plus size={14} />} disabled={editorDirty} onClick={addChannel}>添加连接</Button>
         </div>} />
         {onOpenRunningHub && <section className="settings-section mb-3"><WorkflowChannelEntry icon={<Workflow size={16} />} title="RunningHub 工作流" description="独立的工作流字段与执行配置" status={runningHubReady ? `${config.runningHub.workflows.length} 个工作流已配置` : "待配置"} ready={runningHubReady} onOpen={onOpenRunningHub} /></section>}
@@ -342,8 +348,13 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
 }
 
 export function applyFetchedChannelModelCatalog(channel: ModelChannel, result: ChannelModelFetchResult): ModelChannel {
-    const provider = modelProviderDefinition(channel);
-    const profiles = provider.createProfile ? result.models.map(model => channel.modelProfiles?.find(profile => profile.model === model) || provider.createProfile!(model)) : mergeFetchedChannelModelProfiles(channel, result.catalog);
+    if (servicePresetFor(channel) === "ark") {
+        const catalog = new Map(result.catalog.map((item) => [item.id, item]));
+        const modelProfiles = new Map((channel.modelProfiles || []).map((profile) => [profile.model, profile]));
+        for (const model of result.models) modelProfiles.set(model, serviceModelProfile(channel, catalog.get(model) || { id: model }, []));
+        return { ...channel, modelProfiles: [...modelProfiles.values()] };
+    }
+    const profiles = mergeFetchedChannelModelProfiles(channel, result.catalog);
     if (channel.id === "beefapi") return { ...channel, models: uniqueModels(result.models), modelProfiles: profiles };
     const existing = new Map((channel.modelProfiles || []).map((profile) => [profile.model, profile]));
     // Refresh updates the catalog without silently enabling new models or removing manual ones.
@@ -558,7 +569,7 @@ export function withChannels(config: AiConfig, channels: ModelChannel[]): AiConf
         assistantModel: config.channels.some((channel) => !channels.some((item) => item.id === channel.id) && config.assistantModel?.startsWith(`${channel.id}::`)) ? "" : config.assistantModel,
         mediaReviewModel: config.channels.some((channel) => !channels.some((item) => item.id === channel.id) && config.mediaReviewModel?.startsWith(`${channel.id}::`)) ? "" : config.mediaReviewModel,
         baseUrl: channels[0]?.baseUrl || config.baseUrl,
-        apiKey: channels[0]?.apiKey || config.apiKey,
+        apiKey: channels[0]?.provider_id === "ark" ? "" : channels[0]?.apiKey || config.apiKey,
         apiFormat: channels[0]?.apiFormat || config.apiFormat,
         imageModels,
         videoModels,
@@ -588,6 +599,7 @@ function channelModelFetchErrorMessage(error: unknown) {
 }
 
 function channelConnectionError(channel: ModelChannel, connection?: BeefAPIConnectionSummary | null) {
+    if (servicePresetFor(channel) === "ark") return serviceConnectionError(channel);
     const baseUrl = channel.baseUrl.trim();
     if (!baseUrl) return "请填写 Base URL";
     try {

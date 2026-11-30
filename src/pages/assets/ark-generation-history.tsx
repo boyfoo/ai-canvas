@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button, Input, Select } from "antd";
 import { ArrowLeft, Cloud, Play, RefreshCw, Video, VideoOff } from "lucide-react";
@@ -11,8 +11,10 @@ import { VideoPlayer } from "@/components/video-player";
 import { servicePresetFor } from "@/lib/model-service-presets";
 import { channelConnectionSignature, channelHasGenerationCredential, useEffectiveConfig, type ModelChannel } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
+import { cloudUtcTimestamp } from "@/services/canvas-cloud-client";
+import { getModelConfigPersistenceState, subscribeModelConfigPersistence } from "@/services/model-config-repository";
 import { listArkVideoHistory, type ArkVideoHistoryTask } from "@/services/providers/ark-video-history";
-import { listBrowserGenerationSubmissions, type BrowserGenerationSubmission } from "@/services/browser-generation-tasks";
+import { arkGenerationSubmission, listArkGenerationTasks, type ArkGenerationSubmission } from "@/services/api/ark-tasks";
 import { GenerationHistoryDetails } from "./generation-history-details";
 import "./ark-generation-history.css";
 
@@ -36,9 +38,9 @@ function httpsMediaUrl(value?: string): string | undefined {
     }
 }
 
-function taskTime(value?: number): string {
-    if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-    const date = new Date(value * 1000);
+function taskTime(value?: string): string {
+    if (!value) return "—";
+    const date = new Date(cloudUtcTimestamp(value));
     if (!Number.isFinite(date.getTime())) return "—";
     const pad = (part: number) => String(part).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
@@ -50,7 +52,7 @@ function cloudTaskFields(task: ArkVideoHistoryTask) {
         ["创建时间", taskTime(task.created_at)], ["更新时间", taskTime(task.updated_at)],
         ["任务类型", task.draft === true ? "样片" : "正式视频"],
         ["时长（秒）", task.duration], ["分辨率", task.resolution], ["画幅比例", task.ratio],
-        ["帧率", task.framespersecond], ["帧数", task.frames], ["随机种子", task.seed],
+        ["帧率", task.frames_per_second], ["帧数", task.frames], ["随机种子", task.seed],
         ["同步音频", task.generate_audio], ["输出格式", task.output_format],
         ["服务等级", task.service_tier === "default" ? "在线" : task.service_tier === "flex" ? "离线" : task.service_tier], ["优先级", task.priority],
         ["任务超时阈值（秒）", task.execution_expires_after],
@@ -66,7 +68,7 @@ function cloudTaskFields(task: ArkVideoHistoryTask) {
     });
 }
 
-function ArkTaskCard({ task, submission, onPreview }: { task: ArkVideoHistoryTask; submission?: BrowserGenerationSubmission; onPreview: (task: ArkVideoHistoryTask) => void }) {
+function ArkTaskCard({ task, submission, onPreview }: { task: ArkVideoHistoryTask; submission?: ArkGenerationSubmission; onPreview: (task: ArkVideoHistoryTask) => void }) {
     const videoUrl = task.status === "succeeded" ? httpsMediaUrl(task.content?.video_url) : undefined;
     const imageUrl = httpsMediaUrl(task.content?.last_frame_url);
     const [failedImage, setFailedImage] = useState<string>();
@@ -126,7 +128,7 @@ function ArkChannelHistory({ channel, queryIdentity, userId }: { channel: ModelC
     const [previewReady, setPreviewReady] = useState(false);
     const query = useQuery({
         queryKey: ["ark-video-history", userId, channel.id, queryIdentity, status, taskId, page, pageSize],
-        queryFn: ({ signal }) => listArkVideoHistory(channel, { page_num: page, page_size: pageSize, status: status === "all" ? undefined : status, task_id: taskId || undefined }, signal),
+        queryFn: ({ signal }) => listArkVideoHistory(channel.id, { page_num: page, page_size: pageSize, status: status === "all" ? undefined : status, task_id: taskId || undefined }, signal),
         staleTime: 30_000,
         gcTime: 0,
         retry: false,
@@ -135,7 +137,10 @@ function ArkChannelHistory({ channel, queryIdentity, userId }: { channel: ModelC
     const providerTaskIds = query.data?.items.map((task) => task.id) || [];
     const submissions = useQuery({
         queryKey: ["ark-video-history-submissions", userId, channel.id, queryIdentity, providerTaskIds],
-        queryFn: ({ signal }) => listBrowserGenerationSubmissions(channel, providerTaskIds, signal),
+        queryFn: async ({ signal }) => {
+            const { tasks } = await listArkGenerationTasks({ channel_id: channel.id, provider_task_ids: providerTaskIds, limit: providerTaskIds.length }, signal);
+            return Object.fromEntries(tasks.filter(task => task.providerRequestId).map(task => [task.providerRequestId, arkGenerationSubmission(task)]));
+        },
         enabled: providerTaskIds.length > 0,
         staleTime: 30_000,
         gcTime: 0,
@@ -193,7 +198,7 @@ function ArkChannelHistory({ channel, queryIdentity, userId }: { channel: ModelC
                             submission={submissions.data?.[preview.id]}
                             loading={submissions.isFetching && !submissions.data}
                             error={submissions.isError}
-                            emptyPromptMessage="没有找到此连接下的本地提交记录。火山查询接口不返回原始提示词。"
+                            emptyPromptMessage="只有通过本应用提交的任务会显示原始提示词。"
                         />
                     </div>
                 ) : null}
@@ -209,11 +214,12 @@ export function ArkGenerationHistory({ onBack, sourceSwitcher, sourceNavigation 
     const hydrated = useUserStore((state) => state.hydrated);
     const navigate = useNavigate();
     const [selectedId, setSelectedId] = useState<string>();
-    const channels = useMemo(() => config.channels.filter((channel) => channel.enabled !== false && ["ark", "ark-video"].includes(servicePresetFor(channel))), [config.channels]);
+    const revision = useSyncExternalStore(subscribeModelConfigPersistence, () => getModelConfigPersistenceState().revision);
+    const channels = useMemo(() => config.channels.filter((channel) => channel.enabled !== false && servicePresetFor(channel) === "ark"), [config.channels]);
     const channel = channels.find((item) => item.id === selectedId) || channels.find((item) => channelHasGenerationCredential(item)) || channels[0];
     const signature = channel ? channelConnectionSignature(channel) : "";
-    // Signature 仅用于比较配置变化，含凭证的原文不进入 React Query key 或元数据。
-    const connection = useMemo(() => ({ userId, channelId: channel?.id, signature, queryIdentity: crypto.randomUUID() }), [userId, channel?.id, signature]);
+    // 密钥替换不改变前端连接字段，通过配置版本刷新当前云端查询。
+    const connection = useMemo(() => ({ userId, channelId: channel?.id, signature, revision, queryIdentity: crypto.randomUUID() }), [userId, channel?.id, signature, revision]);
     const settingsAction = <Button onClick={() => navigate("/settings?section=channels")}>管理模型连接</Button>;
 
     return (
@@ -229,7 +235,7 @@ export function ArkGenerationHistory({ onBack, sourceSwitcher, sourceNavigation 
                     <span className="ark-generation-history-hint">仅展示云端仍保留的任务；结果链接可能失效。</span>
                 </div>
                 {!hydrated ? <WorkspaceLoadingState label="正在加载模型连接" /> : !userId ? <WorkspaceState title="请先登录" description="登录后可查看自己的模型连接与云端任务。" /> : !channel ? (
-                    <WorkspaceState title="还没有火山方舟连接" description="在设置中添加火山方舟或火山方舟（视频版）连接后，即可查询云端任务。" action={settingsAction} />
+                    <WorkspaceState title="还没有火山方舟连接" description="在设置中添加火山方舟连接后，即可查询云端任务。" action={settingsAction} />
                 ) : !channelHasGenerationCredential(channel) || !channel.baseUrl.trim() ? (
                     <WorkspaceState title="请完善模型连接" description="请在设置中保存此连接的服务地址和 API Key。" action={settingsAction} />
                 ) : <ArkChannelHistory key={connection.queryIdentity} channel={channel} queryIdentity={connection.queryIdentity} userId={userId} />}

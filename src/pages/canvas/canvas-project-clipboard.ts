@@ -1,33 +1,31 @@
-import { getCachedResourceBlob } from "@/services/resource-blob-cache";
+import { getResourceBlob, ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
 
 export async function copyImageToSystemClipboard(source: string, storageKey?: string) {
     if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) throw new Error("当前浏览器不支持复制图片");
     if (typeof window !== "undefined") window.focus();
 
     const fetchPNG = async (): Promise<Blob> => {
-        let sourceBlob: Blob | null = null;
-        if (storageKey) {
-            sourceBlob = await getCachedResourceBlob(storageKey).catch(() => null);
-        }
-        if (!sourceBlob) {
-            const response = await fetch(source);
+        const resourceId = ownedResourceIdFromMediaRef(storageKey, source);
+        const sourceBlob = resourceId ? await getResourceBlob(resourceStorageKey(resourceId)) : await fetch(source).then(response => {
             if (!response.ok) throw new Error(`图片读取失败（HTTP ${response.status}）`);
-            sourceBlob = await response.blob();
-        }
+            return response.blob();
+        });
+        if (!sourceBlob) throw new Error("图片读取失败");
         return sourceBlob.type === "image/png" ? sourceBlob : await convertClipboardImageToPNG(sourceBlob);
     };
 
     // 优先尝试将 Promise 直接传给 ClipboardItem（现代浏览器标准），在用户激活手势内立即声明写入，
     // 避免因 fetch / 格式转换耗时导致手势过期或窗口失焦抛出 "Document is not focused" 错误。
+    const png = fetchPNG();
     try {
-        const item = new ClipboardItem({ "image/png": fetchPNG() });
+        const item = new ClipboardItem({ "image/png": png });
         await navigator.clipboard.write([item]);
         return;
     } catch {
         // 部分浏览器环境不支持延迟 Promise，回退到先取 Blob 再写入
     }
 
-    const blob = await fetchPNG();
+    const blob = await png;
     if (typeof window !== "undefined") window.focus();
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
 }

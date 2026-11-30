@@ -1,40 +1,45 @@
 import { useState } from "react";
-import { App, Button, Collapse, Popconfirm, Select, Tag } from "antd";
+import { App, Button, Collapse, Input, Popconfirm, Select, Tag } from "antd";
 import { FlaskConical, Trash2 } from "lucide-react";
 import { ModelCapabilityEditor } from "@/components/model-capability-editor";
 import { ModelProtocolBrowser } from "@/components/model-protocol-browser";
 import { AppModal } from "@/components/ui/product/app-modal";
+import { ARK_VIDEO_FAMILIES, arkVideoModelProfile } from "@/lib/ark-video-models";
 import { modelParameterError, type ModelProfile } from "@/lib/generation-parameters";
 import { defaultModelCapabilityConfig } from "@/lib/model-capabilities";
 import { testChannelModelConnection } from "@/lib/model-connection-test";
 import { modelProtocolDefinition, type ModelProtocolDefinition } from "@/lib/model-protocols";
-import { CAPABILITY_LABELS, modelProviderDefinition, providerPresetModelProfile, serviceModelProfile } from "@/lib/model-service-presets";
+import { CAPABILITY_LABELS, arkChannelProtocol, modelProviderDefinition, providerPresetModelProfile, serviceModelProfile } from "@/lib/model-service-presets";
 import { signatureCredentialHint } from "@/lib/service-credentials";
-import { isBuiltinBeefAPIChannel, modelOptionName, type ModelChannel } from "@/stores/use-config-store";
+import { channelCatalogModelDisplayName, channelModelDisplayName, channelModelProfile, isBuiltinBeefAPIChannel, modelOptionName, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 import { currentModelConnectionReceipt, useModelConnectionTests } from "@/stores/use-model-connection-tests";
 
 export function ChannelModelSettings({
     channel,
     protocols,
+    canVerify = true,
     onChange,
     onRemove,
 }: {
     channel: ModelChannel;
     protocols: ModelProtocolDefinition[];
+    canVerify?: boolean;
     onChange: (profile: ModelProfile) => void;
     onRemove: (model: string) => void;
 }) {
     const { message } = App.useApp();
     const { receipts, record } = useModelConnectionTests();
     const [testingModel, setTestingModel] = useState("");
-    const [editing, setEditing] = useState<ModelProfile | null>(null);
+    const [modelEdit, setModelEdit] = useState<{ profile: ModelProfile; canEditParameters: boolean } | null>(null);
+    const editing = modelEdit?.profile;
+    const editingParameters = modelEdit?.canEditParameters === true;
     const provider = modelProviderDefinition(channel);
-    const { createProfile, families } = provider;
+    const ark = provider.id === "ark";
     const managedChannel = channel.scope === "system" || isBuiltinBeefAPIChannel(channel);
 
     async function runTest(profile: ModelProfile) {
         const { model, protocol, capability } = profile;
-        if (!protocol || testingModel) return;
+        if (!canVerify || !protocol || testingModel) return;
         setTestingModel(model);
         try {
             const detail = await testChannelModelConnection(channel, model, capability, protocol);
@@ -50,7 +55,7 @@ export function ChannelModelSettings({
     }
 
     function patchEditing(patch: Partial<ModelProfile>) {
-        setEditing((current) => current && { ...current, ...patch });
+        setModelEdit((current) => current && { ...current, profile: { ...current.profile, ...patch } });
     }
 
     if (!channel.models.length) {
@@ -62,11 +67,12 @@ export function ChannelModelSettings({
                 {channel.models.map((rawModel) => {
                     const model = modelOptionName(rawModel);
                     const profile = serviceModelProfile(channel, { id: model }, protocols);
-                    const name = profile.displayName || model;
+                    const name = channelModelDisplayName(channel, model) || profile.displayName?.trim() || model;
                     const preset = providerPresetModelProfile(channel, model);
                     const presetMismatch = preset && preset.provider_model_family !== profile.provider_model_family;
                     const managed = managedChannel || Boolean(profile.logicalModelId || profile.videoCapabilitiesVersion || profile.imageCapabilitiesVersion);
-                    const canEdit = !managed && (!provider.fixedProtocol || Boolean(families && !preset));
+                    const canEditParameters = !managed && !preset;
+                    const needsFamily = ark && profile.capability === "video" && !profile.provider_model_family;
                     const error = modelParameterError(channel, profile);
                     const receipt = currentModelConnectionReceipt(receipts, channel, model);
                     const status = !profile.protocol ? "待配置协议" : receipt ? (receipt.success ? "生成验证通过" : "生成验证失败") : "未生成验证";
@@ -80,12 +86,16 @@ export function ChannelModelSettings({
                                 </div>
                                 {error && <p className="mt-1 text-xs text-destructive">{error}</p>}
                             </div>
-                            {canEdit && (
-                                <Button type="text" size="small" disabled={Boolean(testingModel)} aria-label={`编辑模型 ${name}`} onClick={() => setEditing(profile)}>
-                                    编辑
+                            {!managedChannel && (
+                                <Button type="text" size="small" disabled={Boolean(testingModel)} aria-label={canEditParameters ? `编辑模型 ${name}` : `编辑显示名称 ${name}`} onClick={() => {
+                                    const configured = channelModelProfile(channel, model);
+                                    const source = canEditParameters ? profile : configured ?? profile;
+                                    setModelEdit({ profile: { ...source, display_name_override: configured?.display_name_override }, canEditParameters });
+                                }}>
+                                    {canEditParameters ? "编辑" : "显示名称"}
                                 </Button>
                             )}
-                            {!managed && error && (
+                            {!managed && error && !needsFamily && (
                                 <Button type="text" size="small" disabled={Boolean(testingModel)} onClick={() => onChange({
                                     ...profile,
                                     ...(presetMismatch ? preset : {}),
@@ -100,7 +110,7 @@ export function ChannelModelSettings({
                                 description="费用由服务商收取，结果可在任务中心查看。"
                                 okText="开始生成"
                                 cancelText="取消"
-                                disabled={!profile.protocol || Boolean(error || testingModel)}
+                                disabled={!canVerify || !profile.protocol || Boolean(error || testingModel)}
                                 onConfirm={() => void runTest(profile)}
                             >
                                 <Button
@@ -109,7 +119,7 @@ export function ChannelModelSettings({
                                     aria-label={`生成验证 ${name}`}
                                     icon={<FlaskConical size={13} />}
                                     loading={testingModel === model}
-                                    disabled={!profile.protocol || Boolean(error || (testingModel && testingModel !== model))}
+                                    disabled={!canVerify || !profile.protocol || Boolean(error || (testingModel && testingModel !== model))}
                                 >
                                     生成验证
                                 </Button>
@@ -129,33 +139,59 @@ export function ChannelModelSettings({
                     );
                 })}
             </div>
-            {editing && (
+            {editing && !managedChannel && (
                 <AppModal
                     open
-                    title="编辑模型"
+                    title={editingParameters ? "编辑模型" : "编辑显示名称"}
                     okText="应用"
                     cancelText="取消"
-                    okButtonProps={{ disabled: !editing.protocol }}
-                    onCancel={() => setEditing(null)}
+                    okButtonProps={{ disabled: editingParameters && (!editing.protocol || (ark && editing.capability === "video" && !editing.provider_model_family)) }}
+                    onCancel={() => setModelEdit(null)}
                     onOk={() => {
-                        onChange(editing);
-                        setEditing(null);
+                        onChange({ ...editing, display_name_override: editing.display_name_override?.trim() || undefined });
+                        setModelEdit(null);
                     }}
                 >
                     <div className="space-y-4">
-                        <p className="break-all text-sm font-medium">{editing.displayName || editing.model}</p>
-                        {createProfile && families ? (
-                            <Select
-                                aria-label="模型系列"
-                                className="w-full"
-                                value={editing.provider_model_family}
-                                options={families}
-                                onChange={(family) => patchEditing({
-                                    ...createProfile(editing.model, family),
-                                    generationDefaults: {},
-                                    defaultOptions: {},
-                                })}
+                        <div className="space-y-1.5 text-xs">
+                            <span>模型 ID</span>
+                            <p className="break-all text-sm font-medium">{editing.model}</p>
+                        </div>
+                        <label className="block space-y-1.5 text-xs">
+                            <span>显示名称</span>
+                            <Input
+                                value={editing.display_name_override ?? ""}
+                                placeholder={channelCatalogModelDisplayName(channel, editing.model) || editing.model}
+                                allowClear
+                                onChange={(event) => patchEditing({ display_name_override: event.target.value })}
                             />
+                        </label>
+                        {editingParameters && (ark ? (
+                            <>
+                                <Select
+                                    aria-label="模型类型"
+                                    className="w-full"
+                                    value={editing.capability}
+                                    options={Object.entries(CAPABILITY_LABELS).filter(([value]) => Boolean(arkChannelProtocol(channel, value as ModelCapability))).map(([value, label]) => ({ value, label }))}
+                                    onChange={(capability: ModelCapability) => {
+                                        const protocol = arkChannelProtocol(channel, capability);
+                                        patchEditing({ capability, protocol, provider_model_family: undefined, capabilityConfig: defaultModelCapabilityConfig(protocol, editing.model), generationDefaults: {}, defaultOptions: {} });
+                                    }}
+                                />
+                                {editing.capability === "video" && <Select
+                                    aria-label="模型系列"
+                                    className="w-full"
+                                    placeholder="请选择 Seedance 系列"
+                                    value={editing.provider_model_family}
+                                    options={ARK_VIDEO_FAMILIES}
+                                    onChange={(family) => patchEditing({
+                                        ...arkVideoModelProfile(editing.model, family, arkChannelProtocol(channel, "video")),
+                                        displayName: editing.displayName,
+                                        generationDefaults: {},
+                                        defaultOptions: {},
+                                    })}
+                                />}
+                            </>
                         ) : (
                             <>
                                 <label className="block space-y-1.5 text-xs">
@@ -207,7 +243,7 @@ export function ChannelModelSettings({
                                     />
                                 )}
                             </>
-                        )}
+                        ))}
                     </div>
                 </AppModal>
             )}

@@ -2,7 +2,6 @@ import { isAIUpscaleTask, upscaleObservationFailureMetadata, UPSCALE_OBSERVATION
 import { recoverUpscaleTask } from "@/services/api/media-upscale";
 import { bindBackendCanvasGenerationResult } from "@/services/canvas-generation-consumer";
 import { waitForGenerationTask } from "@/services/api/task-center";
-import { getImageBlob } from "@/services/image-storage";
 import { storageProviderURL } from "@/services/storage-provider";
 import { storeWorkspaceToolMedia } from "@/services/workspace-resource-storage";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
@@ -59,7 +58,7 @@ import { defaultImageParamsForModel } from "@/lib/model-selection";
 import { navigateToSettings } from "@/lib/settings-navigation";
 import { storeGeneratedVideo } from "@/services/api/video";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
-import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { getImageBlob, imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { getCloudCanvas } from "@/services/canvas-cloud-client";
 import { syncLocalCanvasSnapshot } from "@/services/local-workspace-sync";
@@ -356,7 +355,7 @@ export function useCanvasMediaTools({
         if (!operation.isCurrent()) return;
         if (!node.metadata?.content) return;
         try {
-            const source = await operation.wait(resolveImageUrl(node.metadata.storageKey, node.metadata.content, { cacheMiss: true }));
+            const source = await operation.wait(imageToDataUrl({ storageKey: node.metadata.storageKey, url: node.metadata.content }));
             const cropped = await operation.wait(cropDataUrl(source, crop));
             const image = await operation.wait(uploadImage(cropped));
             const size = fitNodeSize(image.width, image.height, node.width, node.height);
@@ -1103,7 +1102,7 @@ export function useCanvasMediaTools({
         if (!operation.isCurrent()) return;
         try {
             if (!node.metadata?.content || !isValidGridSplit(params)) return;
-            const source = await operation.wait(resolveImageUrl(node.metadata.storageKey, node.metadata.content, { cacheMiss: true }));
+            const source = await operation.wait(imageToDataUrl({ storageKey: node.metadata.storageKey, url: node.metadata.content }));
             const pieces = await operation.wait(splitDataUrl(source, params));
             const sizedPieces = await operation.wait(Promise.all(pieces.map(async (piece) => {
                 const image = await operation.wait(uploadImage(piece.dataUrl));
@@ -1316,7 +1315,7 @@ export function useCanvasMediaTools({
         try {
             if (!node.metadata?.content) return;
             setUpscaleNodeId(null);
-            const source = await operation.wait(resolveImageUrl(node.metadata.storageKey, node.metadata.content, { cacheMiss: true }));
+            const source = await operation.wait(imageToDataUrl({ storageKey: node.metadata.storageKey, url: node.metadata.content }));
             const upscaled = await operation.wait(upscaleDataUrl(source, params));
             const image = await operation.wait(uploadImage(upscaled));
             const size = fitNodeSize(image.width, image.height);
@@ -1465,7 +1464,7 @@ export function useCanvasMediaTools({
             const result = await operation.wait(runBackendCanvasGenerationTask({ projectId, nodeId: childId, mode: "image", prompt: providerPrompt, config: generationConfig, referenceImages: [editReference, characterReference], mask, signal: controller.signal, metadata: { sourceNodeId: node.id, edit: "emotion", emotionEditMode: editPlan.mode, emotion: emotionEdit, ...styleMetadata }, onTaskCreated: (task) => operation.run(() => bindGenerationTask(childId, task)) }));
             const image = result.images?.[0];
             if (!image?.dataUrl) throw new Error("后端任务没有返回图片");
-            const sourceDataUrl = await operation.wait(resolveImageUrl(node.metadata.storageKey, node.metadata.content, { cacheMiss: true }));
+            const sourceDataUrl = await operation.wait(imageToDataUrl({ storageKey: node.metadata.storageKey, url: node.metadata.content }));
             const composited = await operation.wait(compositeEmotionImage(sourceDataUrl, image.dataUrl, payload.editRegion, payload.faceBox));
             const uploaded = await operation.wait(uploadImage(composited));
             const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);

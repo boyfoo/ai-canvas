@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { isArkServiceUrl, officialArkEndpoint } from "@/lib/ark-endpoint";
 import { HttpError } from "./http-error.ts";
 
 const SETTING_KEY = { models: 1, storage: 2 } as const;
@@ -53,7 +54,7 @@ function decodeConfig(value: unknown) {
     return { config, plaintext };
 }
 
-function binding(userId: string, settingKey: SettingKey) {
+function binding(userId: number, settingKey: SettingKey) {
     return Buffer.from(JSON.stringify([userId, settingKey]), "utf8");
 }
 
@@ -61,39 +62,104 @@ function conflict() {
     return new HttpError(409, "设置已在其他页面更新，请重新加载后再保存");
 }
 
+function apiKey(channel: Config | undefined) {
+    return typeof channel?.apiKey === "string" ? channel.apiKey.trim() : "";
+}
+
+function modelChannels(config: Config) {
+    return Array.isArray(config.channels) ? config.channels.filter(isConfig) : [];
+}
+
+function currentModelChannels(config: Config) {
+    const supported = new Set(["compatible", "openai", "gemini", "ark"]);
+    return modelChannels(config).filter(channel => !channel.provider_id || supported.has(String(channel.provider_id)));
+}
+
+function publicModelConfig(config: Config): Config {
+    const arkConnections = modelChannels(config).filter(channel => channel.provider_id === "ark" || isArkServiceUrl(channel.baseUrl));
+    const redactTopLevel = isArkServiceUrl(config.baseUrl) || arkConnections.some(channel => apiKey(channel) && apiKey(channel) === config.apiKey);
+    return {
+        ...config,
+        ...(redactTopLevel ? { apiKey: "" } : {}),
+        channels: currentModelChannels(config).filter(channel => channel.provider_id === "ark" || !isArkServiceUrl(channel.baseUrl)).map(channel => channel.provider_id === "ark"
+            ? { ...channel, apiKey: "", secretKey: "", headers: [], hasApiKey: Boolean(apiKey(channel)), hasSecretKey: false }
+            : channel),
+    };
+}
+
+function privateModelConfig(config: Config, previous: Config | null): Config {
+    const saved = new Map(modelChannels(previous ?? {}).filter(channel => channel.provider_id === "ark").map(channel => [channel.id, channel]));
+    const usedArkIds = new Set<string>();
+    return {
+        ...config,
+        ...(isArkServiceUrl(config.baseUrl) ? { apiKey: "" } : {}),
+        channels: currentModelChannels(config).map(channel => {
+            if (channel.provider_id !== "ark") {
+                if (isArkServiceUrl(channel.baseUrl)) throw new HttpError(400, "请通过火山方舟提供者保存官方方舟连接");
+                return channel;
+            }
+            if (typeof channel.id !== "string" || !/^[A-Za-z0-9_-]{1,191}$/u.test(channel.id) || usedArkIds.has(channel.id)) throw new HttpError(400, "方舟连接 ID 无效或重复");
+            usedArkIds.add(channel.id);
+            const endpoint = officialArkEndpoint(channel.baseUrl);
+            if (!endpoint) throw new HttpError(400, "请选择官方方舟接口地址");
+            const old = saved.get(channel.id);
+            const credential = apiKey(channel) || (officialArkEndpoint(old?.baseUrl) === endpoint ? apiKey(old) : "");
+            if (!/^[\x21-\x7e]{1,512}$/u.test(credential)) throw new HttpError(400, "请填写有效的方舟 API Key");
+            return { ...channel, baseUrl: endpoint, apiKey: credential, secretKey: "", headers: [], hasApiKey: true, hasSecretKey: false };
+        }),
+    };
+}
+
 export function createUserSettingsRepository(pool: Pool, secret: string) {
     const key = createHmac("sha256", secret).update("canvas/user-settings/encryption/v1").digest();
 
+    async function read(userId: number, settingKey: SettingKey) {
+        const [[row]] = await pool.execute<SettingsRow[]>(
+            "SELECT config_ciphertext, revision FROM user_settings WHERE user_id = ? AND setting_key = ?",
+            [userId, SETTING_KEY[settingKey]],
+        );
+        if (!row) return { config: null, revision: 0 };
+        const data = row.config_ciphertext;
+        const revision = Number(row.revision);
+        if (data.length <= NONCE_BYTES + TAG_BYTES || !Number.isSafeInteger(revision) || revision < 1) {
+            throw new Error("账号设置记录无效");
+        }
+        const decipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, NONCE_BYTES), { authTagLength: TAG_BYTES });
+        decipher.setAAD(binding(userId, settingKey));
+        decipher.setAuthTag(data.subarray(NONCE_BYTES, NONCE_BYTES + TAG_BYTES));
+        const plaintext = Buffer.concat([decipher.update(data.subarray(NONCE_BYTES + TAG_BYTES)), decipher.final()]);
+        return { config: decodeConfig(plaintext.toString("utf8")).config, revision };
+    }
+
     return {
-        async get(userId: string, settingKey: SettingKey) {
-            const [[row]] = await pool.execute<SettingsRow[]>(
-                "SELECT config_ciphertext, revision FROM user_settings WHERE user_id = ? AND setting_key = ?",
-                [userId, SETTING_KEY[settingKey]],
-            );
-            if (!row) return { config_json: null, revision: 0 };
-            const data = row.config_ciphertext;
-            const revision = Number(row.revision);
-            if (data.length <= NONCE_BYTES + TAG_BYTES || !Number.isSafeInteger(revision) || revision < 1) {
-                throw new Error("账号设置记录无效");
-            }
-            const decipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, NONCE_BYTES), { authTagLength: TAG_BYTES });
-            decipher.setAAD(binding(userId, settingKey));
-            decipher.setAuthTag(data.subarray(NONCE_BYTES, NONCE_BYTES + TAG_BYTES));
-            const plaintext = Buffer.concat([decipher.update(data.subarray(NONCE_BYTES + TAG_BYTES)), decipher.final()]);
-            return { config_json: plaintext.toString("utf8"), revision };
+        async get(userId: number, settingKey: SettingKey) {
+            const { config, revision } = await read(userId, settingKey);
+            return { config_json: config && JSON.stringify(settingKey === "models" ? publicModelConfig(config) : config), revision };
         },
 
-        async put(userId: string, settingKey: SettingKey, input: { config_json?: unknown; base_revision?: unknown }) {
+        async readPrivateConfig(userId: number, settingKey: SettingKey) {
+            return (await read(userId, settingKey)).config;
+        },
+
+        async put(userId: number, settingKey: SettingKey, input: { config_json?: unknown; base_revision?: unknown }) {
             const { config_json, base_revision } = input;
             if (typeof base_revision !== "number" || !Number.isSafeInteger(base_revision) || base_revision < 0 || base_revision === Number.MAX_SAFE_INTEGER) {
                 throw new HttpError(400, "设置版本无效");
             }
             const { config, plaintext } = decodeConfig(config_json);
-            if (settingKey === "storage") validateStorage(config);
+            let payload = plaintext;
+            if (settingKey === "storage") {
+                validateStorage(config);
+            } else {
+                const previous = await read(userId, settingKey);
+                if (previous.revision !== base_revision) throw conflict();
+                payload = Buffer.from(JSON.stringify(privateModelConfig(config, previous.config)), "utf8");
+                if (payload.length > MAX_SETTINGS_BYTES) throw new HttpError(413, "设置内容超过大小限制");
+            }
             const nonce = randomBytes(NONCE_BYTES);
             const cipher = createCipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG_BYTES });
             cipher.setAAD(binding(userId, settingKey));
-            const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+            const encrypted = Buffer.concat([cipher.update(payload), cipher.final()]);
             const data = Buffer.concat([nonce, cipher.getAuthTag(), encrypted]);
             const revision = base_revision + 1;
 

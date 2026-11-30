@@ -12,7 +12,7 @@ import { videoModelConfigFor } from "@/lib/video-model-config";
 function operationContext(config: AiConfig, input: ModelInputSummary | undefined, operation?: string, model = config.model) {
     const channel = resolveModelChannel(config, model);
     const profile = channel.modelProfiles?.find((item) => item.model === modelOptionName(model));
-    const contract = providerGenerationDefinition(modelProviderDefinition(channel).id)?.parameters;
+    const contract = providerGenerationDefinition(modelProviderDefinition(channel).id, profile)?.parameters;
     if (!profile || !contract?.operations) return undefined;
     const values = config.providerOptions?.[profile.protocol || ""] ?? profile.defaultOptions ?? {};
     const context: ProviderParameterContext = {

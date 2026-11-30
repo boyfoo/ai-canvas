@@ -1,5 +1,6 @@
 import type { ModelCapabilityConfig } from "@/lib/model-capabilities";
 import type { ProviderGenerationParameters } from "@/lib/generation-parameter-types";
+import { isVolcengineArkVideoProtocol } from "@/lib/model-protocols";
 import { arkVideoModelConfigFor, applyArkVideoCapabilities } from "./ark-video-capabilities";
 import { arkVideoGenerationParameters } from "./ark-video-parameters";
 
@@ -11,13 +12,15 @@ export interface ProviderGenerationDefinition {
 
 // 新提供商在这里注册生成契约，在 model-service-presets.ts 注册连接信息。
 // 不注册即沿用其原执行协议和模型能力，不因域名或相同模型名字套用别家的扩展。
-const GENERATION_PROVIDERS: Record<string, ProviderGenerationDefinition> = {
-    "ark-video": {
-        parameters: arkVideoGenerationParameters,
-        capabilities: (base, model, family) => applyArkVideoCapabilities(base, model, arkVideoModelConfigFor(model, family)?.family),
-    },
+const ARK_VIDEO_GENERATION: ProviderGenerationDefinition = {
+    parameters: arkVideoGenerationParameters,
+    capabilities: (base, model, family) => applyArkVideoCapabilities(base, model, arkVideoModelConfigFor(model, family)?.family),
 };
 
-export function providerGenerationDefinition(providerId: string | undefined): ProviderGenerationDefinition | undefined {
-    return providerId ? GENERATION_PROVIDERS[providerId] : undefined;
+type GenerationProfile = { model: string; capability?: string; protocol?: string; provider_model_family?: string };
+
+export function providerGenerationDefinition(providerId: string | undefined, profile: GenerationProfile | undefined): ProviderGenerationDefinition | undefined {
+    if (providerId === "ark" && profile?.capability === "video" && isVolcengineArkVideoProtocol(profile.protocol) && arkVideoModelConfigFor(profile.model, profile.provider_model_family)) {
+        return ARK_VIDEO_GENERATION;
+    }
 }

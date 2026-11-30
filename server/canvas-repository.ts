@@ -1,11 +1,12 @@
-import { randomUUID } from "node:crypto";
-import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { remapCanvasReferences, type CanvasIdMaps } from "../src/lib/canvas/canvas-id-remap.ts";
+import { databaseId, resourceId } from "./database.ts";
 import { FILE_STATUS } from "./file-repository.ts";
 import { HttpError } from "./http-error.ts";
 
 export type CanvasRow = {
-    id: string;
-    project_id: string;
+    id: number;
+    project_id: number;
     project_title: string;
     canvas_title: string;
     revision: number;
@@ -16,8 +17,10 @@ export type CanvasRow = {
 
 export type DeletedCanvasRow = CanvasRow & { deleted_at: string };
 
-export type NodeRow = {
-    id: string;
+type CanvasInputId = string | number;
+
+export type NodeRow<Id extends CanvasInputId = number> = {
+    id: Id;
     type: string;
     title: string;
     x: number;
@@ -25,23 +28,23 @@ export type NodeRow = {
     width: number;
     height: number;
     sort_order: number;
-    parent_node_id: string | null;
-    version_owner_node_id: string | null;
+    parent_node_id: Id | null;
+    version_owner_node_id: Id | null;
     data_json: string;
 };
 
-export type EdgeRow = {
-    id: string;
-    from_node_id: string;
-    to_node_id: string;
+export type EdgeRow<Id extends CanvasInputId = number> = {
+    id: Id;
+    from_node_id: Id;
+    to_node_id: Id;
     from_handle_id: string | null;
     to_handle_id: string | null;
     sort_order: number;
     data_json: string;
 };
 
-export type ClipRow = {
-    id: string;
+export type ClipRow<Id extends CanvasInputId = number> = {
+    id: Id;
     track_id: string;
     start_ms: number;
     duration_ms: number;
@@ -56,25 +59,26 @@ export type CanvasGraph = {
     timeline: { settings_json: string; clips: ClipRow[] } | null;
 };
 
-export type CreateCanvasInput = Pick<CanvasRow, "id" | "project_id" | "project_title" | "canvas_title" | "settings_json">;
+export type CreateCanvasInput = Pick<CanvasRow, "project_title" | "canvas_title" | "settings_json"> & { project_id?: number };
 
 export type PatchCanvasInput = {
     base_revision: number;
     canvas_title?: string;
     project_title?: string;
     settings_json?: string;
-    upsert_nodes?: NodeRow[];
-    delete_node_ids?: string[];
-    upsert_connections?: EdgeRow[];
-    delete_connection_ids?: string[];
-    timeline?: { settings_json: string; upsert_clips?: ClipRow[]; delete_clip_ids?: string[] } | null;
+    upsert_nodes?: NodeRow<CanvasInputId>[];
+    delete_node_ids?: number[];
+    upsert_connections?: EdgeRow<CanvasInputId>[];
+    delete_connection_ids?: number[];
+    timeline?: { settings_json: string; upsert_clips?: ClipRow<CanvasInputId>[]; delete_clip_ids?: number[] } | null;
     checkpoint?: boolean;
 };
 
-export type DrawingRow = { revision: number; engine: string; document_json: string; updated_at: string };
-export type PutDrawingInput = Pick<DrawingRow, "engine" | "document_json"> & { base_revision: number };
+export type DrawingRow = { id: number; revision: number; engine: string; document_json: string; updated_at: string };
+export type CreateDrawingInput = Pick<DrawingRow, "engine" | "document_json">;
+export type PutDrawingInput = CreateDrawingInput & { base_revision: number };
 export type RevisionRow = {
-    id: string;
+    id: number;
     revision: number;
     created_at: string;
     content_updated_at: string;
@@ -88,11 +92,11 @@ export type RevisionRow = {
 type Sql = string | number | null;
 type Database = Pool | PoolConnection;
 type Collection = "canvas_nodes" | "canvas_connections" | "canvas_timeline_clips";
+type DraftEdge = Omit<EdgeRow, "id"> & { id: CanvasInputId };
 type FileOwner = "canvas" | "node" | "connection" | "drawing" | "timeline" | "clip" | "revision";
 type FileDocument = { json: string; mediaNode?: boolean };
-type FileChange = { kind: FileOwner; id: string; documents?: FileDocument[] };
-type SavedDrawing = DrawingRow & { id: string };
-type RevisionSnapshot = { graph: CanvasGraph; drawings: SavedDrawing[] };
+type FileChange = { kind: FileOwner; id: number; documents?: FileDocument[] };
+type RevisionSnapshot = { graph: CanvasGraph; drawings: DrawingRow[] };
 
 const FILE_OWNER = { canvas: 1, node: 2, connection: 3, drawing: 4, timeline: 5, clip: 6, revision: 7 } as const satisfies Record<FileOwner, number>;
 const REVISION_REASON = { manual: 1, before_restore: 2 } as const satisfies Record<RevisionRow["reason"], number>;
@@ -121,6 +125,14 @@ function identifier(input: unknown, field: string): string {
 
 function optionalIdentifier(input: unknown, field: string): string | null {
     return input === undefined || input === null ? null : identifier(input, field);
+}
+
+function draftId(input: unknown, field: string): CanvasInputId {
+    return typeof input === "number" ? resourceId(input, field) : identifier(input, field);
+}
+
+function optionalDraftId(input: unknown, field: string): CanvasInputId | null {
+    return input === undefined || input === null ? null : draftId(input, field);
 }
 
 function title(input: unknown, field: string, maximum: number): string {
@@ -158,11 +170,11 @@ function array<T>(input: unknown, field: string, read: (value: unknown) => T): T
     return input.map(read);
 }
 
-function node(input: unknown): NodeRow {
+function node(input: unknown): NodeRow<CanvasInputId> {
     const row = record(input, "节点");
-    const id = identifier(row.id, "节点 ID");
-    const parent = optionalIdentifier(row.parent_node_id, "父节点 ID");
-    const versionOwner = optionalIdentifier(row.version_owner_node_id, "版本所属节点 ID");
+    const id = draftId(row.id, "节点 ID");
+    const parent = optionalDraftId(row.parent_node_id, "父节点 ID");
+    const versionOwner = optionalDraftId(row.version_owner_node_id, "版本所属节点 ID");
     if (id === parent || id === versionOwner) invalid("节点归属");
     return {
         id, type: identifier(row.type, "节点类型"), title: title(row.title, "节点名称", 16383),
@@ -172,28 +184,28 @@ function node(input: unknown): NodeRow {
     };
 }
 
-function edge(input: unknown): EdgeRow {
+function edge(input: unknown): EdgeRow<CanvasInputId> {
     const row = record(input, "连线");
-    const from = identifier(row.from_node_id, "起点 ID");
-    const to = identifier(row.to_node_id, "终点 ID");
+    const from = draftId(row.from_node_id, "起点 ID");
+    const to = draftId(row.to_node_id, "终点 ID");
     if (from === to) invalid("连线端点");
     return {
-        id: identifier(row.id, "连线 ID"), from_node_id: from, to_node_id: to,
+        id: draftId(row.id, "连线 ID"), from_node_id: from, to_node_id: to,
         from_handle_id: optionalIdentifier(row.from_handle_id, "起点端口"), to_handle_id: optionalIdentifier(row.to_handle_id, "终点端口"),
         sort_order: integer(row.sort_order, "sort_order", 0xffffffff), data_json: json(row.data_json, "连线 data_json"),
     };
 }
 
-function clip(input: unknown): ClipRow {
+function clip(input: unknown): ClipRow<CanvasInputId> {
     const row = record(input, "时间线片段");
     return {
-        id: identifier(row.id, "片段 ID"), track_id: identifier(row.track_id, "轨道 ID"),
+        id: draftId(row.id, "片段 ID"), track_id: identifier(row.track_id, "轨道 ID"),
         start_ms: integer(row.start_ms, "start_ms"), duration_ms: integer(row.duration_ms, "duration_ms"),
         sort_order: integer(row.sort_order, "sort_order", 0xffffffff), data_json: json(row.data_json, "片段 data_json"),
     };
 }
 
-function validateChange(upserts: { id: string }[], deletes: string[], field: string) {
+function validateChange(upserts: { id: CanvasInputId }[], deletes: number[], field: string) {
     const ids = new Set([...deletes, ...upserts.map(row => row.id)]);
     if (ids.size !== deletes.length + upserts.length) invalid(`${field}操作 ID`);
 }
@@ -202,8 +214,8 @@ function readPatch(input: unknown) {
     const body = record(input, "画布修改");
     const upsertNodes = array(body.upsert_nodes, "upsert_nodes", node);
     const upsertEdges = array(body.upsert_connections, "upsert_connections", edge);
-    const deleteNodes = array(body.delete_node_ids, "delete_node_ids", value => identifier(value, "节点 ID"));
-    const deleteEdges = array(body.delete_connection_ids, "delete_connection_ids", value => identifier(value, "连线 ID"));
+    const deleteNodes = array(body.delete_node_ids, "delete_node_ids", value => resourceId(value, "节点 ID"));
+    const deleteEdges = array(body.delete_connection_ids, "delete_connection_ids", value => resourceId(value, "连线 ID"));
     validateChange(upsertNodes, deleteNodes, "节点");
     validateChange(upsertEdges, deleteEdges, "连线");
     const timeline = body.timeline === null || body.timeline === undefined ? body.timeline : readTimeline(body.timeline);
@@ -220,7 +232,7 @@ function readPatch(input: unknown) {
 function readTimeline(input: unknown) {
     const body = record(input, "时间线");
     const upserts = array(body.upsert_clips, "upsert_clips", clip);
-    const deletes = array(body.delete_clip_ids, "delete_clip_ids", value => identifier(value, "片段 ID"));
+    const deletes = array(body.delete_clip_ids, "delete_clip_ids", value => resourceId(value, "片段 ID"));
     validateChange(upserts, deletes, "片段");
     return { settings: json(body.settings_json, "时间线 settings_json"), upserts, deletes };
 }
@@ -232,6 +244,11 @@ function placeholders(count: number) {
 async function rows<T>(db: Database, sql: string, args: Sql[] = []): Promise<T[]> {
     const [result] = await db.execute<(T & RowDataPacket)[]>(sql, args);
     return result;
+}
+
+async function insertId(db: Database, sql: string, args: Sql[]): Promise<number> {
+    const [result] = await db.execute<ResultSetHeader>(sql, args);
+    return databaseId(result.insertId);
 }
 
 async function transaction<T>(pool: Pool, work: (db: PoolConnection) => Promise<T>, readOnly = false) {
@@ -260,10 +277,10 @@ async function transaction<T>(pool: Pool, work: (db: PoolConnection) => Promise<
     }
 }
 
-async function requireCanvas(db: Database, user: string, id: string, lock = false): Promise<CanvasRow> {
-    identifier(id, "画布 ID");
+async function requireCanvas(db: Database, user: number, id: number, lock = false): Promise<CanvasRow> {
+    resourceId(id, "画布 ID");
     if (lock) {
-        const [locked] = await rows<{ id: string }>(db, "SELECT id FROM canvases WHERE user_id = ? AND id = ? AND deleted_at IS NULL FOR UPDATE", [user, id]);
+        const [locked] = await rows<{ id: number }>(db, "SELECT id FROM canvases WHERE user_id = ? AND id = ? AND deleted_at IS NULL FOR UPDATE", [user, id]);
         if (!locked) throw new HttpError(404, "画布不存在");
     }
     const [canvas] = await rows<CanvasRow>(db, `SELECT ${canvasColumns} FROM ${canvasSource} WHERE c.user_id = ? AND c.id = ? AND c.deleted_at IS NULL`, [user, id]);
@@ -277,8 +294,8 @@ function requireRevision(canvas: CanvasRow, revision: number) {
 
 async function readGraph(db: Database, canvas: CanvasRow): Promise<CanvasGraph> {
     const id = canvas.id;
-    const nodes = await rows<NodeRow>(db, `SELECT id,type,title,x,y,width,height,sort_order,NULLIF(parent_node_id,'') AS parent_node_id,
-        NULLIF(version_owner_node_id,'') AS version_owner_node_id,
+    const nodes = await rows<NodeRow>(db, `SELECT id,type,title,x,y,width,height,sort_order,NULLIF(parent_node_id,0) AS parent_node_id,
+        NULLIF(version_owner_node_id,0) AS version_owner_node_id,
         CAST(data_json AS CHAR) AS data_json FROM canvas_nodes WHERE canvas_id = ? ORDER BY sort_order,id`, [id]);
     const connections = await rows<EdgeRow>(db, `SELECT id,from_node_id,to_node_id,NULLIF(from_handle_id,'') AS from_handle_id,
         NULLIF(to_handle_id,'') AS to_handle_id,sort_order,CAST(data_json AS CHAR) AS data_json FROM canvas_connections WHERE canvas_id = ? ORDER BY sort_order,id`, [id]);
@@ -301,29 +318,75 @@ async function eachChunk<T>(list: T[], call: (part: T[]) => Promise<void>) {
     for (let start = 0; start < list.length; start += chunkSize) await call(list.slice(start, start + chunkSize));
 }
 
-async function deleteIds(db: Database, table: Collection, canvas: string, ids: string[]) {
+async function deleteIds(db: Database, table: Collection, canvas: number, ids: number[]) {
     await eachChunk(ids, async part => {
         await db.execute(`DELETE FROM ${table} WHERE canvas_id = ? AND id IN (${placeholders(part.length)})`, [canvas, ...part]);
     });
 }
 
-function writeNodes(db: Database, canvas: string, nodes: NodeRow[]) {
+async function requireExistingIds(db: Database, table: Collection, canvas: number, changes: { id: CanvasInputId }[]) {
+    const ids = changes.flatMap(row => typeof row.id === "number" ? [row.id] : []);
+    await eachChunk(ids, async part => {
+        const found = await rows<{ id: number }>(db, `SELECT id FROM ${table} WHERE canvas_id = ? AND id IN (${placeholders(part.length)})`, [canvas, ...part]);
+        if (found.length !== part.length) throw new HttpError(409, "要更新的记录不存在或不属于当前画布，请重新读取后再保存");
+    });
+}
+
+async function allocateIds<T extends { id: CanvasInputId }>(changes: T[], create: (row: T) => Promise<number>) {
+    const allocated = new Map<string, number>();
+    for (const row of changes) {
+        if (typeof row.id === "string") allocated.set(row.id, await create(row));
+    }
+    return Object.fromEntries(allocated);
+}
+
+function resolveId(id: CanvasInputId, allocated: Record<string, number>, field: string): number {
+    if (typeof id === "number") return id;
+    if (!Object.hasOwn(allocated, id)) invalid(field);
+    return allocated[id];
+}
+
+function remapDocument(input: string, ids: CanvasIdMaps): string {
+    const document: unknown = JSON.parse(input);
+    const remapped = remapCanvasReferences(document, ids);
+    return document === remapped ? input : JSON.stringify(remapped);
+}
+
+function createNodeIds(db: Database, canvas: number, nodes: NodeRow<CanvasInputId>[]) {
+    return allocateIds(nodes, row => insertId(db, `INSERT INTO canvas_nodes (canvas_id,type,title,x,y,width,height,sort_order,data_json)
+        VALUES (?,?,?,?,?,?,?,?,?)`, [canvas, row.type, row.title, row.x, row.y, row.width, row.height, row.sort_order, "{}"]));
+}
+
+function writeNodes(db: Database, canvas: number, nodes: NodeRow[]) {
     return insert(db, `INSERT INTO canvas_nodes (canvas_id,id,type,title,x,y,width,height,sort_order,parent_node_id,version_owner_node_id,data_json) VALUES`,
-        nodes.map(row => [canvas, row.id, row.type, row.title, row.x, row.y, row.width, row.height, row.sort_order, row.parent_node_id ?? "", row.version_owner_node_id ?? "", row.data_json]),
+        nodes.map(row => [canvas, row.id, row.type, row.title, row.x, row.y, row.width, row.height, row.sort_order, row.parent_node_id ?? 0, row.version_owner_node_id ?? 0, row.data_json]),
         `ON DUPLICATE KEY UPDATE type=VALUES(type),title=VALUES(title),x=VALUES(x),y=VALUES(y),width=VALUES(width),height=VALUES(height),sort_order=VALUES(sort_order),parent_node_id=VALUES(parent_node_id),version_owner_node_id=VALUES(version_owner_node_id),data_json=VALUES(data_json)`);
 }
 
-async function writeEdges(db: Database, canvas: string, edges: EdgeRow[]) {
+async function validateEdgeEndpoints(db: Database, canvas: number, edges: DraftEdge[]) {
     const endpoints = [...new Set(edges.flatMap(edge => [edge.from_node_id, edge.to_node_id]))];
     await eachChunk(endpoints, async part => {
-        const found = await rows<{ id: string }>(db, `SELECT id FROM canvas_nodes WHERE canvas_id = ? AND id IN (${placeholders(part.length)})`, [canvas, ...part]);
+        const found = await rows<{ id: number }>(db, `SELECT id FROM canvas_nodes WHERE canvas_id = ? AND id IN (${placeholders(part.length)})`, [canvas, ...part]);
         if (found.length !== part.length) throw new HttpError(400, "连线端点不属于当前画布或已删除");
     });
+}
+
+function createEdgeIds(db: Database, canvas: number, edges: DraftEdge[]) {
+    return allocateIds(edges, row => insertId(db, `INSERT INTO canvas_connections (canvas_id,from_node_id,to_node_id,from_handle_id,to_handle_id,sort_order,data_json)
+        VALUES (?,?,?,?,?,?,?)`, [canvas, row.from_node_id, row.to_node_id, row.from_handle_id ?? "", row.to_handle_id ?? "", row.sort_order, "{}"]));
+}
+
+function writeEdges(db: Database, canvas: number, edges: EdgeRow[]) {
     return insert(db, "INSERT INTO canvas_connections (canvas_id,id,from_node_id,to_node_id,from_handle_id,to_handle_id,sort_order,data_json) VALUES",
         edges.map(row => [canvas, row.id, row.from_node_id, row.to_node_id, row.from_handle_id ?? "", row.to_handle_id ?? "", row.sort_order, row.data_json]));
 }
 
-function writeClips(db: Database, canvas: string, clips: ClipRow[]) {
+function createClipIds(db: Database, canvas: number, clips: ClipRow<CanvasInputId>[]) {
+    return allocateIds(clips, row => insertId(db, `INSERT INTO canvas_timeline_clips (canvas_id,track_id,start_ms,duration_ms,sort_order,data_json)
+        VALUES (?,?,?,?,?,?)`, [canvas, row.track_id, row.start_ms, row.duration_ms, row.sort_order, "{}"]));
+}
+
+function writeClips(db: Database, canvas: number, clips: ClipRow[]) {
     return insert(db, "INSERT INTO canvas_timeline_clips (canvas_id,id,track_id,start_ms,duration_ms,sort_order,data_json) VALUES",
         clips.map(row => [canvas, row.id, row.track_id, row.start_ms, row.duration_ms, row.sort_order, row.data_json]),
         "ON DUPLICATE KEY UPDATE track_id=VALUES(track_id),start_ms=VALUES(start_ms),duration_ms=VALUES(duration_ms),sort_order=VALUES(sort_order),data_json=VALUES(data_json)");
@@ -385,11 +448,11 @@ function fileUrls(documents: FileDocument[]) {
     return urls;
 }
 
-async function writeFileReferences(db: Database, user: string, canvas: string, changes: FileChange[]) {
+async function writeFileReferences(db: Database, user: number, canvas: number, changes: FileChange[]) {
     if (!changes.length) return;
-    const filesByUrl = new Map<string, string>();
+    const filesByUrl = new Map<string, number>();
     const allUrls = new Set<string>();
-    const owners = new Map<FileOwner, string[]>();
+    const owners = new Map<FileOwner, number[]>();
     const entries = changes.map(change => {
         const ids = owners.get(change.kind) ?? [];
         ids.push(change.id);
@@ -399,7 +462,7 @@ async function writeFileReferences(db: Database, user: string, canvas: string, c
         return { change, urls };
     });
     await eachChunk([...allUrls].sort(), async urls => {
-        const files = await rows<{ id: string; public_url: string; status: number }>(db,
+        const files = await rows<{ id: number; public_url: string; status: number }>(db,
             `SELECT id,public_url,status FROM files WHERE user_id = ? AND public_url IN (${placeholders(urls.length)}) ORDER BY public_url FOR UPDATE`, [user, ...urls]);
         for (const file of files) {
             if (file.status !== FILE_STATUS.ready) throw new HttpError(422, "关联文件尚不可用，请检查上传状态后重试");
@@ -408,7 +471,7 @@ async function writeFileReferences(db: Database, user: string, canvas: string, c
     });
     const references: Sql[][] = [];
     for (const { change, urls } of entries) {
-        const fileIds = new Set<string>();
+        const fileIds = new Set<number>();
         for (const [url, managed] of urls) {
             const fileId = filesByUrl.get(url);
             if (fileId) fileIds.add(fileId);
@@ -422,7 +485,7 @@ async function writeFileReferences(db: Database, user: string, canvas: string, c
     await insert(db, "INSERT INTO file_references (canvas_id,owner_type,owner_id,file_id) VALUES", references);
 }
 
-function documentChanges(kind: FileOwner, upserts: { id: string; data_json: string; type?: string }[], deletes: string[] = []): FileChange[] {
+function documentChanges(kind: FileOwner, upserts: { id: number; data_json: string; type?: string }[], deletes: number[] = []): FileChange[] {
     return [
         ...deletes.map(id => ({ kind, id })),
         ...upserts.map(row => ({ kind, id: row.id, documents: [{ json: row.data_json, mediaNode: kind === "node" && mediaNodeTypes.has(row.type ?? "") }] })),
@@ -440,11 +503,11 @@ function graphChanges(graph: CanvasGraph): FileChange[] {
 
 type NodeLink = Pick<NodeRow, "id" | "parent_node_id" | "version_owner_node_id">;
 
-async function validateNodeLinks(db: Database, canvas: string, upserts: NodeRow[]) {
-    const known = new Map<string, NodeLink>(upserts.map(item => [item.id, item]));
+async function validateNodeLinks(db: Database, canvas: number, upserts: NodeRow[]) {
+    const known = new Map<number, NodeLink>(upserts.map(item => [item.id, item]));
     let frontier: NodeLink[] = upserts;
     while (frontier.length) {
-        const ids = new Set<string>();
+        const ids = new Set<number>();
         for (const item of frontier) {
             if (item.parent_node_id && !known.has(item.parent_node_id)) ids.add(item.parent_node_id);
             if (item.version_owner_node_id && !known.has(item.version_owner_node_id)) ids.add(item.version_owner_node_id);
@@ -469,13 +532,13 @@ async function validateNodeLinks(db: Database, canvas: string, upserts: NodeRow[
     }
 }
 
-async function expandVersionDeletes(db: Database, canvas: string, requested: string[]) {
+async function expandVersionDeletes(db: Database, canvas: number, requested: number[]) {
     let owners = requested;
     const removed = new Set(requested);
     while (owners.length) {
-        const discovered: string[] = [];
+        const discovered: number[] = [];
         await eachChunk(owners, async part => {
-            const versions = await rows<{ id: string }>(db, `SELECT id FROM canvas_nodes WHERE canvas_id = ? AND version_owner_node_id IN (${placeholders(part.length)})`, [canvas, ...part]);
+            const versions = await rows<{ id: number }>(db, `SELECT id FROM canvas_nodes WHERE canvas_id = ? AND version_owner_node_id IN (${placeholders(part.length)})`, [canvas, ...part]);
             for (const { id } of versions) {
                 if (removed.has(id)) continue;
                 removed.add(id);
@@ -487,40 +550,50 @@ async function expandVersionDeletes(db: Database, canvas: string, requested: str
     return [...removed];
 }
 
-async function incidentEdges(db: Database, canvas: string, deletedNodes: string[]) {
-    const ids = new Set<string>();
+async function incidentEdges(db: Database, canvas: number, deletedNodes: number[]) {
+    const ids = new Set<number>();
     await eachChunk(deletedNodes, async part => {
-        const entries = await rows<{ id: string }>(db, `SELECT id FROM canvas_connections WHERE canvas_id = ?
+        const entries = await rows<{ id: number }>(db, `SELECT id FROM canvas_connections WHERE canvas_id = ?
             AND (from_node_id IN (${placeholders(part.length)}) OR to_node_id IN (${placeholders(part.length)}))`, [canvas, ...part, ...part]);
         for (const { id } of entries) ids.add(id);
     });
     return [...ids];
 }
 
-async function writeTimeline(db: Database, canvas: string, settings: string, clips: ClipRow[], deletedClips: string[] = []) {
+async function writeTimeline(db: Database, canvas: number, settings: string, clips: ClipRow[], deletedClips: number[] = []) {
     await db.execute("INSERT INTO canvas_timelines (canvas_id,settings_json) VALUES (?,?) ON DUPLICATE KEY UPDATE settings_json=VALUES(settings_json)", [canvas, settings]);
     await deleteIds(db, "canvas_timeline_clips", canvas, deletedClips);
     await writeClips(db, canvas, clips);
 }
 
-function readDrawings(db: Database, canvas: string) {
-    return rows<SavedDrawing>(db, `SELECT ${drawingColumns} FROM canvas_drawings WHERE canvas_id = ? AND deleted_at IS NULL ORDER BY id`, [canvas]);
+function readDrawings(db: Database, canvas: number) {
+    return rows<DrawingRow>(db, `SELECT ${drawingColumns} FROM canvas_drawings WHERE canvas_id = ? AND deleted_at IS NULL ORDER BY id`, [canvas]);
 }
 
-async function checkpoint(db: Database, user: string, graph: CanvasGraph, drawings: SavedDrawing[], reason: RevisionRow["reason"]) {
+async function readDrawing(db: Database, canvas: number, id: number) {
+    const [drawing] = await rows<DrawingRow>(db, `SELECT ${drawingColumns} FROM canvas_drawings WHERE canvas_id = ? AND id = ? AND deleted_at IS NULL`, [canvas, id]);
+    if (!drawing) throw new HttpError(404, "画板不存在");
+    return drawing;
+}
+
+function readDrawingDocument(body: Record<string, unknown>) {
+    if (body.engine !== "excalidraw") invalid("画板引擎");
+    return json(body.document_json, "画板 document_json");
+}
+
+async function checkpoint(db: Database, user: number, graph: CanvasGraph, drawings: DrawingRow[], reason: RevisionRow["reason"]) {
     const canvas = graph.canvas;
-    const id = randomUUID();
     const snapshot: RevisionSnapshot = { graph, drawings };
     const snapshotJson = JSON.stringify(snapshot);
-    await db.execute(`INSERT INTO canvas_revisions (canvas_id,id,revision,title,node_count,connection_count,payload_bytes,reason,content_updated_at,snapshot_json,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`, [canvas.id, id, canvas.revision, canvas.canvas_title || canvas.project_title, graph.nodes.length, graph.connections.length,
+    const id = await insertId(db, `INSERT INTO canvas_revisions (canvas_id,revision,title,node_count,connection_count,payload_bytes,reason,content_updated_at,snapshot_json,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`, [canvas.id, canvas.revision, canvas.canvas_title || canvas.project_title, graph.nodes.length, graph.connections.length,
         Buffer.byteLength(snapshotJson, "utf8"), REVISION_REASON[reason], canvas.updated_at, snapshotJson]);
     const documents = [...graphChanges(graph).flatMap(change => change.documents ?? []), ...drawings.map(drawing => ({ json: drawing.document_json }))];
     await writeFileReferences(db, user, canvas.id, [{ kind: "revision", id, documents }]);
 }
 
-async function readCheckpoint(db: Database, canvas: string, id: string) {
-    identifier(id, "版本 ID");
+async function readCheckpoint(db: Database, canvas: number, id: number) {
+    resourceId(id, "版本 ID");
     const [row] = await rows<RevisionRow & { snapshot_json: string }>(db,
         `SELECT ${revisionColumns},CAST(snapshot_json AS CHAR) AS snapshot_json FROM canvas_revisions WHERE canvas_id = ? AND id = ?`, [canvas, id]);
     if (!row) throw new HttpError(404, "画布版本不存在");
@@ -530,90 +603,137 @@ async function readCheckpoint(db: Database, canvas: string, id: string) {
 
 export function createCanvasRepository(pool: Pool) {
     return {
-        list(userId: string) {
+        list(userId: number) {
             return rows<CanvasRow>(pool, `SELECT ${canvasColumns} FROM ${canvasSource} WHERE c.user_id = ? AND c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id DESC`, [userId]);
         },
 
-        listDeleted(userId: string) {
+        listDeleted(userId: number) {
             return rows<DeletedCanvasRow>(pool, `SELECT ${canvasColumns}, CAST(c.deleted_at AS CHAR) AS deleted_at
                 FROM ${canvasSource} WHERE c.user_id = ? AND c.deleted_at IS NOT NULL ORDER BY c.deleted_at DESC,c.id DESC`, [userId]);
         },
 
-        get(userId: string, id: string) {
+        get(userId: number, id: number) {
             return transaction(pool, async db => readGraph(db, await requireCanvas(db, userId, id)), true);
         },
 
-        async create(userId: string, input: CreateCanvasInput) {
+        async create(userId: number, input: CreateCanvasInput) {
             const body = record(input, "新画布");
-            const id = identifier(body.id, "画布 ID");
-            const project = identifier(body.project_id, "项目 ID");
+            const projectId = body.project_id === undefined ? undefined : resourceId(body.project_id, "项目 ID");
             const name = title(body.canvas_title, "画布名称", 255);
             const projectName = projectTitle(body.project_title);
             const settings = json(body.settings_json, "settings_json");
             return transaction(pool, async db => {
-                await db.execute(`INSERT INTO projects (user_id,id,title,created_at,updated_at) VALUES (?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())
-                    ON DUPLICATE KEY UPDATE id=VALUES(id)`, [userId, project, projectName]);
-                await db.execute(`INSERT INTO canvases (id,user_id,project_id,canvas_title,settings_json,created_at,updated_at)
-                    VALUES (?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())`, [id, userId, project, name, settings]);
+                let project = projectId;
+                if (project === undefined) {
+                    project = await insertId(db, "INSERT INTO projects (user_id,title) VALUES (?,?)", [userId, projectName]);
+                } else {
+                    const [existing] = await rows<{ id: number }>(db, "SELECT id FROM projects WHERE user_id = ? AND id = ? FOR UPDATE", [userId, project]);
+                    if (!existing) throw new HttpError(404, "项目不存在");
+                }
+                const id = await insertId(db, `INSERT INTO canvases (user_id,project_id,canvas_title,settings_json)
+                    VALUES (?,?,?,?)`, [userId, project, name, settings]);
                 await writeFileReferences(db, userId, id, [{ kind: "canvas", id, documents: [{ json: settings }] }]);
                 return requireCanvas(db, userId, id);
             });
         },
 
-        async patch(userId: string, id: string, input: PatchCanvasInput) {
+        async patch(userId: number, id: number, input: PatchCanvasInput) {
             const patch = readPatch(input);
             return transaction(pool, async db => {
                 const canvas = await requireCanvas(db, userId, id, true);
                 requireRevision(canvas, patch.base);
+                await requireExistingIds(db, "canvas_nodes", id, patch.upsertNodes);
+                await requireExistingIds(db, "canvas_connections", id, patch.upsertEdges);
+                if (patch.timeline) await requireExistingIds(db, "canvas_timeline_clips", id, patch.timeline.upserts);
                 if (patch.projectTitle !== undefined) {
                     await db.execute("UPDATE projects SET title = ?, updated_at = UTC_TIMESTAMP() WHERE user_id = ? AND id = ?", [patch.projectTitle, userId, canvas.project_id]);
                 }
                 const deletedNodes = await expandVersionDeletes(db, id, patch.deleteNodes);
                 validateChange(patch.upsertNodes, deletedNodes, "节点");
                 const removedEdges = [...new Set([...patch.deleteEdges, ...await incidentEdges(db, id, deletedNodes)])];
-                const changedEdges = new Set(patch.upsertEdges.map(row => row.id));
+                const changedEdges = new Set(patch.upsertEdges.flatMap(row => typeof row.id === "number" ? [row.id] : []));
                 await deleteIds(db, "canvas_connections", id, [...new Set([...removedEdges, ...changedEdges])]);
                 await eachChunk(deletedNodes, async part => {
                     // Ordinary groups detach their children. The editor sends workflow-owned deletions explicitly.
-                    await db.execute(`UPDATE canvas_nodes SET parent_node_id = '' WHERE canvas_id = ? AND parent_node_id IN (${placeholders(part.length)})`, [id, ...part]);
+                    await db.execute(`UPDATE canvas_nodes SET parent_node_id = 0 WHERE canvas_id = ? AND parent_node_id IN (${placeholders(part.length)})`, [id, ...part]);
                 });
                 await deleteIds(db, "canvas_nodes", id, deletedNodes);
-                await validateNodeLinks(db, id, patch.upsertNodes);
-                await writeNodes(db, id, patch.upsertNodes);
-                await writeEdges(db, id, patch.upsertEdges);
+
+                // 先在事务内取得正式主键，再写入端点、分组关系和内嵌节点引用。
+                const nodes = await createNodeIds(db, id, patch.upsertNodes);
+                const resolveNode = (nodeId: CanvasInputId, field: string) => resolveId(nodeId, nodes, field);
+                const draftEdges: DraftEdge[] = patch.upsertEdges.map(row => {
+                    const from = resolveNode(row.from_node_id, "连线起点");
+                    const to = resolveNode(row.to_node_id, "连线终点");
+                    if (from === to) invalid("连线端点");
+                    return { ...row, from_node_id: from, to_node_id: to };
+                });
+                await validateEdgeEndpoints(db, id, draftEdges);
+                const connections = await createEdgeIds(db, id, draftEdges);
+                const clips = await createClipIds(db, id, patch.timeline?.upserts ?? []);
+                const idMaps: CanvasIdMaps = { nodes, connections, clips };
+
+                const savedNodes: NodeRow[] = patch.upsertNodes.map(row => ({
+                    ...row,
+                    id: resolveNode(row.id, "节点 ID"),
+                    parent_node_id: row.parent_node_id === null ? null : resolveNode(row.parent_node_id, "父节点 ID"),
+                    version_owner_node_id: row.version_owner_node_id === null ? null : resolveNode(row.version_owner_node_id, "版本所属节点 ID"),
+                    data_json: remapDocument(row.data_json, idMaps),
+                }));
+                await validateNodeLinks(db, id, savedNodes);
+                await writeNodes(db, id, savedNodes);
+                const savedEdges: EdgeRow[] = draftEdges.map(row => ({
+                    ...row,
+                    id: resolveId(row.id, connections, "连线 ID"),
+                    data_json: remapDocument(row.data_json, idMaps),
+                }));
+                await writeEdges(db, id, savedEdges.filter(row => changedEdges.has(row.id)));
+                for (const row of savedEdges) {
+                    if (!changedEdges.has(row.id) && row.data_json !== "{}") {
+                        await db.execute("UPDATE canvas_connections SET data_json = ? WHERE canvas_id = ? AND id = ?", [row.data_json, id, row.id]);
+                    }
+                }
 
                 const changes = [
-                    ...documentChanges("node", patch.upsertNodes, deletedNodes),
-                    ...documentChanges("connection", patch.upsertEdges, removedEdges.filter(edgeId => !changedEdges.has(edgeId))),
+                    ...documentChanges("node", savedNodes, deletedNodes),
+                    ...documentChanges("connection", savedEdges, removedEdges.filter(edgeId => !changedEdges.has(edgeId))),
                 ];
-                if (patch.settings !== undefined) changes.push({ kind: "canvas", id, documents: [{ json: patch.settings }] });
+                const settings = patch.settings === undefined ? undefined : remapDocument(patch.settings, idMaps);
+                if (settings !== undefined) changes.push({ kind: "canvas", id, documents: [{ json: settings }] });
                 if (patch.timeline === null) {
                     await db.execute("DELETE FROM canvas_timeline_clips WHERE canvas_id = ?", [id]);
                     await db.execute("DELETE FROM canvas_timelines WHERE canvas_id = ?", [id]);
                     await db.execute("DELETE FROM file_references WHERE canvas_id = ? AND owner_type IN (?,?)", [id, FILE_OWNER.timeline, FILE_OWNER.clip]);
                 } else if (patch.timeline) {
-                    await writeTimeline(db, id, patch.timeline.settings, patch.timeline.upserts, patch.timeline.deletes);
-                    changes.push({ kind: "timeline", id, documents: [{ json: patch.timeline.settings }] });
-                    changes.push(...documentChanges("clip", patch.timeline.upserts, patch.timeline.deletes));
+                    const { settings, upserts, deletes } = patch.timeline;
+                    const timelineSettings = remapDocument(settings, idMaps);
+                    const savedClips: ClipRow[] = upserts.map(row => ({
+                        ...row,
+                        id: resolveId(row.id, clips, "片段 ID"),
+                        data_json: remapDocument(row.data_json, idMaps),
+                    }));
+                    await writeTimeline(db, id, timelineSettings, savedClips, deletes);
+                    changes.push({ kind: "timeline", id, documents: [{ json: timelineSettings }] });
+                    changes.push(...documentChanges("clip", savedClips, deletes));
                 }
                 await writeFileReferences(db, userId, id, changes);
                 await db.execute(`UPDATE canvases SET canvas_title = ?, settings_json = ?, revision = revision + 1, updated_at = UTC_TIMESTAMP()
-                    WHERE user_id = ? AND id = ?`, [patch.canvasTitle ?? canvas.canvas_title, patch.settings ?? canvas.settings_json, userId, id]);
+                    WHERE user_id = ? AND id = ?`, [patch.canvasTitle ?? canvas.canvas_title, settings ?? canvas.settings_json, userId, id]);
                 const updated = await requireCanvas(db, userId, id);
                 if (patch.checkpoint) await checkpoint(db, userId, await readGraph(db, updated), await readDrawings(db, id), "manual");
-                return { revision: Number(updated.revision), updated_at: updated.updated_at, project_title: updated.project_title, canvas_title: updated.canvas_title };
+                return { revision: Number(updated.revision), updated_at: updated.updated_at, project_title: updated.project_title, canvas_title: updated.canvas_title, id_maps: idMaps };
             });
         },
 
-        remove(userId: string, id: string) {
+        remove(userId: number, id: number) {
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id, true);
                 await db.execute("UPDATE canvases SET deleted_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP(), revision = revision + 1 WHERE user_id = ? AND id = ?", [userId, id]);
             });
         },
 
-        undelete(userId: string, id: string) {
-            identifier(id, "画布 ID");
+        undelete(userId: number, id: number) {
+            resourceId(id, "画布 ID");
             return transaction(pool, async db => {
                 const [stored] = await rows<{ deleted_at: string | null }>(db, "SELECT deleted_at FROM canvases WHERE user_id = ? AND id = ? FOR UPDATE", [userId, id]);
                 if (!stored) throw new HttpError(404, "画布不存在");
@@ -625,10 +745,10 @@ export function createCanvasRepository(pool: Pool) {
             });
         },
 
-        purge(userId: string, id: string) {
-            identifier(id, "画布 ID");
+        purge(userId: number, id: number) {
+            resourceId(id, "画布 ID");
             return transaction(pool, async db => {
-                const [stored] = await rows<{ project_id: string }>(db, "SELECT project_id FROM canvases WHERE user_id = ? AND id = ? AND deleted_at IS NOT NULL FOR UPDATE", [userId, id]);
+                const [stored] = await rows<{ project_id: number }>(db, "SELECT project_id FROM canvases WHERE user_id = ? AND id = ? AND deleted_at IS NOT NULL FOR UPDATE", [userId, id]);
                 if (!stored) throw new HttpError(404, "回收站中没有这张画布");
                 const project = [userId, stored.project_id];
                 // 创建画布会先锁同一项目行，防止清理空项目时并发新增画布。
@@ -641,12 +761,12 @@ export function createCanvasRepository(pool: Pool) {
                 await db.execute("DELETE FROM canvas_timeline_clips WHERE canvas_id = ?", [id]);
                 await db.execute("DELETE FROM canvas_timelines WHERE canvas_id = ?", [id]);
                 await db.execute("DELETE FROM canvases WHERE user_id = ? AND id = ? AND deleted_at IS NOT NULL", [userId, id]);
-                const [remaining] = await rows<{ id: string }>(db, "SELECT id FROM canvases WHERE user_id = ? AND project_id = ? LIMIT 1", project);
+                const [remaining] = await rows<{ id: number }>(db, "SELECT id FROM canvases WHERE user_id = ? AND project_id = ? LIMIT 1", project);
                 if (!remaining) await db.execute("DELETE FROM projects WHERE user_id = ? AND id = ?", project);
             });
         },
 
-        listRevisions(userId: string, id: string) {
+        listRevisions(userId: number, id: number) {
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id);
                 return rows<RevisionRow>(db, `SELECT ${revisionColumns} FROM canvas_revisions
@@ -654,7 +774,7 @@ export function createCanvasRepository(pool: Pool) {
             }, true);
         },
 
-        getRevision(userId: string, id: string, revisionId: string) {
+        getRevision(userId: number, id: number, revisionId: number) {
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id);
                 const { revision, snapshot } = await readCheckpoint(db, id, revisionId);
@@ -662,7 +782,7 @@ export function createCanvasRepository(pool: Pool) {
             }, true);
         },
 
-        restoreRevision(userId: string, id: string, revisionId: string, baseRevision: number) {
+        restoreRevision(userId: number, id: number, revisionId: number, baseRevision: number) {
             return transaction(pool, async db => {
                 const current = await requireCanvas(db, userId, id, true);
                 requireRevision(current, integer(baseRevision, "base_revision"));
@@ -673,6 +793,7 @@ export function createCanvasRepository(pool: Pool) {
                 await db.execute("DELETE FROM canvas_timeline_clips WHERE canvas_id = ?", [id]);
                 await db.execute("DELETE FROM canvas_timelines WHERE canvas_id = ?", [id]);
                 await db.execute("DELETE FROM file_references WHERE canvas_id = ? AND owner_type <> ?", [id, FILE_OWNER.revision]);
+                // 快照来自当前画布的已提交记录，恢复时保留这些已分配的正式 ID。
                 await writeNodes(db, id, graph.nodes);
                 await writeEdges(db, id, graph.connections);
                 if (graph.timeline) await writeTimeline(db, id, graph.timeline.settings_json, graph.timeline.clips);
@@ -689,40 +810,45 @@ export function createCanvasRepository(pool: Pool) {
             });
         },
 
-        getDrawing(userId: string, id: string, drawingId: string) {
-            identifier(drawingId, "画板 ID");
+        getDrawing(userId: number, id: number, drawingId: number) {
+            resourceId(drawingId, "画板 ID");
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id);
-                const [drawing] = await rows<SavedDrawing>(db, `SELECT ${drawingColumns} FROM canvas_drawings WHERE canvas_id = ? AND id = ? AND deleted_at IS NULL`, [id, drawingId]);
-                if (!drawing) throw new HttpError(404, "画板不存在");
-                const { id: _id, ...result } = drawing;
-                return result;
+                return readDrawing(db, id, drawingId);
             }, true);
         },
 
-        putDrawing(userId: string, id: string, drawingId: string, input: PutDrawingInput) {
-            identifier(drawingId, "画板 ID");
-            const body = record(input, "画板");
-            const base = integer(body.base_revision, "base_revision");
-            if (body.engine !== "excalidraw") invalid("画板引擎");
-            const document = json(body.document_json, "画板 document_json");
+        createDrawing(userId: number, id: number, input: CreateDrawingInput) {
+            const document = readDrawingDocument(record(input, "画板"));
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id, true);
-                const [previous] = await rows<{ revision: number; removed: number }>(db, "SELECT revision,deleted_at IS NOT NULL AS removed FROM canvas_drawings WHERE canvas_id = ? AND id = ?", [id, drawingId]);
-                if (previous?.removed) throw new HttpError(409, "画板已删除，请重新读取画布");
-                if (Number(previous?.revision ?? 0) !== base) throw new HttpError(409, "画板已更新，请重新读取后再保存");
-                await db.execute(`INSERT INTO canvas_drawings (canvas_id,id,revision,engine,document_json,updated_at) VALUES (?,?,?,?,?,UTC_TIMESTAMP())
-                    ON DUPLICATE KEY UPDATE revision=VALUES(revision),engine=VALUES(engine),document_json=VALUES(document_json),updated_at=VALUES(updated_at)`,
-                [id, drawingId, base + 1, "excalidraw", document]);
+                const drawingId = await insertId(db, `INSERT INTO canvas_drawings (canvas_id,revision,engine,document_json,updated_at)
+                    VALUES (?,1,'excalidraw',?,UTC_TIMESTAMP())`, [id, document]);
                 await writeFileReferences(db, userId, id, [{ kind: "drawing", id: drawingId, documents: [{ json: document }] }]);
-                const [drawing] = await rows<SavedDrawing>(db, `SELECT ${drawingColumns} FROM canvas_drawings WHERE canvas_id = ? AND id = ?`, [id, drawingId]);
-                const { id: _id, ...result } = drawing;
-                return result;
+                return readDrawing(db, id, drawingId);
             });
         },
 
-        removeDrawing(userId: string, id: string, drawingId: string) {
-            identifier(drawingId, "画板 ID");
+        putDrawing(userId: number, id: number, drawingId: number, input: PutDrawingInput) {
+            resourceId(drawingId, "画板 ID");
+            const body = record(input, "画板");
+            const base = integer(body.base_revision, "base_revision");
+            const document = readDrawingDocument(body);
+            return transaction(pool, async db => {
+                await requireCanvas(db, userId, id, true);
+                const [previous] = await rows<{ revision: number; removed: number }>(db, "SELECT revision,deleted_at IS NOT NULL AS removed FROM canvas_drawings WHERE canvas_id = ? AND id = ?", [id, drawingId]);
+                if (!previous) throw new HttpError(404, "画板不存在");
+                if (previous.removed) throw new HttpError(409, "画板已删除，请重新读取画布");
+                if (Number(previous.revision) !== base) throw new HttpError(409, "画板已更新，请重新读取后再保存");
+                await db.execute(`UPDATE canvas_drawings SET revision = revision + 1, document_json = ?, updated_at = UTC_TIMESTAMP()
+                    WHERE canvas_id = ? AND id = ?`, [document, id, drawingId]);
+                await writeFileReferences(db, userId, id, [{ kind: "drawing", id: drawingId, documents: [{ json: document }] }]);
+                return readDrawing(db, id, drawingId);
+            });
+        },
+
+        removeDrawing(userId: number, id: number, drawingId: number) {
+            resourceId(drawingId, "画板 ID");
             return transaction(pool, async db => {
                 await requireCanvas(db, userId, id, true);
                 await db.execute(`UPDATE canvas_drawings SET deleted_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP(), revision = revision + 1

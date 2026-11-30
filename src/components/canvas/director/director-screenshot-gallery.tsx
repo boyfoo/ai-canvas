@@ -15,7 +15,7 @@ function ScreenshotCard({ screenshot, compact }: { screenshot: DirectorScreensho
     const [url, setUrl] = useState(screenshot.url);
     useEffect(() => {
         let active = true;
-        void resolveImageUrl(screenshot.storageKey, screenshot.url, { cacheMiss: true }).then((resolved) => { if (active) setUrl(resolved); }).catch(() => {});
+        void resolveImageUrl(screenshot.storageKey, screenshot.url).then((resolved) => { if (active) setUrl(resolved); }).catch(() => {});
         return () => { active = false; };
     }, [screenshot.storageKey, screenshot.url]);
     return <div className={compact ? "min-w-0 max-w-28 overflow-hidden" : "min-w-0 overflow-hidden rounded-lg border"} style={compact ? undefined : { borderColor: "var(--director-sequencer-border)" }}>

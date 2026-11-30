@@ -1,39 +1,36 @@
 import { Button, InputNumber, Select } from "antd";
 import { X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { resourceStorageKey } from "@/services/api/resources";
+import { useState } from "react";
+import { hasCanvasBackend } from "@/lib/canvas-host-config";
+import { resourceFileUrl, resourceStorageKey } from "@/services/api/resources";
 import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
-import { cacheResourceObjectUrl, peekCachedResourceObjectUrl } from "@/services/resource-blob-cache";
 import { ASSISTANT_ATTACHMENT_PURPOSES, assistantAttachmentPurposes, attachmentRangeError } from "@/services/assistant-attachments";
 import type { AssistantAttachment } from "@/services/api/agent-assistant";
 
 function AttachmentPreview({ attachment }: { attachment: AssistantAttachment }) {
-    const storageKey = resourceStorageKey(attachment.resourceId);
-    const video = useResourceVideoPlayback(storageKey, "", attachment.kind === "video");
-    const identity = `${attachment.kind}:${attachment.resourceId}`;
+    const hasResource = hasCanvasBackend() && Boolean(attachment.resourceId);
+    const isVideo = attachment.kind === "video";
+    const video = useResourceVideoPlayback(resourceStorageKey(attachment.resourceId), "", hasResource && isVideo);
     const [retry, setRetry] = useState(0);
-    const [preview, setPreview] = useState<{ identity: string; url: string; error: boolean } | null>(null);
-    useEffect(() => {
-        let cancelled = false;
-        setPreview(null);
-        if (attachment.kind === "video") return;
-        const load = async () => {
-            return cacheResourceObjectUrl(storageKey);
-        };
-        void load().then(url => {
-            if (!cancelled) setPreview({ identity, url, error: !url });
-        }).catch(() => {
-            if (!cancelled) setPreview({ identity, url: "", error: true });
-        });
-        return () => { cancelled = true; };
-    }, [attachment.kind, identity, retry, storageKey]);
-    const current = preview?.identity === identity ? preview : null;
-    const url = attachment.kind === "video" ? video.url : current?.url || peekCachedResourceObjectUrl(storageKey);
-    if (current?.error || video.error) return <span className="canvas-assistant-meta" role="status">预览暂时无法显示<Button size="small" onClick={() => attachment.kind === "video" ? video.retry() : setRetry(value => value + 1)}>重读预览</Button></span>;
-    if (!url) return <span className="canvas-assistant-meta" role="status">正在读取预览…</span>;
-    const onError = () => setPreview({ identity, url: "", error: true });
-    return attachment.kind === "image" ? <img src={url} alt={attachment.name} loading="lazy" onError={onError} />
-        : attachment.kind === "video" ? <video src={url} aria-label={attachment.name} controls preload="metadata" onError={() => { if (!video.requestCompatible()) video.fail(); }} /> : <audio src={url} aria-label={attachment.name} controls preload="metadata" onError={onError} />;
+    const [preview, setPreview] = useState<{ identity: string; status: "ready" | "error" }>();
+    const identity = `${attachment.kind}:${attachment.resourceId}:${retry}`;
+    const status = preview?.identity === identity ? preview.status : "loading";
+    if (!hasResource) return <span className="canvas-assistant-meta" role="status">预览暂时无法显示</span>;
+    if (isVideo ? video.error : status === "error") return <span className="canvas-assistant-meta" role="status">预览暂时无法显示<Button size="small" onClick={() => isVideo ? video.retry() : setRetry(value => value + 1)}>重读预览</Button></span>;
+
+    const loading = <span className="canvas-assistant-meta" role="status">正在读取预览…</span>;
+    if (isVideo) {
+        return video.url ? <video src={video.url} aria-label={attachment.name} controls preload="metadata" onError={() => { if (!video.requestCompatible()) video.fail(); }} /> : loading;
+    }
+
+    const url = resourceFileUrl(attachment.resourceId);
+    const onReady = () => setPreview({ identity, status: "ready" });
+    const onError = () => setPreview({ identity, status: "error" });
+    return <>
+        {status === "loading" && loading}
+        {attachment.kind === "image" ? <img key={identity} src={url} alt={attachment.name} loading="lazy" onLoad={onReady} onError={onError} />
+            : <audio key={identity} src={url} aria-label={attachment.name} controls preload="metadata" onLoadedMetadata={onReady} onError={onError} />}
+    </>;
 }
 
 export function CanvasAssistantAttachments({ attachments, onChange, onRemove }: {

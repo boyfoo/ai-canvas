@@ -1,9 +1,11 @@
 import { file, serve } from "bun";
 import { resolve, relative } from "node:path";
+import { arkConnectionApi } from "./ark-provider.ts";
+import { createArkTaskService } from "./ark-tasks.ts";
 import { createCanvasRepository } from "./canvas-repository.ts";
 import { createFileRepository } from "./file-repository.ts";
 import { HttpError } from "./http-error.ts";
-import { openDatabase } from "./database.ts";
+import { openDatabase, resourceId } from "./database.ts";
 import { createSessionAuth } from "./session.ts";
 import { createUserSettingsRepository, MAX_SETTINGS_BYTES } from "./user-settings-repository.ts";
 import { findOwner } from "./users.ts";
@@ -16,6 +18,7 @@ if (!await findOwner(pool)) throw new Error("请先运行 bun run user:create �
 const canvases = createCanvasRepository(pool);
 const files = createFileRepository(pool);
 const settings = createUserSettingsRepository(pool, systemSecret);
+const generationTasks = createArkTaskService(pool, settings, files);
 const webRoot = resolve(import.meta.dirname, "../dist");
 
 function json(value: unknown, status = 200) {
@@ -57,8 +60,8 @@ async function body<T>(request: Request, limit?: number): Promise<T> {
 
 function routeId(value: string) {
     const decoded = decodeURIComponent(value);
-    if (!/^[A-Za-z0-9_.:-]{1,191}$/.test(decoded)) throw new HttpError(400, "资源标识无效");
-    return decoded;
+    if (!/^[1-9]\d*$/u.test(decoded)) throw new HttpError(400, "资源标识无效");
+    return resourceId(Number(decoded), "资源标识");
 }
 
 async function api(request: Request, url: URL) {
@@ -74,6 +77,28 @@ async function api(request: Request, url: URL) {
         if (method === "GET") return json(await settings.get(userId, rawId));
         // 配置 JSON 作为请求中的字符串传输，转义后长度最多接近原始 JSON 的两倍。
         if (method === "PUT") return json(await settings.put(userId, rawId, await body(request, MAX_SETTINGS_BYTES * 2 + 128)));
+    }
+    if (resource === "ark" && part === undefined && method === "GET" && (rawId === "catalog" || rawId === "history" || rawId === "check")) {
+        return json(await arkConnectionApi(request, userId, rawId, settings));
+    }
+    if (resource === "generation-tasks") {
+        if (rawId === undefined) {
+            if (method === "GET") return json(await generationTasks.list(userId, url.searchParams));
+            if (method === "POST") return json(await generationTasks.create(userId, await body(request, 2 * 1024 * 1024)), 201);
+        }
+        if (rawId === "by-operation" && part && !rawChild && method === "GET") {
+            return json(await generationTasks.byOperation(userId, decodeURIComponent(part), url.searchParams.get("canvas_id")));
+        }
+        if (rawId && !part) {
+            if (method === "GET") return json(await generationTasks.get(userId, decodeURIComponent(rawId)));
+            if (method === "DELETE") {
+                await generationTasks.remove(userId, decodeURIComponent(rawId));
+                return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+            }
+        }
+        if (rawId && part && !rawChild && method === "POST") {
+            return json(await generationTasks.action(userId, decodeURIComponent(rawId), part, request.body ? await body(request, 16 * 1024) : {}));
+        }
     }
     if (resource === "canvases" && rawId === undefined) {
         if (method === "GET") return json(await canvases.list(userId));
@@ -91,6 +116,7 @@ async function api(request: Request, url: URL) {
         }
         if (part === "undelete" && !rawChild && method === "POST") return json(await canvases.undelete(userId, id));
         if (part === "purge" && !rawChild && method === "DELETE") return json(await canvases.purge(userId, id));
+        if (part === "drawings" && !rawChild && method === "POST") return json(await canvases.createDrawing(userId, id, await body(request)), 201);
         if (part === "drawings" && rawChild && !action) {
             const drawingId = routeId(rawChild);
             if (method === "GET") return json(await canvases.getDrawing(userId, id, drawingId));
@@ -156,4 +182,5 @@ serve({
     },
 });
 
+generationTasks.start();
 console.log(`云端画布服务已启动于端口 ${process.env.CANVAS_SYNC_PORT || 4319}`);

@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { listGenerationTasks, type GenerationTask } from "@/services/api/task-center";
-import { hasCanvasBackend } from "@/lib/canvas-host-config";
 
 export function shouldEnableCanvasActiveTaskQuery(enabled: boolean, projectId: string) {
     return enabled && Boolean(projectId);
@@ -14,7 +13,7 @@ export function useCanvasActiveTasks(projectId: string, enabled: boolean) {
         // Agent 的持久化执行仍复用任务队列生命周期，但不应占据画布右上角的“生成任务”浮层。
         // 保留这页中的全部生成任务，面板支持滚动，数量与实际任务一致。
         queryFn: () => listGenerationTasks(30, { projectId, activeOnly: true }).then((tasks) => tasks.filter((task) => !isRetiredAgentTask(task))),
-        enabled: hasCanvasBackend() && shouldEnableCanvasActiveTaskQuery(enabled, projectId),
+        enabled: shouldEnableCanvasActiveTaskQuery(enabled, projectId),
         refetchInterval: (current) => (current.state.data?.length ? 2_000 : 10_000),
         refetchOnWindowFocus: true,
     });

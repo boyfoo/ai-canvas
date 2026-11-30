@@ -3,11 +3,15 @@ import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { nanoid } from "nanoid";
 
+import arkModelNames from "@/contracts/models/ark/display-names.json";
 import { beefAPIVideoContract, isBeefAPIEndpoint } from "@/lib/beefapi-video-contracts";
 import { beefAPIImageContract } from "@/lib/beefapi-image-contracts";
 import { defaultProtocolForCapability, defaultProtocolForModel, inferProtocolCapabilityFromModel, modelProtocolCapability, normalizeModelProtocol, usesOpenAICompatibleProtocolDefault, type ModelProtocol } from "@/lib/model-protocols";
 import { normalizeVideoBoolean, normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
 import { defaultModelCapabilityConfig, upgradeGPTImageCapability, workflowFieldRole, workflowFieldSafeToOverride, workflowVideoFieldsFromJson, type ModelCapabilityConfig } from "@/lib/model-capabilities";
+import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
+import { ARK_PLAN_BASE_URL, officialArkEndpoint } from "@/lib/ark-endpoint";
+import { seedreamModelDisplayName } from "@/lib/seedream-image";
 import { useUserStore } from "@/stores/use-user-store";
 import type { CapabilitySpec } from "@/services/api/logical-models";
 import { seedancePortraitLabel, seedancePortraitModel, type VideoPriceQuote } from "@/lib/seedance-portrait";
@@ -347,7 +351,7 @@ export const PUBLIC_MODEL_CATALOG_ID = "managed";
 
 export type ModelChannel = {
     id: string;
-    provider_id?: "compatible" | "openai" | "gemini" | "ark" | "ark-video";
+    provider_id?: "compatible" | "openai" | "gemini" | "ark";
     name: string;
     publicAlias?: string;
     sortOrder?: number;
@@ -373,6 +377,7 @@ export type ModelChannel = {
         model: string;
         provider_model_family?: string;
         displayName?: string;
+        display_name_override?: string;
         description?: string;
         icon?: string;
         capability: ModelCapability;
@@ -660,7 +665,14 @@ export function channelHasManagedBeefAPICredential(channel: Pick<ModelChannel, "
     return channel.credentialRef === MANAGED_BEEFAPI_CREDENTIAL_REF || channel.hasApiKey === true;
 }
 
-export function channelHasGenerationCredential(channel: Pick<ModelChannel, "id" | "pinned" | "credentialRef" | "hasApiKey" | "apiKey" | "modelProfiles">, model = "") {
+export function redactSavedArkChannel(channel: ModelChannel): ModelChannel {
+    return channel.provider_id === "ark"
+        ? { ...channel, apiKey: "", secretKey: "", headers: [], hasApiKey: Boolean(channel.hasApiKey || channel.apiKey.trim()), hasSecretKey: false }
+        : channel;
+}
+
+export function channelHasGenerationCredential(channel: Pick<ModelChannel, "id" | "pinned" | "provider_id" | "credentialRef" | "hasApiKey" | "apiKey" | "modelProfiles">, model = "") {
+    if (channel.provider_id === "ark") return channel.hasApiKey === true || Boolean(channel.apiKey?.trim());
     if (model && channel.modelProfiles?.some((item) => item.model === modelOptionName(model) && item.authType === "none")) return true;
     return channelHasManagedBeefAPICredential(channel) || Boolean(channel.apiKey?.trim());
 }
@@ -1002,12 +1014,27 @@ export function modelOptionName(value: string) {
     return decodeChannelModel(value)?.model || value;
 }
 
+const arkDisplayNames = new Map(Object.entries(arkModelNames));
+
+export function channelCatalogModelDisplayName(channel: ModelChannel, model: string, catalogName?: string) {
+    const displayName = seedancePortraitLabel(model) || channelModelProfile(channel, model)?.displayName?.trim() || catalogName?.trim();
+    if (displayName) return displayName;
+    if (channel.provider_id === "ark") {
+        const family = officialArkEndpoint(channel.baseUrl) === ARK_PLAN_BASE_URL ? arkPlanVideoFamily(model) : undefined;
+        const name = arkDisplayNames.get(model) || arkVideoModelConfigFor(model, family)?.name;
+        if (name) return name;
+    }
+    return seedreamModelDisplayName(model);
+}
+
+export function channelModelDisplayName(channel: ModelChannel, model: string, catalogName?: string) {
+    return channelModelProfile(channel, model)?.display_name_override?.trim() || channelCatalogModelDisplayName(channel, model, catalogName);
+}
+
 export function modelDisplayName(config: AiConfig, value: string) {
-    const portrait = seedancePortraitLabel(value);
-    if (portrait) return portrait;
     const model = modelOptionName(value);
     const channel = resolveModelChannel(config, value);
-    const displayName = channelModelProfile(channel, model)?.displayName?.trim();
+    const displayName = channelModelDisplayName(channel, model);
     if (displayName) return displayName;
     return channel.scope === "system" ? "系统模型" : model;
 }

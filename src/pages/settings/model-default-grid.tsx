@@ -9,6 +9,7 @@ import {
     filterModelsByCapability,
     isBuiltinBeefAPIChannel,
     modelDisplayName,
+    modelOptionName,
     resolveModelChannel,
     type AiConfig,
     type ModelCapability,
@@ -67,7 +68,8 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
                     const label = modelDisplayName(config, model);
                     const modelChannel = resolveModelChannel(config, model);
                     const channel = isBuiltinBeefAPIChannel(modelChannel) ? "BeefTV" : modelChannel.name || "未命名连接";
-                    return { value: model, label, searchLabel: `${label} ${channel}`, channel };
+                    const searchLabel = modelChannel.scope === "system" ? `${label} ${channel}` : `${label} ${channel} ${modelOptionName(model)}`;
+                    return { value: model, label, searchLabel, channel };
                 });
                 if (isAssistant) options.unshift({ value: "", label: "跟随默认文本模型", searchLabel: "跟随默认文本模型", channel: "" });
                 if (isMediaReview) options.unshift({ value: "", label: "不使用独立多模态模型", searchLabel: "不使用独立多模态模型", channel: "" });

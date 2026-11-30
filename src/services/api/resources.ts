@@ -1,4 +1,5 @@
 import { http, apiBaseURL, ApiError, type HttpRequestConfig } from "@/services/api/request";
+import { hasCanvasBackend } from "@/lib/canvas-host-config";
 
 export type RemoteResource = {
     id: string;
@@ -188,6 +189,7 @@ export function resolveResourceUrl(storageKey?: string, fallback = "") {
     const id = resourceIdFromStorageKey(storageKey);
     // 资源引用本身已经包含稳定 ID；恢复/展示阶段不需要再查一遍元数据。
     // 需要 publicUrl、mime 或尺寸时必须显式调用 getResource，避免隐式 N+1。
+    if (!hasCanvasBackend()) return isResourceUrl(fallback) ? "" : fallback;
     return id ? resourceFileUrl(id) : fallback;
 }
 
@@ -198,11 +200,7 @@ export function playbackVariantUrl(id: string) {
     return `${base}/resources/${encodeURIComponent(id)}/file?variant=playback`;
 }
 
-/**
- * Load a browser-compatible video through the authenticated API client. Native
- * media elements cannot attach the desktop launch token, and large videos must
- * not inherit the API client's short JSON-request timeout.
- */
+/** On-demand compatible video bytes use the host session and a media-sized timeout. */
 export type ResourcePlayback = { blob: Blob; compatible: boolean };
 
 export async function getResourcePlayback(storageKey: string, config?: HttpRequestConfig): Promise<ResourcePlayback | null> {
@@ -231,11 +229,8 @@ export async function getResourcePlaybackBlob(storageKey: string, config?: HttpR
 export async function getResourceBlob(storageKey: string, config?: HttpRequestConfig) {
     const id = resourceIdFromStorageKey(storageKey);
     if (!id) return null;
-    // Do not use a bare fetch here. Desktop mode protects resource routes with
-    // X-Desktop-Token, which is attached by the shared axios client. A native
-    // <video> element cannot add that header itself, so materialized media must
-    // first be downloaded through this authenticated path and exposed as a
-    // local object URL by resource-blob-cache.
+    // Export and media tools need the bytes themselves. Use the host session
+    // and proxy response so downstream code can read the Blob.
     try {
         const response = await http.raw<Blob>({
             ...config,

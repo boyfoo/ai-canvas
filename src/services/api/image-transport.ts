@@ -1,7 +1,7 @@
 import { buildApiUrl, isSystemProxyBaseUrl, resolveBackendApiUrl, type AiConfig } from "@/stores/use-config-store";
 import { createClientId } from "@/lib/client-id";
 import { createChannelTransport } from "@/services/api/channel-transport";
-import type { GeminiPayload, ImageApiResponse, RequestOptions } from "@/services/api/image-contracts";
+import type { GeminiPayload, RequestOptions } from "@/services/api/image-contracts";
 
 export function aiApiUrl(config: Pick<AiConfig, "baseUrl">, path: string) {
     return buildApiUrl(config.baseUrl, path);
@@ -13,10 +13,6 @@ export function aiHeaders(config: Pick<AiConfig, "apiKey" | "baseUrl">, contentT
         ...(contentType ? { "Content-Type": contentType } : {}),
         ...(isSystemProxyBaseUrl(config.baseUrl) ? { "X-Canvas-Scene": "image", "X-Idempotency-Key": createClientId() } : {}),
     };
-}
-
-export async function postVolcengineArkImage(config: Parameters<typeof createChannelTransport>[0], payload: Record<string, unknown>, options?: RequestOptions) {
-    return createChannelTransport(config, "image").postJson<ImageApiResponse>(aiApiUrl(config, "/images/generations"), payload, options);
 }
 
 export function geminiBaseUrl(config: Pick<AiConfig, "baseUrl">) {

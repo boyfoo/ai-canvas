@@ -3,8 +3,6 @@ import { Pause, Play } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { resolveMediaUrl } from "@/services/file-storage";
-import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
 import { formatTimelineTime } from "@/lib/timeline/timeline-view";
 import { rasterizeTimelineSubtitle } from "@/lib/timeline/timeline-subtitle-image";
 import { useTimelinePreviewPlayback } from "@/hooks/use-timeline-preview-playback";
@@ -72,21 +70,12 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
     }, [subtitleText, subtitleKey, outputWidth, outputHeight]);
     const currentSubtitleImage = subtitleText && subtitleImage?.key === subtitleKey ? subtitleImage : null;
 
-    // 解析当前片段视频地址（与字幕弹窗同一套缓存/回退策略）。
     useEffect(() => {
         if (!storageKey && !fallback) return;
         let cancelled = false;
-        // 直连媒体片段（directMedia，不落画布）与画布节点走同一套缓存/回退解析策略
-        const applyUrl = (url: string) => {
+        void resolveMediaUrl(storageKey, fallback).then((url) => {
             if (!cancelled) setResolvedVideo({ key: videoSourceKey, url });
-        };
-        void (async () => {
-            if (resourceIdFromStorageKey(storageKey)) {
-                const cached = await cacheResourceObjectUrl(storageKey).catch(() => undefined);
-                if (cached) return cached;
-            }
-            return resolveMediaUrl(storageKey, fallback);
-        })().then(applyUrl).catch(() => {
+        }).catch(() => {
             if (!cancelled) {
                 setPlaybackError("视频预览未能载入，请重新打开剪辑后重试。");
                 onRequestPause();

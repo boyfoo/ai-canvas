@@ -46,7 +46,7 @@ export function createSessionAuth(pool: Pool, systemSecret: string) {
                     algorithms: [ALGORITHM],
                     issuer: ISSUER,
                     audience: AUDIENCE,
-                    subject: owner.id,
+                    subject: String(owner.id),
                     typ: "JWT",
                     requiredClaims: ["iat", "exp"],
                 });
@@ -78,7 +78,7 @@ export function createSessionAuth(pool: Pool, systemSecret: string) {
                 .setProtectedHeader({ alg: ALGORITHM, typ: "JWT" })
                 .setIssuer(ISSUER)
                 .setAudience(AUDIENCE)
-                .setSubject(owner.id)
+                .setSubject(String(owner.id))
                 .setIssuedAt()
                 .setExpirationTime("7d")
                 .sign(signingKey(owner));

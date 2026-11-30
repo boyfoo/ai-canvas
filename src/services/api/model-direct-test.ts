@@ -1,5 +1,6 @@
-import { modelCatalogRequestURL, modelProviderDefinition } from "@/lib/model-service-presets";
+import { modelCatalogRequestURL, servicePresetFor } from "@/lib/model-service-presets";
 import { channelRequest } from "@/services/api/channel-request";
+import { cloudRequest } from "@/services/canvas-cloud-client";
 import { buildApiUrl, type ModelChannel } from "@/stores/use-config-store";
 
 export type DirectTestRequest = { url: string; method: "GET" | "POST"; body: string };
@@ -15,9 +16,8 @@ export type DirectTestResult = {
 };
 
 export function defaultModelDirectTestRequest(channel: ModelChannel): DirectTestRequest {
-    const provider = modelProviderDefinition(channel);
     return {
-        url: provider.diagnosticPath ? buildApiUrl(channel.baseUrl, provider.diagnosticPath) : modelCatalogRequestURL(channel),
+        url: servicePresetFor(channel) === "ark" ? buildApiUrl(channel.baseUrl, "/contents/generations/tasks?page_num=1&page_size=1") : modelCatalogRequestURL(channel),
         method: "GET",
         body: "{}",
     };
@@ -25,6 +25,12 @@ export function defaultModelDirectTestRequest(channel: ModelChannel): DirectTest
 
 /** 仅验证本次地址、方法与响应可读性，不创建工作区任务，也不把 HTTP 成功当作生成成功。 */
 export async function testModelDirectConnection(channel: ModelChannel, input: DirectTestRequest, options: { signal?: AbortSignal; timeout_ms?: number; fetch_impl?: typeof fetch } = {}): Promise<DirectTestResult> {
+    if (servicePresetFor(channel) === "ark") {
+        const started = performance.now();
+        const query = new URLSearchParams({ channel_id: channel.id });
+        const response = await cloudRequest<Pick<DirectTestResult, "http_status" | "content_type" | "body_excerpt" | "truncated">>(`/ark/check?${query}`, { signal: options.signal });
+        return { ...response, outcome: "response", request_url: defaultModelDirectTestRequest(channel).url, method: "GET", duration_ms: Math.max(0, Math.round(performance.now() - started)) };
+    }
     let target: URL;
     let base: URL;
     try { target = new URL(input.url.trim()); base = new URL(channel.baseUrl.trim()); }

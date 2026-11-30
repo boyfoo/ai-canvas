@@ -18,7 +18,7 @@ export function CanvasDirectorNodePanel({ node, scene, readNodeContent, readNode
     useEffect(() => {
         if (!coverStorageKey) return;
         let live = true;
-        void resolveImageUrl(coverStorageKey, node.metadata?.directorCoverUrl || "", { cacheMiss: true })
+        void resolveImageUrl(coverStorageKey, node.metadata?.directorCoverUrl || "")
             .then((url) => { if (live && url) setResolvedCover({ key: coverStorageKey, url }); })
             .catch(() => { /* 旧预览或空态仍可使用。 */ });
         return () => { live = false; };

@@ -2,8 +2,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { applyMaterializedGenerationTaskResultToNodes, buildGenerationTaskNodeResult } from "@/lib/canvas/canvas-generation-task-sync";
 import { mergeCanvasRefreshPatch } from "@/lib/canvas/canvas-patch-merge";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { isBrowserGenerationTask } from "@/services/browser-generation-tasks";
-import { bindBrowserGenerationResult } from "@/services/browser-generation-result";
+import { isArkGenerationTask } from "@/services/api/ark-tasks";
 import { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "./canvas-generation-errors";
 export { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError, CanvasGenerationTargetSaveError } from "./canvas-generation-errors";
 
@@ -164,7 +163,6 @@ export async function bindBackendCanvasGenerationResult(input: {
     onPhaseChange?: (phase: "fetching" | "saving") => void;
 }) {
     if (input.task.status !== "succeeded") throw new Error("只有成功的任务才能绑定到画布");
-    if (isBrowserGenerationTask(input.task.id)) return bindBrowserGenerationResult(input);
     const scope = getActiveUserScope();
     const outputIndex = input.outputIndex ?? 0;
     const provider = isMediaGenerationTask(input.task) ? storageProviderForUpload() : null;
@@ -176,7 +174,7 @@ export async function bindBackendCanvasGenerationResult(input: {
     };
 
     let task = input.task;
-    if (provider && task.outputs?.length) {
+    if (provider && task.outputs?.length && !isArkGenerationTask(task.id)) {
         if (!generationTaskOutput(task, outputIndex)) throw new CanvasGenerationOutputMissingError(outputIndex);
         if (!generationTaskOutputMaterialized(task, outputIndex)) {
             input.onPhaseChange?.("fetching");

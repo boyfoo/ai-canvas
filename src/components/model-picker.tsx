@@ -214,7 +214,7 @@ export function ModelPicker({
                                         aria-selected={selected}
                                         aria-disabled={Boolean(disabledReason)}
                                         disabled={Boolean(disabledReason)}
-                                        title={disabledReason || pickerModelOptionLabel(config, displayModel, showConfiguredModelName)}
+                                        title={disabledReason || pickerModelTitle(config, displayModel, showConfiguredModelName)}
                                         className={cn("canvas-model-picker-option disabled:cursor-not-allowed disabled:opacity-45", previewedModel === displayModel && "is-previewed")}
                                         style={{ background: selected ? theme.toolbar.activeBg : "transparent", color: theme.node.text }}
                                         onMouseEnter={() => setPreviewedModel(displayModel)}
@@ -268,7 +268,7 @@ export function ModelPicker({
                     aria-haspopup="listbox"
                     aria-expanded={open}
                     aria-label={triggerLabel}
-                    title={current ? pickerModelOptionLabel(config, current, showConfiguredModelName) : placeholder}
+                    title={current ? pickerModelTitle(config, current, showConfiguredModelName) : placeholder}
                     onKeyDown={handleTriggerKeyDown}
                 >
                     {fitContent ? <span className="size-3 shrink-0" aria-hidden="true" /> : null}
@@ -323,6 +323,13 @@ function pickerModelOptionLabel(config: AiConfig, model: string, showConfiguredM
     const displayName = showConfiguredModelName ? configuredModelDisplayName(config, model) : modelDisplayName(config, model);
     const channel = resolveModelChannel(config, model);
     return channel.scope === "system" ? displayName : `${displayName}（${channel.name}）`;
+}
+
+function pickerModelTitle(config: AiConfig, model: string, showConfiguredModelName: boolean) {
+    const label = pickerModelOptionLabel(config, model, showConfiguredModelName);
+    const id = modelOptionName(model);
+    return resolveModelChannel(config, model).scope === "system" || pickerModelDisplayName(config, model, showConfiguredModelName) === id
+        ? label : `${label} · ${id}`;
 }
 
 
