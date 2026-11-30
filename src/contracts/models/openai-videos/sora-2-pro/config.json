@@ -1,5 +1,6 @@
 {
   "model": "sora-2-pro",
+  "name": "Sora 2 Pro",
   "prompt_max_chars": 32000,
   "operations": [
     {

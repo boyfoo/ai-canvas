@@ -1,7 +1,7 @@
 import { parameterValidationError, projectGenerationParameters } from "@/lib/generation-parameter-validation";
 import { defaultModelCapabilityConfig, modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { audioSpeechProfile } from "@/lib/audio-generation";
-import { modelProviderDefinition, providerPresetModelProfile } from "@/lib/model-service-presets";
+import { modelProviderDefinition } from "@/lib/model-service-presets";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
 import type { GenerationParameterField, GenerationParameterInput, ProviderParameterContext } from "@/lib/generation-parameter-types";
 import { modelOptionName, resolveModelChannel, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
@@ -222,8 +222,6 @@ export function videoGenerationSettings(config: AiConfig, input: GenerationParam
 }
 
 export function modelParameterError(channel: ModelChannel, profile: ModelProfile): string {
-    const preset = providerPresetModelProfile(channel, profile.model);
-    if (preset && profile.provider_model_family !== preset.provider_model_family) return "预置型号与模型系列不一致";
     const provider = modelProviderDefinition(channel).id;
     const contract = providerGenerationDefinition(provider, profile);
     if (provider === "ark" && profile.capability === "video" && !contract) return "请选择对应的 Seedance 模型系列";

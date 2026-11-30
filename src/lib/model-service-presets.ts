@@ -1,11 +1,9 @@
 import type { ModelChannel, ModelCapability } from "@/stores/use-config-store";
 import { buildApiUrl } from "@/stores/use-config-store";
-import { defaultModelCapabilityConfig } from "@/lib/model-capabilities";
-import { inferProtocolCapabilityFromModel, type ModelProtocol, type ModelProtocolDefinition } from "@/lib/model-protocols";
-import { catalogEndpointCapability, type ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
+import type { ModelProtocolDefinition } from "@/lib/model-protocols";
+import type { ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
 import { serviceCredentialGuide } from "@/lib/service-credentials";
-import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
-import { arkVideoModelProfile } from "@/lib/ark-video-models";
+import { developerManagedConnection, developerModelCatalog, developerModelProfile } from "@/lib/developer-model-config";
 import { ARK_BASE_URL, ARK_PLAN_BASE_URL, isArkServiceUrl, officialArkEndpoint } from "@/lib/ark-endpoint";
 
 export type ProviderDefinition = {
@@ -48,55 +46,14 @@ export function modelProviderDefinition(channel: ModelChannel): ProviderDefiniti
     return MODEL_SERVICE_PRESETS.find(item => item.id === servicePresetFor(channel))!;
 }
 
-export function arkChannelProtocol(channel: Pick<ModelChannel, "baseUrl">, capability: ModelCapability): ModelProtocol | undefined {
-    const plan = channel.baseUrl.trim().replace(/\/+$/, "") === ARK_PLAN_BASE_URL;
-    if (capability === "video") return plan ? "volcengine-ark-agent-plan-video" : "volcengine-ark-video";
-    if (capability === "image") return plan ? "volcengine-ark-agent-plan-image" : "volcengine-ark-image";
-    if (capability === "text" && !plan) return "chat-completion";
+export function configuredServiceModelCatalog(channel: ModelChannel): ChannelModelCatalogItem[] {
+    if (developerManagedConnection(channel)) {
+        return (channel.modelProfiles || []).map((profile) => ({ id: profile.model, displayName: profile.displayName, modelType: profile.capability }));
+    }
+    return developerModelCatalog(channel).map((config) => ({ id: config.model, displayName: config.name, modelType: config.capability }));
 }
 
-export function providerPresetModelProfile(channel: ModelChannel, model: string) {
-    if (servicePresetFor(channel) !== "ark") return undefined;
-    const protocol = arkChannelProtocol(channel, "video");
-    const family = protocol === "volcengine-ark-agent-plan-video" ? arkPlanVideoFamily(model) : undefined;
-    if (!arkVideoModelConfigFor(model, family)) return undefined;
-    return arkVideoModelProfile(model, family, protocol);
-}
-
-// Endpoint metadata is a hint, only resolve to protocols the host actually offers.
-export function serviceModelProfile(channel: ModelChannel, item: ChannelModelCatalogItem, protocols: ModelProtocolDefinition[], explicitCapability?: ModelCapability): NonNullable<ModelChannel["modelProfiles"]>[number] {
-    const existing = channel.modelProfiles?.find((profile) => profile.model === item.id);
-    const provider = servicePresetFor(channel);
-    if (provider === "ark") {
-        const preset = providerPresetModelProfile(channel, item.id);
-        const capability = preset?.capability || explicitCapability || existing?.capability || item.modelType || catalogEndpointCapability(item) || inferProtocolCapabilityFromModel(item.id);
-        const protocol = arkChannelProtocol(channel, capability);
-        const family = existing?.provider_model_family;
-        const displayName = existing?.displayName || item.displayName || preset?.displayName;
-        if (preset) return { ...existing, ...preset, displayName };
-        if (capability === "video" && arkVideoModelConfigFor(item.id, family)) {
-            return { ...existing, ...arkVideoModelProfile(item.id, family, protocol), displayName };
-        }
-        return { ...existing, model: item.id, displayName, capability, protocol, authType: undefined, capabilityConfig: protocol ? defaultModelCapabilityConfig(protocol, item.id) : undefined };
-    }
-    if (existing?.protocol && !explicitCapability) {
-        const definition = protocols.find((protocol) => protocol.value === existing.protocol && protocol.enabled !== false);
-        return { ...existing, displayName: existing.displayName?.trim() || item.displayName, authType: definition ? definition.authType : existing.authType };
-    }
-    const fullvideoFull = ["sd-native-full-2.0", "sd-native-full-2.5", "原生不卡人脸-全参2.0", "原生不卡人脸-全参2.5"].includes(item.id);
-    const capability = explicitCapability || existing?.capability || item.modelType || catalogEndpointCapability(item) || (fullvideoFull ? "video" : inferProtocolCapabilityFromModel(item.id));
-    const preset = channel.apiFormat === "gemini" ? "gemini" : servicePresetFor(channel);
-    const endpoints: Record<string, string> = { "responses": "openai-response", "openai-responses": "openai-response", "chat.completions": "chat-completion", "chat-completions": "chat-completion", "images.generations": "openai-image", "image-generation": "openai-image", "audio.speech": "openai-audio", "openai-video": "newapi", "openai-videos": "newapi", "video-generations-json": "video-generations-json", "volcengine-ark-video": "volcengine-ark-video" };
-    const endpoint = item.supportedEndpointTypes?.map((value) => endpoints[value.trim().toLowerCase()]).find((id) => protocols.some((p) => p.value === id && p.capability === capability && p.enabled !== false));
-    const inherited = protocols.find((p) => p.value === channel.interfaceType && p.capability === capability && p.enabled !== false)?.value;
-    let proposed = inherited || endpoint || MODEL_SERVICE_PRESETS.find(item => item.id === preset)?.protocols[capability];
-    // Model names identify a family, not a provider's wire protocol. Ask the
-    // user to select its contract unless the catalog explicitly declares it.
-    if (fullvideoFull && capability === "video" && !inherited) proposed = item.supportedEndpointTypes?.includes("full-video") ? "full-video" : undefined;
-    const definition = protocols.find((p) => p.value === proposed && p.capability === capability && p.enabled !== false);
-    const protocol = definition?.value;
-    return { ...existing, model: item.id, displayName: existing?.displayName || item.displayName, capability, protocol, authType: definition ? definition.authType : existing?.authType, capabilityConfig: existing?.capability === capability && existing.capabilityConfig ? existing.capabilityConfig : (capability === "image" || capability === "video") && protocol ? defaultModelCapabilityConfig(protocol, item.id) : undefined };
-}
+export const configuredServiceModelProfile = developerModelProfile;
 
 export function channelAllowsEmptyAPIKey(channel: Pick<ModelChannel, "models" | "modelProfiles" | "interfaceType">, protocols?: ModelProtocolDefinition[]) {
     const models = (channel.models || []).map((model) => model.trim()).filter(Boolean);

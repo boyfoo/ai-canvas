@@ -1,0 +1,6 @@
+{
+    "model": "deepseek-v4-1-flash-261017",
+    "name": "DeepSeek V4.1 Flash",
+    "capability": "text",
+    "protocol": "chat-completion"
+}

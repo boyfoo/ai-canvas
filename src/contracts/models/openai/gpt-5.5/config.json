@@ -1,0 +1,7 @@
+{
+    "model": "gpt-5.5",
+    "name": "GPT-5.5",
+    "capability": "text",
+    "protocol": "openai-response",
+    "compatible_protocol": "chat-completion"
+}

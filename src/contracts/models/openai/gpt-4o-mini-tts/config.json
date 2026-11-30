@@ -1,0 +1,7 @@
+{
+    "model": "gpt-4o-mini-tts",
+    "name": "GPT-4o mini TTS",
+    "capability": "audio",
+    "protocol": "openai-audio",
+    "compatible_protocol": "openai-audio"
+}

@@ -1,5 +1,6 @@
 {
   "model": "gpt-image-2.5-sunburst",
+  "name": "GPT Image 2.5 Sunburst",
   "quality": {
     "supported": true,
     "values": [

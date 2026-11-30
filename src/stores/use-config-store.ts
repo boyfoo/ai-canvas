@@ -3,15 +3,12 @@ import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { nanoid } from "nanoid";
 
-import arkModelNames from "@/contracts/models/ark/display-names.json";
 import { beefAPIVideoContract, isBeefAPIEndpoint } from "@/lib/beefapi-video-contracts";
 import { beefAPIImageContract } from "@/lib/beefapi-image-contracts";
 import { defaultProtocolForCapability, defaultProtocolForModel, inferProtocolCapabilityFromModel, modelProtocolCapability, normalizeModelProtocol, usesOpenAICompatibleProtocolDefault, type ModelProtocol } from "@/lib/model-protocols";
 import { normalizeVideoBoolean, normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
 import { defaultModelCapabilityConfig, upgradeGPTImageCapability, workflowFieldRole, workflowFieldSafeToOverride, workflowVideoFieldsFromJson, type ModelCapabilityConfig } from "@/lib/model-capabilities";
-import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
-import { ARK_PLAN_BASE_URL, officialArkEndpoint } from "@/lib/ark-endpoint";
-import { seedreamModelDisplayName } from "@/lib/seedream-image";
+import { developerManagedConnection, developerModelConfig, developerModelProfile } from "@/lib/developer-model-config";
 import { useUserStore } from "@/stores/use-user-store";
 import type { CapabilitySpec } from "@/services/api/logical-models";
 import { seedancePortraitLabel, seedancePortraitModel, type VideoPriceQuote } from "@/lib/seedance-portrait";
@@ -377,7 +374,6 @@ export type ModelChannel = {
         model: string;
         provider_model_family?: string;
         displayName?: string;
-        display_name_override?: string;
         description?: string;
         icon?: string;
         capability: ModelCapability;
@@ -755,7 +751,11 @@ export function normalizeConfigSnapshot(snapshot: ConfigStoreSnapshot | undefine
     };
     const hasPersistedChannels = Array.isArray(persistedConfig.channels);
     if (!hasPersistedChannels) config.channels = [];
-    const channels = normalizeChannels(config, !hasPersistedChannels).map(enrichBeefApiMediaChannel).map(reconcileChannelModelProfiles);
+    const channels = normalizeChannels(config, !hasPersistedChannels).map(enrichBeefApiMediaChannel).map((channel) => {
+        if (developerManagedConnection(channel)) return reconcileChannelModelProfiles(channel);
+        const profiles = channel.models.map((model) => developerModelProfile(channel, model)).filter((profile) => profile !== undefined);
+        return { ...channel, modelProfiles: profiles };
+    });
     const models = modelOptionsFromChannels(channels);
     const imageModels = filterModelsByCapability(models, "image", channels);
     const videoModels = filterModelsByCapability(models, "video", channels);
@@ -953,6 +953,9 @@ function normalizeSelectedModel(value: string, channels: ModelChannel[], options
     // Keep an explicit paid-tier choice visible when the catalog removes it.
     // An ordinary/default choice must never select the paid tier implicitly.
     if (seedancePortraitModel(value)) return value;
+    const decoded = decodeChannelModel(value);
+    const channel = decoded ? channels.find((item) => item.id === decoded.channelId) : channels.find((item) => item.models.includes(value));
+    if (channel && channel.models.includes(decoded?.model ?? value) && !isDeveloperModelAvailable(channel, decoded?.model ?? value)) return value;
     return options.find((option) => !seedancePortraitModel(option)) || "";
 }
 
@@ -1014,21 +1017,10 @@ export function modelOptionName(value: string) {
     return decodeChannelModel(value)?.model || value;
 }
 
-const arkDisplayNames = new Map(Object.entries(arkModelNames));
-
-export function channelCatalogModelDisplayName(channel: ModelChannel, model: string, catalogName?: string) {
-    const displayName = seedancePortraitLabel(model) || channelModelProfile(channel, model)?.displayName?.trim() || catalogName?.trim();
-    if (displayName) return displayName;
-    if (channel.provider_id === "ark") {
-        const family = officialArkEndpoint(channel.baseUrl) === ARK_PLAN_BASE_URL ? arkPlanVideoFamily(model) : undefined;
-        const name = arkDisplayNames.get(model) || arkVideoModelConfigFor(model, family)?.name;
-        if (name) return name;
-    }
-    return seedreamModelDisplayName(model);
-}
-
-export function channelModelDisplayName(channel: ModelChannel, model: string, catalogName?: string) {
-    return channelModelProfile(channel, model)?.display_name_override?.trim() || channelCatalogModelDisplayName(channel, model, catalogName);
+export function channelModelDisplayName(channel: ModelChannel, model: string) {
+    return developerManagedConnection(channel)
+        ? seedancePortraitLabel(model) || channelModelProfile(channel, model)?.displayName?.trim()
+        : developerModelConfig(channel, model)?.name;
 }
 
 export function modelDisplayName(config: AiConfig, value: string) {
@@ -1063,6 +1055,7 @@ export function modelOptionsFromChannels(channels: ModelChannel[]) {
                 .filter((model) => !model.replace(/^\/+/, "").startsWith("topaz/upscale/"))
                 .filter((model) => !["topaz-standard-v2", "topaz-wonder-3.5", "topaz-proteus", "topaz-starlight-fast-2"].includes(model))
                 .filter((model) => channel.scope !== "system" || hasSystemModelProfile(channel, model))
+                .filter((model) => isDeveloperModelAvailable(channel, model))
                 .map((model) => encodeChannelModel(channel.id, model)),
         ),
     );
@@ -1073,6 +1066,10 @@ export function hasSystemModelProfile(channel: ModelChannel, model: string) {
     return channel.modelProfiles?.some((item) => item.model === model) === true;
 }
 
+function isDeveloperModelAvailable(channel: ModelChannel, model: string) {
+    return developerManagedConnection(channel) || Boolean(developerModelConfig(channel, model));
+}
+
 export function normalizeModelOptionValue(value: unknown, channels: ModelChannel[]) {
     const model = typeof value === "string" ? value.trim() : "";
     if (!normalizeRawModelName(model)) return "";
@@ -1080,11 +1077,11 @@ export function normalizeModelOptionValue(value: unknown, channels: ModelChannel
     if (decoded) {
         const channel = channels.find((item) => item.id === decoded.channelId);
         const resolved = channel?.modelAliases?.[decoded.model] || decoded.model;
-        return channel && seedancePortraitModel(decoded.model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
+        return channel && seedancePortraitModel(decoded.model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) && isDeveloperModelAvailable(channel, resolved) ? encodeChannelModel(channel.id, resolved) : "";
     }
     const channel = channels.find((item) => item.models.includes(model) || Boolean(item.modelAliases?.[model])) || channels[0];
     const resolved = channel?.modelAliases?.[model] || model;
-    return channel && seedancePortraitModel(model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
+    return channel && seedancePortraitModel(model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) && isDeveloperModelAvailable(channel, resolved) ? encodeChannelModel(channel.id, resolved) : "";
 }
 
 export function resolveModelChannel(config: AiConfig, value: string) {

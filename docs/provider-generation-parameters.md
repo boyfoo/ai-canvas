@@ -6,11 +6,13 @@
 
 ## 每模型配置
 
-仓库内维护的模型配置放在 `src/contracts/models/<接入组>/<型号目录>/config.json`。`model` 是实际调用 ID，同一接入组内唯一。方舟 Seedance 和 Seedream 使用显式导入的型号列表供 Vite 和 Bun 共用。服务端版本化目录和用户手填的第三方能力按对应接入协议读取。
+仓库内维护的型号配置放在 `src/contracts/models/<接入组>/<型号目录>/config.json`。`model` 是实际调用 ID，同一接入组内唯一。方舟使用同一份型号定义供 Vite 和 Bun 共用。用户保存连接凭证和启用列表，在画布里选择本次生成参数。连接页只读展示型号定义，已有未登记的型号可停用。
+
+第三方兼容型号可在 `compatible` 组配置，填写 `model`、`name`、`capability`、`protocol` 和 `api_format`。`api_format` 对应用户连接的服务接入格式。同一种接入格式下，开发者明确配置的型号优先于通用目录条目。托管 BeefAPI 型号继续使用平台维护的版本化目录。
 
 仓库声明的每个视频型号都在 `operations` 中按画布展示顺序配置模式，每项均需填写稳定的模式 ID `value`、名称 `label` 和说明 `help`。各画布视频设置面板在顶部显示可选的 `video.settingsHelp`，空缺时省略。Seedance 2.5 的原说明由该字段提供。
 
-统一的火山方舟提供者使用 `ark` 组保存 Seedance 型号配置。常规方舟和 Agent Plan 保留各自的视频协议，共用对应的型号能力。新增型号时，复制一份现有配置，填写 `model`、显示名 `name`、唯一的 `family` 和目录顺序 `order`，再按上游能力填写 `video`、`operations` 和 `parameters`。`video` 声明通用选项、默认值和素材限制，分辨率填上游接受的值，例如 `4k`。`video.defaultOperation` 填写新节点默认模式的 `value`。自定义 Endpoint ID 通过选定的 `family` 使用同一型号配置。
+统一的火山方舟在 `ark` 组维护 Seedance 和文本型号，Seedream 图片能力放在 `seedream` 组。常规方舟和 Agent Plan 的可调用型号及协议由 `ark-model-config.ts` 登记。新增 Seedance 时填写 `model`、`name`、唯一的 `family` 和 `order`，再按上游能力填写 `video`、`operations` 和 `parameters`。`video` 声明通用选项、默认值和素材限制。`video.defaultOperation` 填写新节点默认模式的 `value`。
 
 方舟的 `parameters` 负责该型号的专属参数。`key` 是发给 API 的 `snake_case` 字段名，`type` 支持 `boolean`、`number`、`text` 和 `select`。数值字段可以填写 `min`、`max`、`step`，枚举字段的 `options` 声明发给 API 的 `value` 和画布上的 `label`。字段可用 `operations` 列出适用模式的 `value`，`recommended` 给出界面推荐值。以下是 Seedance 2.5 现有字段之一。
 
@@ -96,12 +98,11 @@ BeefAPI 合同、Seedream 系列及 GPT Image、Agnes、H3 等静态型号配置
 - 2.5 首帧／首尾帧随首图比例；编辑随原视频比例和时长；延长随原视频比例。生成方式只在当前节点选择，`omni_reference_task_type` 由模式内部映射，模式菜单是任务类型的操作入口。删除前端自动模式及按素材推断模式的逻辑；所有系列固定默认参考生成，2.5 菜单首项为「自动判断」，其余系列首项为参考生成，添加素材不会改变所选模式。纯文字与 2.5 纯音频输入均合并进参考生成，不再单列文生视频或音频生视频。1.0 的参考生成仅接收文字，图片继续使用首帧／首尾帧模式。
 - 编辑的参考视频需为 4–30 秒。URL／素材 ID 的真实信息无法在浏览器读取时，仍由服务商检查；不伪造媒体信息。
 - `callback_url` 是方舟向外部服务发送 POST 通知的地址，不是当前页面地址。本项目继续轮询任务，不需要增加中转后端。
-- 预置型号按实际调用 ID 匹配配置，连接里保存的系列只用于仓库未收录的自定义 Model ID 或 Endpoint ID。
-- 模型优先显示连接里自定义的名称，其次使用目录名称和仓库预置名称。未独立维护能力配置的方舟模型可以在 [`ark/display-names.json`](../src/contracts/models/ark/display-names.json) 按调用 ID 登记名称。
+- 用户启用的型号按当前接入地址和实际调用 ID 匹配配置。方舟任务入队和提交时都校验已启用的型号和生成类型。
 
 ## 生成模式契约
 
-普通视频节点与生成配置节点从型号读取模式名称和说明。方舟之外的型号只展示同时出现在型号配置和当前能力或服务目录中的模式。已有手选入口继续允许选择，按素材判断的入口展示当前模式及可用模式的说明。仓库未声明的远程型号沿用现有目录能力、协议和素材推断，画布仅在有型号文案时显示相应说明。素材校验与请求行为由各自的适配器负责。
+普通视频节点与生成配置节点从型号读取模式名称和说明。方舟之外的型号展示同时出现在型号配置和当前能力中的模式。已有手选入口继续允许选择，按素材判断的入口展示当前模式及可用模式的说明。素材校验与请求行为由各自的适配器负责。
 
 `ProviderGenerationParameters.operations(context)` 为已注册的生成适配器声明该模型支持的模式，`defaultOperation(context)` 声明该型号固定的初始模式。`generation-operations.ts` 为画布、兼容性检查和最终提交共用模式声明。显式模式缺少素材时返回原因并保留所选模式。已移除的模式需要重新选择有效模式。
 

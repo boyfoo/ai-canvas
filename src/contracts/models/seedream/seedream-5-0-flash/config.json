@@ -21,6 +21,7 @@
     "max_image_bytes": 31457280
   },
   "transparent_background": true,
+  "transparent_background_requires_reference": true,
   "max_outputs": 15,
   "parameters": {
     "supports_layers": true,

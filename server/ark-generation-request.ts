@@ -108,7 +108,7 @@ function videoRequest(input: ArkTaskInput, profile: ProviderParameterContext["pr
     const definition = arkVideoModelDefinition(input.model, profile.provider_model_family);
     const capabilities = arkVideoCapability(input.model, definition.family);
     const settings = record(input.parameters);
-    const options = { ...record(profile.defaultOptions), ...record(settings.options) };
+    const options = record(settings.options);
     const images = readMedia(input.reference_images, true, capabilities.references.maxImages);
     const videos = readMedia(input.reference_videos, true, capabilities.references.maxVideos);
     const audios = readMedia(input.reference_audios, true, capabilities.references.maxAudios);
@@ -120,7 +120,7 @@ function videoRequest(input: ArkTaskInput, profile: ProviderParameterContext["pr
         references: { imageCount: images.length, videoCount: videos.length, audioCount: audios.length, videoDurationsMs: videos.map(video => video.durationMs ?? 0) },
     };
     const extension = projectGenerationParameters(arkVideoGenerationParameters, context);
-    const watermark = optionalBoolean(settings.watermark ?? profile.generationDefaults?.videoWatermark, "视频水印") ?? capabilities.watermark.default;
+    const watermark = optionalBoolean(settings.watermark, "视频水印") ?? capabilities.watermark.default;
     if (draftTaskId) {
         if (!definition.draft_promotion_resolution) throw new HttpError(400, "当前型号不支持样片转正式");
         return { model: input.model, content: [{ type: "draft_task", draft_task: { id: draftTaskId } }], resolution: definition.draft_promotion_resolution, watermark, ...extension };
@@ -130,7 +130,7 @@ function videoRequest(input: ArkTaskInput, profile: ProviderParameterContext["pr
     const forces = Object.assign({}, mode.forces, ...arkVideoGenerationParameters.fields(context)
         .filter(field => !field.hidden && (field.read ? field.read(extension[field.key]) : extension[field.key]) === true)
         .map(field => field.forces));
-    const outputDuration = forces.videoSeconds ?? settings.duration ?? profile.generationDefaults?.videoSeconds;
+    const outputDuration = forces.videoSeconds ?? settings.duration;
     const duration = optionalNumber(outputDuration, "视频时长", -1, 300) ?? capabilities.duration.default;
     if ("frames" in extension) capabilities.durationSupported = false;
     assertVideoCapability(capabilities, images, videos, audios, String(duration), { operation });
@@ -157,59 +157,70 @@ function videoRequest(input: ArkTaskInput, profile: ProviderParameterContext["pr
     const allowedRatios = definition.reference_mode === "none" && operation === "reference_to_video"
         ? capabilities.ratios.filter(value => value !== "adaptive") : capabilities.ratios;
     const defaultRatio = allowedRatios.includes(capabilities.defaultRatio) ? capabilities.defaultRatio : allowedRatios[0];
-    const selectedRatio = forces.size ?? optionalText(settings.ratio ?? profile.generationDefaults?.size, "视频比例", 30);
+    const selectedRatio = forces.size ?? optionalText(settings.ratio, "视频比例", 30);
     const ratio = selectedRatio && selectedRatio !== "auto" && (selectedRatio !== "adaptive" || allowedRatios.includes("adaptive")) ? selectedRatio : defaultRatio;
     if (!allowedRatios.includes(ratio)) throw new HttpError(400, "当前视频型号不支持所选比例");
     const resolution = selectResolution(capabilities.resolutions,
-        forces.vquality ?? settings.resolution ?? profile.generationDefaults?.vquality, capabilities.defaultResolution);
+        forces.vquality ?? settings.resolution, capabilities.defaultResolution);
     const body: Record<string, unknown> = { model: input.model, content, resolution, ratio, ...extension };
     if (capabilities.durationSupported !== false) body.duration = duration;
     if (capabilities.watermark.supported) body.watermark = watermark;
     if (capabilities.generateAudio.supported) {
-        body.generate_audio = optionalBoolean(settings.generate_audio ?? profile.generationDefaults?.videoGenerateAudio, "视频声音") ?? capabilities.generateAudio.default;
+        body.generate_audio = optionalBoolean(settings.generate_audio, "视频声音") ?? capabilities.generateAudio.default;
     }
     return body;
 }
 
-function imageRequest(input: ArkTaskInput, profile: ProviderParameterContext["profile"]) {
+function imageRequest(input: ArkTaskInput) {
     const config = seedreamModelConfig(input.model);
+    if (!config) throw new HttpError(422, "当前方舟图片模型尚未配置生成能力");
     const settings = record(input.parameters);
-    const images = readMedia(input.reference_images, false, config?.references.max_images ?? 14);
+    const defaults = config.generation_defaults;
+    const images = readMedia(input.reference_images, false, config.references.max_images);
     if (input.reference_videos?.length || input.reference_audios?.length) throw new HttpError(400, "图片生成只支持图片参考素材");
     const prompt = input.prompt.trim();
-    const maxPrompt = config?.references.prompt_max_chars ?? 32_000;
+    const maxPrompt = config.references.prompt_max_chars;
     if (prompt.length > maxPrompt) throw new HttpError(400, `图片提示词最多 ${maxPrompt} 字`);
-    if (images.some(image => image.bytes && image.bytes > (config?.references.max_image_bytes ?? 30 * 1024 * 1024))) {
+    if (images.some(image => image.bytes && image.bytes > config.references.max_image_bytes)) {
         throw new HttpError(400, "参考图片大小超出当前型号限制");
     }
-    const layers = (settings.seedream_mode ?? profile.generationDefaults?.seedreamMode) === "layers";
-    if (layers && (!config?.parameters.supports_layers || images.length !== 1)) throw new HttpError(400, "图层拆分需选择支持拆分的型号并提供一张图片");
+    const layers = (settings.seedream_mode ?? defaults.mode) === "layers";
+    if (layers && (!config.parameters.supports_layers || images.length !== 1)) throw new HttpError(400, "图层拆分需选择支持拆分的型号并提供一张图片");
     if (!prompt && !layers) throw new HttpError(400, "请填写图片提示词");
     const body: Record<string, unknown> = { model: input.model, prompt, response_format: "url" };
     if (images.length) body.image = images.length === 1 ? images[0].url : images.map(image => image.url);
-    const size = optionalText(settings.size ?? settings.ratio ?? profile.generationDefaults?.size, "图片尺寸", 30);
-    if (size && size !== "auto") {
-        if (!/^(?:[124]|3)K$/iu.test(size) && !/^[1-9]\d{1,4}[x×][1-9]\d{1,4}$/iu.test(size)) {
-            throw new HttpError(400, "图片尺寸需使用分辨率档位或宽×高像素");
+    const size = (optionalText(settings.size ?? settings.ratio, "图片尺寸", 30) ?? config.size.default).toUpperCase();
+    if (size !== "AUTO" || !layers) {
+        if (!config.size.values.includes(size)) {
+            const dimensions = config.size.allow_custom && /^([1-9]\d{1,4})[X×]([1-9]\d{1,4})$/u.exec(size);
+            if (!dimensions) throw new HttpError(400, "当前图片型号不支持所选尺寸");
+            const width = Number(dimensions[1]);
+            const height = Number(dimensions[2]);
+            const { min_pixels = 0, max_pixels = Infinity, min_ratio = 0, max_ratio = Infinity } = config.size;
+            if (width * height < min_pixels || width * height > max_pixels || width / height < min_ratio || width / height > max_ratio) {
+                throw new HttpError(400, "图片尺寸超出当前型号限制");
+            }
         }
-        body.size = size.toUpperCase().replace(/[X×]/u, "x");
+        body.size = size.replace(/[X×]/u, "x");
     }
     if (layers) body.layer_decomposition = true;
-    if (config?.parameters.linked_images_max) {
+    if (config.parameters.linked_images_max) {
         const limit = config.parameters.linked_images_max;
-        const requested = optionalNumber(settings.seedream_max_images ?? profile.generationDefaults?.seedreamMaxImages, "关联组图上限", 1, limit, true) ?? 1;
+        const requested = optionalNumber(settings.seedream_max_images, "关联组图上限", 1, limit, true) ?? Number(defaults.max_images);
         if (requested + images.length > limit) throw new HttpError(400, `参考图和输出图合计最多 ${limit} 张`);
         body.sequential_image_generation = requested > 1 ? "auto" : "disabled";
         if (requested > 1) body.sequential_image_generation_options = { max_images: requested };
     }
-    const transparent = optionalBoolean(settings.transparent_background ?? profile.generationDefaults?.transparentBackground, "图片透明背景");
-    const format = optionalText(transparent ? "png" : settings.seedream_output_format ?? profile.generationDefaults?.seedreamOutputFormat, "图片输出格式", 16);
-    if (format && config?.parameters.output_formats?.some(item => item.value === format)) body.output_format = format;
-    if (transparent && !layers && config?.transparent_background) body.background = "transparent";
-    const optimize = optionalText(settings.seedream_optimize ?? profile.generationDefaults?.seedreamOptimize, "图片提示词优化", 16);
-    if (optimize && config?.parameters.prompt_optimization_options.some(item => item.value === optimize)) body.optimize_prompt_options = { mode: optimize };
-    const watermark = optionalBoolean(settings.watermark ?? profile.generationDefaults?.seedreamWatermark, "图片水印");
-    if (watermark !== undefined) body.watermark = watermark;
+    const transparent = optionalBoolean(settings.transparent_background, "图片透明背景");
+    const format = transparent ? "png" : optionalText(settings.seedream_output_format, "图片输出格式", 16) ?? defaults.output_format;
+    if (config.parameters.output_formats?.some(item => item.value === format)) body.output_format = format;
+    if (transparent && !layers && config.transparent_background) {
+        if (config.transparent_background_requires_reference && images.length !== 1) throw new HttpError(400, "当前型号需要一张透明 PNG 参考图");
+        body.background = "transparent";
+    }
+    const optimize = optionalText(settings.seedream_optimize, "图片提示词优化", 16) ?? defaults.prompt_optimization;
+    if (config.parameters.prompt_optimization_options.some(item => item.value === optimize)) body.optimize_prompt_options = { mode: optimize };
+    body.watermark = optionalBoolean(settings.watermark, "图片水印") ?? defaults.watermark === "true";
     return body;
 }
 
@@ -309,7 +320,7 @@ export function arkTaskRequest(input: ArkTaskInput, profile: ProviderParameterCo
     if (typeof input.prompt !== "string" || input.prompt.length > 200_000) throw new HttpError(400, "提示词格式无效或超出长度限制");
     try {
         if (input.mode === "video") return videoRequest(input, profile, draftTaskId);
-        if (input.mode === "image") return imageRequest(input, profile);
+        if (input.mode === "image") return imageRequest(input);
         return textRequest(input);
     } catch (error) {
         if (error instanceof HttpError) throw error;

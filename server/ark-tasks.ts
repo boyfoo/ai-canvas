@@ -483,7 +483,7 @@ export function createArkTaskService(pool: Pool, settings: Settings, files: File
         const hash = createHash("sha256").update(canonicalize({ input, canvas_id: task.canvasId, context, retry_of: retryOf, attempt_group_id: attemptGroupId })).digest("hex");
         const existing = await findOperation(pool, userId, operationId);
         if (existing) return taskDto(sameOperation(existing, hash));
-        const baseUrl = await verifyArkChannel(userId, input.channel_id, settings);
+        const baseUrl = await verifyArkChannel(userId, input, settings);
         if (input.mode !== "text") await requireArkStorage(userId, settings);
         await validateReferenceOwnership(pool, userId, input);
         return taskTransaction(pool, async (connection) => {

@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { isArkServiceUrl, officialArkEndpoint } from "@/lib/ark-endpoint";
+import { registeredArkModel } from "@/lib/ark-model-config";
 import { HttpError } from "./http-error.ts";
 
 const SETTING_KEY = { models: 1, storage: 2 } as const;
@@ -87,6 +88,22 @@ function publicModelConfig(config: Config): Config {
     };
 }
 
+function validateArkModels(channel: Config, previous: Config | undefined, endpoint: string) {
+    const previousEnabled = new Set(Array.isArray(previous?.models) ? previous.models : []);
+    if (channel.models !== undefined && (!Array.isArray(channel.models) || channel.models.some(model =>
+        typeof model !== "string" || (!previousEnabled.has(model) && !registeredArkModel(model, endpoint))
+    ))) {
+        throw new HttpError(400, "只能启用当前方舟接口已登记的模型");
+    }
+
+    const previousProfiles = new Set(Array.isArray(previous?.modelProfiles) ? previous.modelProfiles.filter(isConfig).map(profile => profile.model) : []);
+    if (channel.modelProfiles !== undefined && (!Array.isArray(channel.modelProfiles) || channel.modelProfiles.some(profile =>
+        !isConfig(profile) || typeof profile.model !== "string" || (!previousProfiles.has(profile.model) && !registeredArkModel(profile.model, endpoint))
+    ))) {
+        throw new HttpError(400, "只能保存当前方舟接口已登记的模型配置");
+    }
+}
+
 function privateModelConfig(config: Config, previous: Config | null): Config {
     const saved = new Map(modelChannels(previous ?? {}).filter(channel => channel.provider_id === "ark").map(channel => [channel.id, channel]));
     const usedArkIds = new Set<string>();
@@ -102,8 +119,10 @@ function privateModelConfig(config: Config, previous: Config | null): Config {
             usedArkIds.add(channel.id);
             const endpoint = officialArkEndpoint(channel.baseUrl);
             if (!endpoint) throw new HttpError(400, "请选择官方方舟接口地址");
-            const old = saved.get(channel.id);
-            const credential = apiKey(channel) || (officialArkEndpoint(old?.baseUrl) === endpoint ? apiKey(old) : "");
+            const previousChannel = saved.get(channel.id);
+            const old = officialArkEndpoint(previousChannel?.baseUrl) === endpoint ? previousChannel : undefined;
+            validateArkModels(channel, old, endpoint);
+            const credential = apiKey(channel) || apiKey(old);
             if (!/^[\x21-\x7e]{1,512}$/u.test(credential)) throw new HttpError(400, "请填写有效的方舟 API Key");
             return { ...channel, baseUrl: endpoint, apiKey: credential, secretKey: "", headers: [], hasApiKey: true, hasSecretKey: false };
         }),

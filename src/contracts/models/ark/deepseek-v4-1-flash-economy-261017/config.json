@@ -1,0 +1,6 @@
+{
+    "model": "deepseek-v4-1-flash-economy-261017",
+    "name": "DeepSeek V4.1 Flash 经济版",
+    "capability": "text",
+    "protocol": "chat-completion"
+}

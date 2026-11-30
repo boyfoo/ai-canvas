@@ -1,5 +1,6 @@
 import type { ProviderParameterContext } from "@/lib/generation-parameter-types";
-import { ARK_PLAN_BASE_URL, officialArkEndpoint } from "@/lib/ark-endpoint";
+import { officialArkEndpoint } from "@/lib/ark-endpoint";
+import { registeredArkModel } from "@/lib/ark-model-config";
 import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
 import { arkTaskRequest, readArkFunctionCalls, record, type ArkFunctionCall, type ArkTaskInput } from "./ark-generation-request.ts";
 import { ArkTextStreamError, readArkTextStream } from "./ark-text-stream.ts";
@@ -62,8 +63,10 @@ async function readConnection(userId: number, channelId: string, settings: ArkSe
     return { base_url, key, settings: matching };
 }
 
-export async function verifyArkChannel(userId: number, channelId: string, settings: ArkSettings) {
-    return (await readConnection(userId, channelId, settings)).base_url;
+export async function verifyArkChannel(userId: number, input: Pick<ArkTaskInput, "channel_id" | "model" | "mode">, settings: ArkSettings) {
+    const connection = await readConnection(userId, input.channel_id, settings);
+    modelProfile(connection, input.model, input.mode);
+    return connection.base_url;
 }
 
 export function matchingArkModel(requested: string, observed: string | undefined, expectedFamily?: string) {
@@ -75,26 +78,17 @@ export function matchingArkModel(requested: string, observed: string | undefined
 
 function modelProfile(connection: ArkConnection, model: string, mode: ArkTaskInput["mode"]): ProviderParameterContext["profile"] {
     const channel = connection.settings;
-    if (!TASK_ID.test(model.replace(/\./gu, "-")) || !Array.isArray(channel.models) || !channel.models.includes(model)) {
+    if (!Array.isArray(channel.models) || !channel.models.includes(model)) {
         throw new HttpError(422, "请在此方舟连接中启用要使用的模型");
     }
-    if (!["text", "image", "video"].includes(mode)) throw new HttpError(400, "方舟仅支持文本、图片和视频生成");
-    const profiles: unknown[] = Array.isArray(channel.modelProfiles) ? channel.modelProfiles : [];
-    const saved = profiles.map(record).find(item => item.model === model);
-    const plan = connection.base_url === ARK_PLAN_BASE_URL;
-    if (plan && mode === "text") throw new HttpError(422, "当前 Agent Plan 连接用于图片和视频生成");
-    const expectedProtocol = mode === "text" ? "chat-completion"
-        : plan ? `volcengine-ark-agent-plan-${mode}` : `volcengine-ark-${mode}`;
-    if (saved?.capability && saved.capability !== mode || saved?.protocol && saved.protocol !== expectedProtocol) {
-        throw new HttpError(422, "模型的能力或协议与当前方舟连接不匹配");
-    }
-    const presetFamily = arkPlanVideoFamily(model) ?? arkVideoModelConfigFor(model)?.family;
-    const family = presetFamily ?? (typeof saved?.provider_model_family === "string" ? saved.provider_model_family : undefined);
+    const definition = registeredArkModel(model, connection.base_url);
+    if (!definition) throw new HttpError(422, "此方舟接口尚未登记该模型");
+    if (definition.capability !== mode) throw new HttpError(422, "模型能力与当前生成类型不匹配");
     return {
-        model, capability: mode, protocol: expectedProtocol as ProviderParameterContext["profile"]["protocol"],
-        provider_model_family: family,
-        defaultOptions: record(saved?.defaultOptions),
-        generationDefaults: record(saved?.generationDefaults) as ProviderParameterContext["profile"]["generationDefaults"],
+        model: definition.model,
+        capability: definition.capability,
+        protocol: definition.protocol,
+        provider_model_family: definition.family,
     };
 }
 
@@ -156,7 +150,7 @@ export type PreparedArkTask = {
     model_family?: string;
     body: Record<string, unknown>;
     connection: ArkConnection;
-    mode: ArkTaskInput["mode"];
+    protocol: ProviderParameterContext["profile"]["protocol"];
 };
 
 export async function prepareArkTask(input: ArkTaskInput, userId: number, settings: ArkSettings) {
@@ -172,19 +166,19 @@ export async function prepareArkTask(input: ArkTaskInput, userId: number, settin
         }
     }
     const body = arkTaskRequest(input, profile, typeof draft === "string" ? draft : undefined);
-    return { base_url: connection.base_url, model_family: profile.provider_model_family, body, connection, mode: input.mode } satisfies PreparedArkTask;
+    return { base_url: connection.base_url, model_family: profile.provider_model_family, body, connection, protocol: profile.protocol } satisfies PreparedArkTask;
 }
 
 export async function submitArkTask(prepared: PreparedArkTask, onTextDraft?: (text: string) => Promise<void>): Promise<{ provider_request_id?: string; result?: ArkGeneratedOutput }> {
-    const { connection, mode, body } = prepared;
-    if (mode === "video") {
+    const { connection, protocol, body } = prepared;
+    if (protocol === "volcengine-ark-video" || protocol === "volcengine-ark-agent-plan-video") {
         const task = await arkJson(connection, VIDEO_TASKS, "POST", body);
         if (typeof task.id !== "string" || !TASK_ID.test(task.id)) {
             throw new HttpError(502, "方舟未返回有效任务 ID，请先在方舟控制台确认提交结果");
         }
         return { provider_request_id: task.id };
     }
-    if (mode === "image") {
+    if (protocol === "volcengine-ark-image" || protocol === "volcengine-ark-agent-plan-image") {
         const response = await arkJson(connection, "/images/generations", "POST", body);
         const data: unknown[] = Array.isArray(response.data) ? response.data : [];
         const images = data.map(record).flatMap(item => {
@@ -202,6 +196,7 @@ export async function submitArkTask(prepared: PreparedArkTask, onTextDraft?: (te
         }
         return { result: { images } };
     }
+    if (protocol !== "chat-completion") throw new HttpError(422, "当前方舟模型的生成协议尚未接入");
     const response = await request(connection, "/chat/completions", "POST", body);
     if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
         try {

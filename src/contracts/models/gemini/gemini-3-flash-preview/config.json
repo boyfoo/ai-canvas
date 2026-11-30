@@ -1,0 +1,6 @@
+{
+    "model": "gemini-3-flash-preview",
+    "name": "Gemini 3 Flash Preview",
+    "capability": "text",
+    "protocol": "gemini-generate-content"
+}

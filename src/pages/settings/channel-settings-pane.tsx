@@ -1,19 +1,17 @@
 import { Alert, App, Button, Popconfirm } from "antd";
-import { Bug, Plus, RefreshCw, Trash2, Workflow } from "lucide-react";
+import { Bug, Plus, Trash2, Workflow } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { validateChannelHeaders } from "@/components/channel-headers-editor";
 import { WorkspaceState } from "@/components/layout/workspace-state";
 import { PageHeader } from "@/components/layout/workspace-page";
-import { mergeFetchedChannelModelProfiles } from "@/lib/channel-model-catalog";
-import { seedancePortraitModel } from "@/lib/seedance-portrait";
-import { fetchChannelModels, type ChannelModelFetchResult } from "@/services/api/image";
+import { fetchChannelModels } from "@/services/api/image";
 import { channelConnectionSignature, channelHasGenerationCredential, channelHasManagedBeefAPICredential, filterModelsByCapability, isBuiltinBeefAPIChannel, modelOptionsFromChannels, normalizeConfigSnapshot, useConfigStore, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { ModelServiceEditor } from "./model-service-editor";
 import { currentModelConnectionReceipt, useModelConnectionTests } from "@/stores/use-model-connection-tests";
 import { ModelLogo } from "@/components/model-logo";
 import beefTVAppIcon from "@/assets/app-icon.png";
-import { MODEL_SERVICE_PRESETS, isTopazUpscaleChannel, channelAllowsEmptyAPIKey, serviceConnectionError, serviceModelProfile, servicePresetFor } from "@/lib/model-service-presets";
+import { MODEL_SERVICE_PRESETS, channelAllowsEmptyAPIKey, serviceConnectionError, servicePresetFor } from "@/lib/model-service-presets";
 import { localWorkspaceConfig } from "@/lib/user-session";
 import { getModelConfigPersistenceState, readModelConfig, requireModelConfigSaved, saveArkModelConfig, subscribeModelConfigPersistence, type ModelConfigPersistenceState } from "@/services/model-config-repository";
 import { createChannelCatalogRequests } from "@/services/channel-catalog-requests";
@@ -200,8 +198,8 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
     };
 
     const refreshChannelModels = async (channel: ModelChannel) => {
-        if (isTopazUpscaleChannel(channel)) return;
-        const connectionError = channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null);
+        if (!isBuiltinBeefAPIChannel(channel)) return;
+        const connectionError = channelConnectionError(channel, beefConnection);
         if (connectionError) {
             message.error(`${channel.name || "当前连接"}：${connectionError}`);
             return;
@@ -212,7 +210,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
             const result = await fetchChannelModels(channel, request.signal);
             if (!requests.current.current(channel.id, request)) return;
             if (!result.models.length) {
-                message.warning(`${channel.name || "当前连接"}未返回模型，已保留现有手工模型`);
+                message.warning(`${channel.name || "当前连接"}未返回模型`);
                 return;
             }
             const latestConfig = useConfigStore.getState().config;
@@ -222,19 +220,12 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
                 message.warning(`${latestChannel.name || "当前连接"}的连接配置已改变，已忽略旧的读取结果`);
                 return;
             }
-            if (isBuiltinBeefAPIChannel(latestChannel)) {
-                const server = await readModelConfig();
-                if (!requests.current.current(channel.id, request)) return;
-                const current = useConfigStore.getState().config;
-                replaceConfig(localWorkspaceConfig(normalizeConfigSnapshot({
-                    config: mergeManagedBeefAPICatalog(current, server.config),
-                }).config));
-            } else {
-                updateChannels(
-                    latestConfig.channels.map((item) => (item.id === channel.id ? applyFetchedChannelModelCatalog(item, result) : item)),
-                    latestConfig,
-                );
-            }
+            const server = await readModelConfig();
+            if (!requests.current.current(channel.id, request)) return;
+            const current = useConfigStore.getState().config;
+            replaceConfig(localWorkspaceConfig(normalizeConfigSnapshot({
+                config: mergeManagedBeefAPICatalog(current, server.config),
+            }).config));
             await requireModelConfigSaved();
             message.success(`${latestChannel.name || "当前连接"}模型列表已更新`);
         } catch (error) {
@@ -245,73 +236,6 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
         }
     };
 
-    const refreshAllModels = async () => {
-        const catalogChannels = userChannels.filter(channel => !isTopazUpscaleChannel(channel));
-        const runnable = catalogChannels.filter((channel) => !channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null));
-        const skipped = catalogChannels.filter((channel) => channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null));
-        if (!runnable.length) {
-            const detail = skipped.map((channel) => `${channel.name || "未命名连接"}：${channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null)}`).join("；");
-            message.error(detail || "没有可读取的个人模型连接，请先填写有效 Base URL 和 API Key");
-            return;
-        }
-        setChannelLoading("all", true);
-        const batch = new Map<string, AbortController>();
-        try {
-            const results = await Promise.all(
-                runnable.map(async (channel) => {
-                    const request = requests.current.start(channel.id);
-                    batch.set(channel.id, request);
-                    try {
-                        const result = await fetchChannelModels(channel, request.signal);
-                        if (!requests.current.current(channel.id, request)) return { channel, result: { models: [], catalog: [] }, error: "", cancelled: true };
-                        return { channel, result, error: "" };
-                    } catch (error) {
-                        if (!requests.current.current(channel.id, request)) return { channel, result: { models: [], catalog: [] }, error: "", cancelled: true };
-                        return { channel, result: { models: [], catalog: [] }, error: channelModelFetchErrorMessage(error) };
-                    }
-                }),
-            );
-            const latestConfig = useConfigStore.getState().config;
-            const successful = results.filter((item) => {
-                const latestChannel = latestConfig.channels.find((channel) => channel.id === item.channel.id);
-                return Boolean(item.result.models.length && latestChannel && requests.current.current(item.channel.id, batch.get(item.channel.id)!) && channelConnectionSignature(latestChannel) === channelConnectionSignature(item.channel));
-            });
-            const stale = results.filter((item) => {
-                const latestChannel = latestConfig.channels.find((channel) => channel.id === item.channel.id);
-                return Boolean(item.result.models.length && (!latestChannel || channelConnectionSignature(latestChannel) !== channelConnectionSignature(item.channel)));
-            });
-            const failed = results.filter((item) => !item.cancelled && !item.result.models.length);
-            if (successful.length) {
-                const resultMap = new Map(successful.map((item) => [item.channel.id, item.result] as const));
-                const refreshedManagedBeefAPI = successful.some((item) => isBuiltinBeefAPIChannel(item.channel));
-                const server = refreshedManagedBeefAPI ? await readModelConfig() : null;
-                const current = useConfigStore.getState().config;
-                const nextChannels = current.channels.map((channel) => {
-                    if (refreshedManagedBeefAPI && isBuiltinBeefAPIChannel(channel)) return channel;
-                    const fetched = resultMap.get(channel.id);
-                    return fetched ? applyFetchedChannelModelCatalog(channel, fetched) : channel;
-                });
-                const updated = withChannels(current, nextChannels);
-                replaceConfig(server ? localWorkspaceConfig(normalizeConfigSnapshot({
-                    config: mergeManagedBeefAPICatalog(updated, server.config),
-                }).config) : updated);
-                await requireModelConfigSaved();
-                message.success(`已更新 ${successful.length} 个连接的模型`);
-            }
-            const warnings = [
-                ...failed.map((item) => `${item.channel.name || "未命名连接"}：${item.error || "未返回模型"}`),
-                ...stale.map((item) => `${item.channel.name || "未命名连接"}：连接配置已改变，已忽略旧结果`),
-                ...skipped.map((channel) => `${channel.name || "未命名连接"}：${channelConnectionError(channel, isBuiltinBeefAPIChannel(channel) ? beefConnection : null)}`),
-            ];
-            if (warnings.length) message.warning(`${warnings.join("；")}。未更新的连接已保留原有模型列表`);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "批量读取模型失败，原有模型列表未改动");
-        } finally {
-            for (const [id, request] of batch) requests.current.finish(id, request);
-            setChannelLoading("all", false);
-        }
-    };
-
     const selectedChannel = serviceEditor === null ? undefined : userChannels.find(channel => channel.id === serviceEditor?.id) || userChannels[0];
     const selectedId = serviceEditor === null ? "new" : selectedChannel?.id;
     const closeEditor = () => { setEditorDirty(false); setEditorEpoch(value => value + 1); if (serviceEditor === null) setServiceEditor(undefined); };
@@ -319,7 +243,6 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
         {Object.entries(deleteFailures).map(([id, detail]) => <Alert key={id} type="error" showIcon title={detail} action={<Button onClick={() => void deleteChannel(id)}>重试删除</Button>} />)}
         <PageHeader title="连接管理" actions={<div className="settings-pane-header-actions flex w-full flex-wrap gap-2 sm:w-auto">
             {onOpenDiagnostics && <Button icon={<Bug size={14} />} onClick={onOpenDiagnostics}>问题诊断</Button>}
-            <Button icon={<RefreshCw size={14} />} loading={loadingChannelIds.includes("all")} disabled={editorDirty || loadingChannelIds.some(id => id !== "all") || !userChannels.some(channel => !isTopazUpscaleChannel(channel))} onClick={() => void refreshAllModels()}>刷新接口目录</Button>
             <Button type="primary" icon={<Plus size={14} />} disabled={editorDirty} onClick={addChannel}>添加连接</Button>
         </div>} />
         {onOpenRunningHub && <section className="settings-section mb-3"><WorkflowChannelEntry icon={<Workflow size={16} />} title="RunningHub 工作流" description="独立的工作流字段与执行配置" status={runningHubReady ? `${config.runningHub.workflows.length} 个工作流已配置` : "待配置"} ready={runningHubReady} onOpen={onOpenRunningHub} /></section>}
@@ -345,30 +268,6 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenRunningHub, onEdi
             </div>
         </div> : <WorkspaceState icon="settings" compact title="添加第一个模型连接" action={<Button icon={<Plus size={16} />} onClick={addChannel}>添加连接</Button>} />}
     </div>;
-}
-
-export function applyFetchedChannelModelCatalog(channel: ModelChannel, result: ChannelModelFetchResult): ModelChannel {
-    if (servicePresetFor(channel) === "ark") {
-        const catalog = new Map(result.catalog.map((item) => [item.id, item]));
-        const modelProfiles = new Map((channel.modelProfiles || []).map((profile) => [profile.model, profile]));
-        for (const model of result.models) modelProfiles.set(model, serviceModelProfile(channel, catalog.get(model) || { id: model }, []));
-        return { ...channel, modelProfiles: [...modelProfiles.values()] };
-    }
-    const profiles = mergeFetchedChannelModelProfiles(channel, result.catalog);
-    if (channel.id === "beefapi") return { ...channel, models: uniqueModels(result.models), modelProfiles: profiles };
-    const existing = new Map((channel.modelProfiles || []).map((profile) => [profile.model, profile]));
-    // Refresh updates the catalog without silently enabling new models or removing manual ones.
-    return {
-        ...channel,
-        models: channel.models.length ? channel.models : uniqueModels(result.models),
-        modelProfiles: profiles.map((profile) => {
-            const previous = existing.get(profile.model);
-            if (!previous) return profile;
-            if (seedancePortraitModel(profile.model)) return { ...previous, videoPricing: profile.videoPricing ?? null };
-            return profile.videoPricing ? { ...previous, videoPricing: profile.videoPricing } : previous;
-        }).concat((channel.modelProfiles || []).filter((profile) => !profiles.some((item) => item.model === profile.model))
-            .map((profile) => seedancePortraitModel(profile.model) ? { ...profile, videoPricing: null } : profile)),
-    };
 }
 
 function WorkflowChannelEntry({ icon, title, description, status, ready, onOpen }: { icon: ReactNode; title: string; description: string; status: string; ready: boolean; onOpen?: () => void }) {
@@ -584,10 +483,6 @@ export function withChannels(config: AiConfig, channels: ModelChannel[]): AiConf
 
 function normalizeDefaultModel(value: string, options: string[]) {
     return options.includes(value) ? value : options[0] || "";
-}
-
-function uniqueModels(models: string[]) {
-    return Array.from(new Set(models.map((model) => model.trim()).filter(Boolean)));
 }
 
 function channelModelFetchErrorMessage(error: unknown) {

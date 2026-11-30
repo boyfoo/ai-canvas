@@ -1,0 +1,6 @@
+{
+    "model": "gemini-3.1-flash-image",
+    "name": "Gemini 3.1 Flash Image",
+    "capability": "image",
+    "protocol": "gemini-image"
+}

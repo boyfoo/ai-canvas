@@ -11,8 +11,9 @@ import seedance25Flash from "@/contracts/models/ark/doubao-seedance-2-5-flash-26
 
 export const ARK_VIDEO_PROTOCOL = "volcengine-ark-video";
 
-const planFamilies: Readonly<Record<string, string>> = {
+export const ARK_PLAN_VIDEO_FAMILIES: Readonly<Record<string, string>> = {
     "doubao-seedance-2.5": "seedance25",
+    "doubao-seedance-2.5-flash": "seedance25flash",
     "doubao-seedance-2.0": "seedance20",
     "doubao-seedance-2.0-fast": "seedance20fast",
     "doubao-seedance-2.0-mini": "seedance20mini",
@@ -20,7 +21,7 @@ const planFamilies: Readonly<Record<string, string>> = {
 
 export function arkPlanVideoFamily(model: string) {
     const id = model.trim().toLowerCase();
-    return Object.hasOwn(planFamilies, id) ? planFamilies[id] : undefined;
+    return Object.hasOwn(ARK_PLAN_VIDEO_FAMILIES, id) ? ARK_PLAN_VIDEO_FAMILIES[id] : undefined;
 }
 
 export type ArkVideoParameterConfig = Omit<GenerationParameterField, "read" | "write" | "validate" | "summary"> & {
