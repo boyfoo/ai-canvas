@@ -1,12 +1,13 @@
 import { configuredVideoModes, resolveVideoOperation, videoOperationMetadata, providerVideoOperations } from "@/lib/generation-operations";
-import { Button, InputNumber, Modal, Popover } from "antd";
+import { Button, InputNumber, Modal, Popover, Select } from "antd";
 import { Tooltip } from "@/components/ui/base/tooltip";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ArrowLeftRight, ArrowUp, Boxes, Camera, ChevronDown, FileText, ImagePlus, LoaderCircle, Maximize2, Music2, SlidersHorizontal, Video, WandSparkles, X } from "lucide-react";
 
 import { ModelPicker } from "@/components/model-picker";
 import { modelOptionName, resolveModelChannel, selectableModelsByCapability, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
-import { buildGenerationConfig as buildNodeConfig, buildCanvasGenerationRequirements, generationModelMetadata } from "@/lib/canvas/canvas-generation-config";
+import { buildGenerationConfig as buildNodeConfig, buildCanvasGenerationRequirements, canvasTextReasoningEffort, canvasTextReasoningOptions, generationModelMetadata } from "@/lib/canvas/canvas-generation-config";
+import type { ReasoningEffort } from "@/lib/ark-model-config";
 import { PROMPT_EDITOR_VIEWPORT_MARGIN } from "@/lib/canvas/canvas-prompt-editor-size";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { modelRequestOptions, defaultImageParamsForModel, type ModelRequirements } from "@/lib/model-selection";
@@ -124,6 +125,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
     });
     const config = buildNodeConfig(globalConfig, node, mode, requirements);
     const availableModels = selectableModelsByCapability(config, mode);
+    const textReasoning = node.type === CanvasNodeType.Text && availableModels.includes(config.model) ? canvasTextReasoningEffort(config) : undefined;
     const resolvedRequirements: ModelRequirements = {
         ...requirements,
         options: modelRequestOptions(config, mode),
@@ -369,11 +371,25 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
         );
     };
 
+    const textReasoningControl = textReasoning ? (
+        <Select<ReasoningEffort>
+            aria-label="思考等级"
+            size="small"
+            className="!h-7 !shrink-0 !text-[var(--fs-tiny)]"
+            disabled={isRunning}
+            value={textReasoning.value ?? textReasoning.default}
+            options={[...textReasoning.options]}
+            labelRender={({ label }) => <>思考 · {label}</>}
+            popupMatchSelectWidth={false}
+            onChange={(reasoningEffort) => onConfigChange(node.id, { providerOptions: canvasTextReasoningOptions(config, reasoningEffort) })}
+        />
+    ) : null;
+
     const renderComposerControls = (expanded: boolean) =>
         simpleMode ? (
             <div className="canvas-node-composer-footer">
                 <span className="min-w-0 truncate px-2 text-[var(--fs-tiny)]" style={{ color: theme.node.muted }}>
-                    {activeReferenceCount ? `已连接 ${activeReferenceCount} 个素材` : "将使用默认模型与参数"}
+                    {activeReferenceCount ? `已连接 ${activeReferenceCount} 个素材` : textReasoning ? null : "将使用默认模型与参数"}
                 </span>
                 <ReferenceToolsPopover
                     canAutoMention={canAutoMention}
@@ -384,6 +400,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                     compact
                     label={autoLinkLabel}
                 />
+                {textReasoningControl}
                 {renderSubmitButton(expanded)}
             </div>
         ) : (
@@ -442,6 +459,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                         compact={!expanded}
                         label={autoLinkLabel}
                     />
+                    {textReasoningControl}
                     {mode === "text" ? (
                         <Tooltip title={`文本生成份数（默认 1，可在生成配置中调整）`}>
                             <InputNumber

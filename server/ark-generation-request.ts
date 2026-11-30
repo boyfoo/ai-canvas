@@ -1,5 +1,6 @@
 import { projectGenerationParameters } from "@/lib/generation-parameter-validation";
 import { publicArkMediaUrl } from "@/lib/ark-media-url";
+import type { ReasoningEffortConfig } from "@/lib/ark-model-config";
 import type { ProviderParameterContext } from "@/lib/generation-parameter-types";
 import { arkVideoCapability, arkVideoModelDefinition } from "@/lib/providers/ark-video-capabilities";
 import { arkVideoGenerationParameters } from "@/lib/providers/ark-video-parameters";
@@ -37,6 +38,10 @@ export type ArkTaskInput = ArkTextInput & {
     reference_videos?: ArkReference[];
     reference_audios?: ArkReference[];
     text_history?: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+};
+
+export type ArkRequestProfile = ProviderParameterContext["profile"] & {
+    reasoningEffort?: ReasoningEffortConfig;
 };
 
 export function record(value: unknown): Record<string, unknown> {
@@ -279,7 +284,15 @@ export function readArkTextInput(input: Record<string, unknown>): ArkTextInput {
     return { text_messages, text_tools, text_tool_choice };
 }
 
-function textRequest(input: ArkTaskInput) {
+export function arkTextReasoningEffort(requested: unknown, config?: ReasoningEffortConfig) {
+    if (requested === undefined) return config?.default;
+    if (!config) throw new HttpError(400, "当前方舟模型未配置思考等级");
+    const effort = config.options.find(({ value }) => value === requested)?.value;
+    if (effort === undefined) throw new HttpError(400, "当前方舟模型不支持所选思考等级");
+    return effort;
+}
+
+function textRequest(input: ArkTaskInput, reasoningEffort?: ReasoningEffortConfig) {
     const settings = record(input.parameters);
     const prompt = input.prompt.trim();
     if (!prompt && !input.text_messages?.length) throw new HttpError(400, "请填写文本提示词");
@@ -309,19 +322,19 @@ function textRequest(input: ArkTaskInput) {
     }
     const temperature = optionalNumber(settings.temperature, "文本温度", 0, 2);
     const maxTokens = optionalNumber(settings.max_tokens, "文本 Token 上限", 1, 131_072, true);
-    const enableThinking = optionalBoolean(settings.enable_thinking, "深度思考");
+    const effort = arkTextReasoningEffort(settings.reasoning_effort, reasoningEffort);
     if (temperature !== undefined) body.temperature = temperature;
     if (maxTokens !== undefined) body.max_tokens = maxTokens;
-    if (enableThinking !== undefined) body.thinking = { type: enableThinking ? "enabled" : "disabled" };
+    if (effort !== undefined) body.reasoning_effort = effort;
     return body;
 }
 
-export function arkTaskRequest(input: ArkTaskInput, profile: ProviderParameterContext["profile"], draftTaskId?: string) {
+export function arkTaskRequest(input: ArkTaskInput, profile: ArkRequestProfile, draftTaskId?: string) {
     if (typeof input.prompt !== "string" || input.prompt.length > 200_000) throw new HttpError(400, "提示词格式无效或超出长度限制");
     try {
         if (input.mode === "video") return videoRequest(input, profile, draftTaskId);
         if (input.mode === "image") return imageRequest(input);
-        return textRequest(input);
+        return textRequest(input, profile.reasoningEffort);
     } catch (error) {
         if (error instanceof HttpError) throw error;
         throw new HttpError(400, error instanceof Error ? error.message : "生成参数无效");

@@ -10,6 +10,9 @@ import { mediaGeneratorMetadata } from "@/lib/canvas/canvas-node-semantics";
 import { resolveCanvasWorkflowProvider } from "@/lib/canvas/canvas-workflow";
 import { useCreationPreferencesStore } from "@/stores/use-creation-preferences-store";
 import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { registeredArkModel, type ReasoningEffort } from "@/lib/ark-model-config";
+
+const ARK_TEXT_OPTIONS = "ark-text";
 
 // Preview counts may reserve character images; resolved counts contain the actual
 // representations. Callers choose their input summary for each validation stage.
@@ -176,6 +179,26 @@ export function resolveCanvasGenerationModel(config: AiConfig, model: string | u
     if (mode === "video" && seedancePortraitModel(model)) return normalized || model;
     if (!normalized) return "";
     return configuredModelMatchesCapability(config, normalized, mode) ? normalized : "";
+}
+
+export function canvasTextReasoningEffort(config: AiConfig) {
+    if (config.taskWorkflowProvider === "runninghub") return undefined;
+    const channel = resolveModelChannel(config, config.model);
+    if (channel.provider_id !== "ark") return undefined;
+    const effort = registeredArkModel(modelOptionName(config.model), channel.baseUrl)?.text?.reasoningEffort;
+    if (!effort) return undefined;
+    const stored = config.providerOptions?.[ARK_TEXT_OPTIONS];
+    const value = stored?.model === config.model
+        ? effort.options.find((option) => option.value === stored.reasoningEffort)?.value
+        : undefined;
+    return { ...effort, value };
+}
+
+export function canvasTextReasoningOptions(config: AiConfig, reasoningEffort: ReasoningEffort): NonNullable<CanvasNodeMetadata["providerOptions"]> {
+    return {
+        ...config.providerOptions,
+        [ARK_TEXT_OPTIONS]: { model: config.model, reasoningEffort },
+    };
 }
 
 export function generationModelMetadata(config: AiConfig, model: string, mode: CanvasGenerationMode): CanvasNodeMetadata {

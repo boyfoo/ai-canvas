@@ -31,9 +31,13 @@
 
 设置接口的 `GET` 返回 `config_json` 和 `revision`，首次读取时分别为 `null` 和 `0`。`PUT` 提交配置 JSON 字符串 `config_json` 及读取到的 `base_revision`，保存成功后返回 `revision`。如果另一页面已保存，接口返回 `409`，页面可重新加载数据库中的设置。
 
-模型设置读取时，方舟连接的 API Key 和请求头在服务端清除，凭证状态以布尔值回显。保存同一连接和 API 地址时，空密钥字段表示沿用原密钥。其他方舟接口接收连接标识，由服务端按登录账号读取 Key。
+模型设置的 `config_json` 保存 `channels` 和用户选好的默认模型。连接项包含 `id`、`name`、`provider_id`、`base_url` 和启用的型号 ID 列表 `models`，按需附 `enabled`、`api_format`、`api_key`、`secret_key`、`headers`。默认型号字段为 `image_model`、`video_model`、`text_model`、`audio_model`、`assistant_model`、`media_review_model`，取值形如 `channel_id::model_id`。前端从开发者维护的型号定义重建模型资料和分类列表。生成参数随画布节点保存。
+
+读取模型设置时，方舟连接返回 `has_api_key`。保存同一连接和 API 地址时，省略 `api_key` 或传入空值表示沿用原密钥。其他方舟接口接收连接标识，由服务端按登录账号读取 Key。
 
 提交方舟任务使用 `channel_id`、`model`、`mode`、`prompt`、`client_operation_id`，可附 `canvas_id`、`parameters`、`reference_images`、`reference_videos`、`reference_audios`。同账号、同操作标识和同一提交内容返回同一任务。任务 ID 是字符串，任务时间使用 UTC `YYYY-MM-DD HH:mm:ss`。媒体写入对象存储后，任务标记为就绪。恢复取回只处理已提交的任务结果。
+
+已配置思考等级的方舟文本任务可传 `parameters.reasoning_effort`。DeepSeek V4.1 Flash 和经济版支持 `none`、`low`、`high`、`max`，默认 `high`。Kimi K3.1 Pro 和 GLM 5.3 Flash 支持 `low`、`high`、`max`，默认 `max`。`none` 表示关闭思考。服务端在任务入队前校验等级，并将有效值传给方舟 Chat Completions。
 
 方舟已返回媒体地址、对象存储尚未保存正式结果时，任务查询可返回 `preview.images` 或 `preview.video`。图片项含 `output_index`（从 `0` 开始）和 `url`，可附 `width`、`height`。视频项含 `url`，可附 `duration_ms`。临时 HTTPS 地址只供当前画布预览。转存成功后仍通过 `result_json` 返回正式结果，画布继续播放当前可用的临时地址，下次打开时读取正式地址。
 

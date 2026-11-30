@@ -64,7 +64,7 @@ const SUBMITTED_FIELDS = new Set([
     "model", "resolution", "ratio", "duration", "frames", "framespersecond", "seed",
     "generate_audio", "watermark", "draft", "return_last_frame", "camera_fixed",
     "service_tier", "priority", "execution_expires_after", "output_format", "omni_reference_task_type",
-    "size", "n", "response_format", "sequential_image_generation", "max_tokens", "temperature", "stream",
+    "size", "n", "response_format", "sequential_image_generation", "max_tokens", "temperature", "stream", "reasoning_effort",
 ]);
 
 type Settings = ReturnType<typeof createUserSettingsRepository>;

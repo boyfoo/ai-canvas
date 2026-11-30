@@ -2,5 +2,15 @@
     "model": "kimi-k3-1-pro-261024",
     "name": "Kimi K3.1 Pro",
     "capability": "text",
-    "protocol": "chat-completion"
+    "protocol": "chat-completion",
+    "text": {
+        "reasoningEffort": {
+            "default": "max",
+            "options": [
+                { "value": "low", "label": "低" },
+                { "value": "high", "label": "高" },
+                { "value": "max", "label": "最高" }
+            ]
+        }
+    }
 }

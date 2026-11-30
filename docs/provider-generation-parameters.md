@@ -31,6 +31,8 @@
 
 完整示例见 [Seedance 2.5 配置](../src/contracts/models/ark/doubao-seedance-2-5-260628/config.json) 和 [Seedance 2.5 Flash 配置](../src/contracts/models/ark/doubao-seedance-2-5-flash-261115/config.json)。
 
+方舟文本型号可在 `text.reasoningEffort` 中声明思考等级。`options` 按画布显示顺序填写上游 `value` 和界面 `label`，`default` 必须是其中一个值。画布文本生成使用型号定义显示和保存选择，服务端按同一份定义校验 `reasoning_effort`。两款 DeepSeek V4.1 Flash 可关闭思考，默认高。Kimi K3.1 Pro 和 GLM 5.3 Flash 始终思考，默认最高。 [方舟深度思考文档](https://console.volcengine.com/ark/region:cn-beijing/docs/deep-thinking)
+
 BeefAPI 合同、Seedream 系列及 GPT Image、Agnes、H3 等静态型号配置也使用该目录。它们由各自的协议或现有专用控件读取。现有模型的精确提示词上限放在对应视频协议组的配置中，通用协议和动态家族规则由协议代码处理。
 
 ## 生成契约

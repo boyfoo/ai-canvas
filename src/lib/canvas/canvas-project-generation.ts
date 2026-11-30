@@ -14,6 +14,7 @@ import { repairOverlappingImageBatches } from "@/lib/canvas/canvas-generation-la
 import { interruptFileUpload } from "@/lib/canvas/canvas-file-upload";
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
 import { isCanvasWorkflowProvider } from "@/lib/canvas/canvas-workflow";
+import { canvasTextReasoningEffort } from "@/lib/canvas/canvas-generation-config";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import { CanvasNodeType, type CanvasAssistantSession, type CanvasConnection, type CanvasImageGenerationType, type CanvasNodeData, type CanvasNodeMetadata, type CanvasVideoEditOperation } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
@@ -71,6 +72,7 @@ export async function runBackendCanvasGenerationTask(
             referenceAudios,
             mask,
             signal,
+            reasoningEffort: mode === "text" ? canvasTextReasoningEffort(config)?.value : undefined,
             metadata: { nodeId, ...(mode === "video" && !metadata?.videoEditOperation ? { videoEditOperation: "image_to_video" } : {}), ...metadata },
             onTaskUpdate: onTaskCreated,
             clientOperationId,

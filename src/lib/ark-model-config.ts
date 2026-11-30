@@ -7,12 +7,20 @@ import { ARK_PLAN_BASE_URL, officialArkEndpoint } from "./ark-endpoint";
 import { ARK_PLAN_VIDEO_FAMILIES, ARK_VIDEO_MODELS, ARK_VIDEO_PROTOCOL, arkVideoModelConfigFor } from "./providers/ark-video-capabilities";
 import { seedreamModelDisplayName } from "./seedream-image";
 
+export type ReasoningEffort = "none" | "low" | "high" | "max";
+
+export type ReasoningEffortConfig = {
+    options: ReadonlyArray<{ value: ReasoningEffort; label: string }>;
+    default: ReasoningEffort;
+};
+
 type ArkModelConfig = {
     model: string;
     name: string;
     capability: "text" | "image" | "video";
     protocol: string;
     family?: string;
+    text?: { reasoningEffort?: ReasoningEffortConfig };
 };
 
 const standardModels: ArkModelConfig[] = [

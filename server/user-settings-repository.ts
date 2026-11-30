@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { ModelSettings, ModelSettingsChannel, PublicModelSettings } from "@/contracts/model-settings";
 import { isArkServiceUrl, officialArkEndpoint } from "@/lib/ark-endpoint";
 import { registeredArkModel } from "@/lib/ark-model-config";
 import { HttpError } from "./http-error.ts";
@@ -16,6 +17,9 @@ interface SettingsRow extends RowDataPacket {
 export const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
+const CHANNEL_ID = /^[A-Za-z0-9_-]{1,191}$/u;
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u;
+const MODEL_SELECTION_KEYS = ["image_model", "video_model", "text_model", "audio_model", "assistant_model", "media_review_model"] as const;
 
 function isConfig(value: unknown): value is Config {
     return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -63,70 +67,116 @@ function conflict() {
     return new HttpError(409, "设置已在其他页面更新，请重新加载后再保存");
 }
 
-function apiKey(channel: Config | undefined) {
-    return typeof channel?.apiKey === "string" ? channel.apiKey.trim() : "";
+function optionalText(value: unknown, label: string) {
+    if (value === undefined) return undefined;
+    if (typeof value !== "string") throw new HttpError(400, `${label}必须是文本`);
+    return value.trim() || undefined;
 }
 
-function modelChannels(config: Config) {
-    return Array.isArray(config.channels) ? config.channels.filter(isConfig) : [];
-}
-
-function currentModelChannels(config: Config) {
-    const supported = new Set(["compatible", "openai", "gemini", "ark"]);
-    return modelChannels(config).filter(channel => !channel.provider_id || supported.has(String(channel.provider_id)));
-}
-
-function publicModelConfig(config: Config): Config {
-    const arkConnections = modelChannels(config).filter(channel => channel.provider_id === "ark" || isArkServiceUrl(channel.baseUrl));
-    const redactTopLevel = isArkServiceUrl(config.baseUrl) || arkConnections.some(channel => apiKey(channel) && apiKey(channel) === config.apiKey);
-    return {
-        ...config,
-        ...(redactTopLevel ? { apiKey: "" } : {}),
-        channels: currentModelChannels(config).filter(channel => channel.provider_id === "ark" || !isArkServiceUrl(channel.baseUrl)).map(channel => channel.provider_id === "ark"
-            ? { ...channel, apiKey: "", secretKey: "", headers: [], hasApiKey: Boolean(apiKey(channel)), hasSecretKey: false }
-            : channel),
-    };
-}
-
-function validateArkModels(channel: Config, previous: Config | undefined, endpoint: string) {
-    const previousEnabled = new Set(Array.isArray(previous?.models) ? previous.models : []);
-    if (channel.models !== undefined && (!Array.isArray(channel.models) || channel.models.some(model =>
-        typeof model !== "string" || (!previousEnabled.has(model) && !registeredArkModel(model, endpoint))
-    ))) {
-        throw new HttpError(400, "只能启用当前方舟接口已登记的模型");
+function parseModelHeaders(value: unknown): ModelSettingsChannel["headers"] {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) throw new HttpError(400, "连接请求头必须是列表");
+    const headers: NonNullable<ModelSettingsChannel["headers"]> = [];
+    const names = new Set<string>();
+    for (const header of value) {
+        if (!isConfig(header) || typeof header.name !== "string" || typeof header.value !== "string") {
+            throw new HttpError(400, "连接请求头的名称和值必须是文本");
+        }
+        const name = header.name.trim();
+        const headerValue = header.value.trim();
+        if (!name && !headerValue) continue;
+        if (!HEADER_NAME.test(name) || /[\r\n\0]/u.test(headerValue)) throw new HttpError(400, "连接请求头格式无效");
+        const normalizedName = name.toLowerCase();
+        if (names.has(normalizedName)) throw new HttpError(400, "连接请求头名称不能重复");
+        names.add(normalizedName);
+        headers.push({ name, value: headerValue });
     }
-
-    const previousProfiles = new Set(Array.isArray(previous?.modelProfiles) ? previous.modelProfiles.filter(isConfig).map(profile => profile.model) : []);
-    if (channel.modelProfiles !== undefined && (!Array.isArray(channel.modelProfiles) || channel.modelProfiles.some(profile =>
-        !isConfig(profile) || typeof profile.model !== "string" || (!previousProfiles.has(profile.model) && !registeredArkModel(profile.model, endpoint))
-    ))) {
-        throw new HttpError(400, "只能保存当前方舟接口已登记的模型配置");
-    }
+    return headers.length ? headers : undefined;
 }
 
-function privateModelConfig(config: Config, previous: Config | null): Config {
-    const saved = new Map(modelChannels(previous ?? {}).filter(channel => channel.provider_id === "ark").map(channel => [channel.id, channel]));
-    const usedArkIds = new Set<string>();
+function parseModelChannel(value: unknown): ModelSettingsChannel {
+    if (!isConfig(value)) throw new HttpError(400, "模型连接格式无效");
+    const { id, provider_id, models, enabled, api_format } = value;
+    if (typeof id !== "string" || !CHANNEL_ID.test(id)) throw new HttpError(400, "模型连接 ID 无效");
+    if (provider_id !== "compatible" && provider_id !== "openai" && provider_id !== "gemini" && provider_id !== "ark") {
+        throw new HttpError(400, "模型连接提供者无效");
+    }
+    const name = optionalText(value.name, "连接名称");
+    if (!name) throw new HttpError(400, "请填写模型连接名称");
+    const base_url = optionalText(value.base_url, "连接地址")?.replace(/\/+$/u, "");
+    const url = base_url ? URL.parse(base_url) : null;
+    if (!base_url || !url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || /[?#]/u.test(url.href)) {
+        throw new HttpError(400, "请填写不含账号、查询参数或片段的 HTTP(S) 服务地址");
+    }
+    if (!Array.isArray(models) || models.some(model => typeof model !== "string" || !model.trim())) {
+        throw new HttpError(400, "连接模型列表无效");
+    }
+    const channel: ModelSettingsChannel = { id, name, provider_id, base_url, models: [...new Set(models.map(model => model.trim()))] };
+    if (enabled !== undefined && typeof enabled !== "boolean") throw new HttpError(400, "连接启用状态无效");
+    if (enabled === false) channel.enabled = false;
+    const apiKey = optionalText(value.api_key, "API Key");
+    if (apiKey) channel.api_key = apiKey;
+    if (provider_id === "ark") {
+        const endpoint = officialArkEndpoint(base_url);
+        if (!endpoint) throw new HttpError(400, "请选择官方方舟接口地址");
+        channel.base_url = endpoint;
+        return channel;
+    }
+    if (isArkServiceUrl(base_url)) throw new HttpError(400, "请通过火山方舟提供者保存官方方舟连接");
+    if (provider_id === "compatible" && api_format !== undefined) {
+        if (api_format !== "openai" && api_format !== "gemini" && api_format !== "claude") {
+            throw new HttpError(400, "第三方模型接口格式无效");
+        }
+        channel.api_format = api_format;
+    }
+    const secretKey = optionalText(value.secret_key, "Secret Key");
+    const headers = parseModelHeaders(value.headers);
+    if (secretKey) channel.secret_key = secretKey;
+    if (headers) channel.headers = headers;
+    return channel;
+}
+
+function parseModelConfig(config: Config): ModelSettings {
+    if (!Array.isArray(config.channels)) throw new HttpError(400, "模型连接列表无效");
+    const channels = config.channels.map(parseModelChannel);
+    if (new Set(channels.map(channel => channel.id)).size !== channels.length) throw new HttpError(400, "模型连接 ID 不能重复");
+    const parsed: ModelSettings = { channels };
+    for (const key of MODEL_SELECTION_KEYS) {
+        const model = optionalText(config[key], "默认模型");
+        if (model) parsed[key] = model;
+    }
+    return parsed;
+}
+
+function publicModelConfig(config: Config): PublicModelSettings {
+    const settings = parseModelConfig(config);
     return {
-        ...config,
-        ...(isArkServiceUrl(config.baseUrl) ? { apiKey: "" } : {}),
-        channels: currentModelChannels(config).map(channel => {
-            if (channel.provider_id !== "ark") {
-                if (isArkServiceUrl(channel.baseUrl)) throw new HttpError(400, "请通过火山方舟提供者保存官方方舟连接");
-                return channel;
-            }
-            if (typeof channel.id !== "string" || !/^[A-Za-z0-9_-]{1,191}$/u.test(channel.id) || usedArkIds.has(channel.id)) throw new HttpError(400, "方舟连接 ID 无效或重复");
-            usedArkIds.add(channel.id);
-            const endpoint = officialArkEndpoint(channel.baseUrl);
-            if (!endpoint) throw new HttpError(400, "请选择官方方舟接口地址");
-            const previousChannel = saved.get(channel.id);
-            const old = officialArkEndpoint(previousChannel?.baseUrl) === endpoint ? previousChannel : undefined;
-            validateArkModels(channel, old, endpoint);
-            const credential = apiKey(channel) || apiKey(old);
-            if (!/^[\x21-\x7e]{1,512}$/u.test(credential)) throw new HttpError(400, "请填写有效的方舟 API Key");
-            return { ...channel, baseUrl: endpoint, apiKey: credential, secretKey: "", headers: [], hasApiKey: true, hasSecretKey: false };
+        ...settings,
+        channels: settings.channels.map(channel => {
+            if (channel.provider_id !== "ark") return channel;
+            const { api_key, ...publicChannel } = channel;
+            return { ...publicChannel, has_api_key: Boolean(api_key) };
         }),
     };
+}
+
+function privateModelConfig(config: Config, previous: Config | null): ModelSettings {
+    const settings = parseModelConfig(config);
+    const previousChannels = Array.isArray(previous?.channels) ? previous.channels.filter(isConfig) : [];
+    const savedArkChannels = new Map(previousChannels.filter(channel => channel.provider_id === "ark").map(channel => [channel.id, channel]));
+    for (const channel of settings.channels) {
+        if (channel.provider_id !== "ark") continue;
+        const saved = savedArkChannels.get(channel.id);
+        const old = saved?.base_url === channel.base_url ? saved : undefined;
+        const previousEnabled = new Set(Array.isArray(old?.models) ? old.models : []);
+        if (channel.models.some(model => !previousEnabled.has(model) && !registeredArkModel(model, channel.base_url))) {
+            throw new HttpError(400, "只能启用当前方舟接口已登记的模型");
+        }
+        const credential = channel.api_key ?? (typeof old?.api_key === "string" ? old.api_key : "");
+        if (!/^[\x21-\x7e]{1,512}$/u.test(credential)) throw new HttpError(400, "请填写有效的方舟 API Key");
+        channel.api_key = credential;
+    }
+    return settings;
 }
 
 export function createUserSettingsRepository(pool: Pool, secret: string) {

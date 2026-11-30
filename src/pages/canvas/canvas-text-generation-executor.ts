@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
+import { canvasTextReasoningEffort, canvasTextReasoningOptions } from "@/lib/canvas/canvas-generation-config";
 import { getGenerationCount, runCanvasGenerationTaskToConsumer } from "@/lib/canvas/canvas-project-generation";
 import { canvasGenerationPromptMetadata } from "@/lib/canvas/canvas-generation-submission";
 import { projectCanvasGenerationSubmission } from "@/lib/canvas/canvas-generation-live-target";
@@ -48,6 +49,11 @@ export async function executeTextGeneration({
     const { generateInPlace, childIds, targetIds: textTargetIds } = planTextGenerationTargets({ nodeId, sourceNode, isConfigNode, count: textCount, createId: nanoid });
     registerPendingNodeIds(childIds);
     if (childIds.length || generateInPlace) {
+        const reasoning = sourceNode?.type === CanvasNodeType.Text ? canvasTextReasoningEffort(generationConfig) : undefined;
+        const modelMetadata = reasoning ? {
+            model: generationConfig.model,
+            providerOptions: canvasTextReasoningOptions(generationConfig, reasoning.value ?? reasoning.default),
+        } : {};
         const childNodes: CanvasNodeData[] = childIds.map((id, index) => ({
             id,
             type: CanvasNodeType.Text,
@@ -58,7 +64,7 @@ export async function executeTextGeneration({
             },
             width: textConfig.width,
             height: textConfig.height,
-            metadata: { ...canvasGenerationPromptMetadata(prompt, effectivePrompt), status: NODE_STATUS_LOADING, generatedFromNodeId: nodeId, fontSize: 14, ...skillMetadata },
+            metadata: { ...canvasGenerationPromptMetadata(prompt, effectivePrompt), ...modelMetadata, status: NODE_STATUS_LOADING, generatedFromNodeId: nodeId, fontSize: 14, ...skillMetadata },
         }));
         const project = useCanvasStore.getState().openProject(projectId);
         const currentNodes = nodesRef.current.length ? nodesRef.current : project?.nodes || canvasNodes;

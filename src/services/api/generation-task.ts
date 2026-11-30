@@ -1,5 +1,6 @@
 import { providerVideoOperations, resolveVideoOperation } from "@/lib/generation-operations";
 import { createClientId } from "@/lib/client-id";
+import type { ReasoningEffort } from "@/lib/ark-model-config";
 import { generationParameterInput, providerRequestParameters } from "@/lib/generation-parameters";
 import type { GenerationParameterInput } from "@/lib/generation-parameter-types";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
@@ -65,6 +66,7 @@ export type BackendGenerationTaskOptions = {
     onTextDelta?: (text: string) => void;
     streamText?: boolean;
     enableThinking?: boolean;
+    reasoningEffort?: ReasoningEffort;
     clientOperationId?: string;
     retryOf?: string;
     retryContextsByBatchIndex?: Array<{ retryOf: string; attemptGroupId: string; clientOperationId: string }>;
@@ -110,6 +112,7 @@ export async function runBackendGenerationTask(
         onTextDelta,
         streamText,
         enableThinking,
+        reasoningEffort,
         clientOperationId,
         retryOf,
         attemptGroupId,
@@ -123,7 +126,7 @@ export async function runBackendGenerationTask(
     throwIfAborted(signal);
     assertPreparedVideoCapability(mode, config, prepared, metadata);
     return createAndWaitGenerationTask(
-        { projectId, mode, prompt, config, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId },
+        { projectId, mode, prompt, config, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, reasoningEffort, clientOperationId, retryOf, attemptGroupId },
         prepared,
         dependencies,
     );
@@ -440,7 +443,11 @@ function arkGenerationInput(options: BackendGenerationTaskOptions, prepared: Pre
                 seedream_optimize: config.seedreamOptimize,
                 seedream_output_format: config.seedreamOutputFormat,
             }
-            : { system_prompt: config.systemPrompt, enable_thinking: options.enableThinking, stream: options.streamText !== false };
+            : {
+                system_prompt: config.systemPrompt,
+                reasoning_effort: options.reasoningEffort,
+                stream: options.streamText !== false,
+            };
     return {
         channel_id: channel.id,
         model,

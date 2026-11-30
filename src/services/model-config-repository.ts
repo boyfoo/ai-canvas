@@ -1,5 +1,8 @@
 import { cloudRequest } from "@/services/canvas-cloud-client";
-import { defaultConfig, normalizeConfigSnapshot, redactSavedArkChannel, type AiConfig } from "@/stores/use-config-store";
+import type { ModelSettings, PublicModelSettings } from "@/contracts/model-settings";
+import { developerManagedConnection } from "@/lib/developer-model-config";
+import { MODEL_SERVICE_PRESETS, servicePresetFor } from "@/lib/model-service-presets";
+import { defaultConfig, isSystemProxyBaseUrl, normalizeConfigSnapshot, redactSavedArkChannel, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 
 export type ModelConfigPersistenceState = {
     status: "idle" | "hydrating" | "saving" | "saved" | "error" | "conflict";
@@ -108,14 +111,71 @@ function isRevisionConflict(error: unknown) {
     return error instanceof Error && "status" in error && error.status === 409;
 }
 
-function omitManagedBeefAPISecrets(config: AiConfig): AiConfig {
+function encodeModelSettings(config: AiConfig): ModelSettings {
     return {
-        ...config,
-        channels: config.channels.map((channel) => {
-            if (channel.id !== "beefapi" || !channel.pinned) return channel;
-            return { ...channel, apiKey: "", secretKey: "" };
-        }),
+        channels: config.channels
+            .filter((channel) => !developerManagedConnection(channel) && !isSystemProxyBaseUrl(channel.baseUrl))
+            .map((channel) => {
+                const providerId = servicePresetFor(channel);
+                return {
+                    id: channel.id,
+                    name: channel.name,
+                    provider_id: providerId,
+                    base_url: channel.baseUrl,
+                    models: channel.models,
+                    enabled: channel.enabled === false ? false : undefined,
+                    api_format: providerId === "compatible" ? channel.apiFormat : undefined,
+                    api_key: channel.apiKey || undefined,
+                    secret_key: providerId !== "ark" ? channel.secretKey || undefined : undefined,
+                    headers: providerId !== "ark" && channel.headers?.length
+                        ? channel.headers.map(({ name, value }) => ({ name, value }))
+                        : undefined,
+                };
+            }),
+        image_model: config.imageModel || undefined,
+        video_model: config.videoModel || undefined,
+        text_model: config.textModel || undefined,
+        audio_model: config.audioModel || undefined,
+        assistant_model: config.assistantModel || undefined,
+        media_review_model: config.mediaReviewModel || undefined,
     };
+}
+
+function decodeModelSettings(settings: PublicModelSettings): AiConfig {
+    const channels = settings.channels.map<ModelChannel>((channel) => {
+        const preset = MODEL_SERVICE_PRESETS.find((item) => item.id === channel.provider_id);
+        if (!preset || typeof channel.id !== "string" || typeof channel.name !== "string" ||
+            typeof channel.base_url !== "string" || !Array.isArray(channel.models)) {
+            throw new Error("模型连接字段不完整");
+        }
+        const ark = preset.id === "ark";
+        return {
+            id: channel.id,
+            name: channel.name,
+            provider_id: channel.provider_id,
+            baseUrl: channel.base_url,
+            models: channel.models,
+            enabled: channel.enabled,
+            apiFormat: preset.id === "compatible" ? channel.api_format ?? preset.apiFormat : preset.apiFormat,
+            apiKey: ark ? "" : channel.api_key ?? "",
+            secretKey: ark ? undefined : channel.secret_key,
+            headers: ark ? undefined : channel.headers,
+            hasApiKey: channel.has_api_key,
+        };
+    });
+    const { config } = normalizeConfigSnapshot({
+        config: {
+            channels,
+            imageModel: settings.image_model ?? "",
+            videoModel: settings.video_model ?? "",
+            textModel: settings.text_model ?? "",
+            audioModel: settings.audio_model ?? "",
+            assistantModel: settings.assistant_model ?? "",
+            mediaReviewModel: settings.media_review_model ?? "",
+        },
+    });
+    const primary = config.channels[0];
+    return primary ? { ...config, baseUrl: primary.baseUrl, apiKey: primary.apiKey, apiFormat: primary.apiFormat } : config;
 }
 
 export async function readModelConfig(signal?: AbortSignal) {
@@ -123,9 +183,8 @@ export async function readModelConfig(signal?: AbortSignal) {
     if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("模型配置版本无效");
     if (config_json === null) return { config: defaultConfig, revision };
     try {
-        const config: unknown = JSON.parse(config_json);
-        if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
-        return { config: normalizeConfigSnapshot({ config: config as AiConfig }).config, revision };
+        const settings: PublicModelSettings = JSON.parse(config_json);
+        return { config: decodeModelSettings(settings), revision };
     } catch {
         throw new Error("读取模型配置失败，服务器返回了无效的配置");
     }
@@ -136,7 +195,7 @@ const repository = createModelConfigRepository({
     write: async (config, expectedRevision) => {
         const { revision } = await cloudRequest<{ revision: number }>("/settings/models", {
             method: "PUT",
-            body: { config_json: JSON.stringify(omitManagedBeefAPISecrets(config)), base_revision: expectedRevision },
+            body: { config_json: JSON.stringify(encodeModelSettings(config)), base_revision: expectedRevision },
         });
         return { saved: true, revision };
     },

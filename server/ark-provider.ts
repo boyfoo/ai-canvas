@@ -2,7 +2,10 @@ import type { ProviderParameterContext } from "@/lib/generation-parameter-types"
 import { officialArkEndpoint } from "@/lib/ark-endpoint";
 import { registeredArkModel } from "@/lib/ark-model-config";
 import { arkPlanVideoFamily, arkVideoModelConfigFor } from "@/lib/providers/ark-video-capabilities";
-import { arkTaskRequest, readArkFunctionCalls, record, type ArkFunctionCall, type ArkTaskInput } from "./ark-generation-request.ts";
+import {
+    arkTaskRequest, arkTextReasoningEffort, readArkFunctionCalls, record,
+    type ArkFunctionCall, type ArkRequestProfile, type ArkTaskInput,
+} from "./ark-generation-request.ts";
 import { ArkTextStreamError, readArkTextStream } from "./ark-text-stream.ts";
 import { HttpError } from "./http-error.ts";
 
@@ -56,16 +59,17 @@ async function readConnection(userId: number, channelId: string, settings: ArkSe
     const channels: unknown[] = Array.isArray(config?.channels) ? config.channels : [];
     const matching = channels.map(record).find(item => item.id === channelId && item.provider_id === "ark");
     if (!matching || matching.enabled === false) throw new HttpError(404, "未找到已启用的火山方舟连接");
-    const base_url = normalizeEndpoint(matching.baseUrl);
+    const base_url = normalizeEndpoint(matching.base_url);
     if (expectedBaseUrl && base_url !== expectedBaseUrl) throw new HttpError(409, "此任务的方舟接口地址已变更，请恢复原连接地址");
-    const key = typeof matching.apiKey === "string" ? matching.apiKey.trim() : "";
+    const key = typeof matching.api_key === "string" ? matching.api_key : "";
     if (!key || !/^[\x21-\x7e]{1,512}$/u.test(key)) throw new HttpError(422, "请在连接设置中保存有效的方舟 API Key");
     return { base_url, key, settings: matching };
 }
 
-export async function verifyArkChannel(userId: number, input: Pick<ArkTaskInput, "channel_id" | "model" | "mode">, settings: ArkSettings) {
+export async function verifyArkChannel(userId: number, input: Pick<ArkTaskInput, "channel_id" | "model" | "mode" | "parameters">, settings: ArkSettings) {
     const connection = await readConnection(userId, input.channel_id, settings);
-    modelProfile(connection, input.model, input.mode);
+    const profile = modelProfile(connection, input.model, input.mode);
+    if (input.mode === "text") arkTextReasoningEffort(input.parameters?.reasoning_effort, profile.reasoningEffort);
     return connection.base_url;
 }
 
@@ -76,7 +80,7 @@ export function matchingArkModel(requested: string, observed: string | undefined
     return Boolean(canonicalRequested && canonicalRequested === canonicalObserved);
 }
 
-function modelProfile(connection: ArkConnection, model: string, mode: ArkTaskInput["mode"]): ProviderParameterContext["profile"] {
+function modelProfile(connection: ArkConnection, model: string, mode: ArkTaskInput["mode"]): ArkRequestProfile {
     const channel = connection.settings;
     if (!Array.isArray(channel.models) || !channel.models.includes(model)) {
         throw new HttpError(422, "请在此方舟连接中启用要使用的模型");
@@ -89,6 +93,7 @@ function modelProfile(connection: ArkConnection, model: string, mode: ArkTaskInp
         capability: definition.capability,
         protocol: definition.protocol,
         provider_model_family: definition.family,
+        reasoningEffort: definition.text?.reasoningEffort,
     };
 }
 
