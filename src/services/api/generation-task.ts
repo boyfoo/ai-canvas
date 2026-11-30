@@ -1,9 +1,10 @@
 import { providerVideoOperations, resolveVideoOperation } from "@/lib/generation-operations";
 import { createClientId } from "@/lib/client-id";
-import type { ReasoningEffort } from "@/lib/ark-model-config";
+import { registeredArkModel, type ReasoningEffort } from "@/lib/ark-model-config";
 import { generationParameterInput, providerRequestParameters } from "@/lib/generation-parameters";
 import type { GenerationParameterInput } from "@/lib/generation-parameter-types";
 import { providerGenerationDefinition } from "@/lib/providers/generation-providers";
+import { arkVideoModelConfigFor, type ArkVideoReferenceFormats } from "@/lib/providers/ark-video-capabilities";
 import { modelProviderDefinition } from "@/lib/model-service-presets";
 import { createArkGenerationTask, findArkGenerationTask, type ArkGenerationRequest, type ArkTaskReference } from "@/services/api/ark-tasks";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
@@ -27,6 +28,7 @@ import { assertAgentExchangeBudget } from "@/lib/canvas/agent-context-budget";
 import { assertVideoCapability } from "@/services/api/video-validation";
 import { normalizeQuality, resolveSize } from "@/services/api/image-validation";
 import { publicArkMediaUrl } from "@/lib/ark-media-url";
+import { assertArkVideoReferenceFormat } from "@/lib/ark-video-reference-format";
 import { ApiError } from "@/services/api/request";
 import { resolveVideoFrameIds } from "@/lib/video-frame-selection";
 
@@ -92,6 +94,7 @@ type PreparedGenerationReferences = {
     referenceVideos: Awaited<ReturnType<typeof prepareBackendMediaReference>>[];
     referenceAudios: Awaited<ReturnType<typeof prepareBackendMediaReference>>[];
     mask?: Awaited<ReturnType<typeof prepareBackendImageReference>>;
+    arkVideoReferenceFormats?: ArkVideoReferenceFormats;
 };
 
 // 画布共用任务生命周期，按提供者选择生成任务服务。
@@ -327,6 +330,9 @@ async function prepareGenerationReferences({
     const portraitError = mode === "video" ? portraitGenerationError(config, config.model, config.vquality) : "";
     if (portraitError) throw new Error(portraitError);
     const ark = usesArkTasks(config, mode);
+    const arkVideoChannel = mode === "video" && ark ? resolveModelChannel(config, config.model) : undefined;
+    const arkVideoModel = arkVideoChannel ? registeredArkModel(modelOptionName(config.model), arkVideoChannel.baseUrl) : undefined;
+    const formats = arkVideoModel ? arkVideoModelConfigFor(arkVideoModel.model, arkVideoModel.family)?.video.references : undefined;
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
     const preferArkAssetUrl = mode === "video" && (ark || usesArkVideoAssetReference(config));
     if (mode === "video" && ark) {
@@ -340,11 +346,11 @@ async function prepareGenerationReferences({
             referenceImages = referenceImages.filter(item => item.id === frames.first || item.id === frames.last);
         }
     }
-    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, preferArkAssetUrl, signal, ark)));
-    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", signal, ark)));
-    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", signal, ark)));
+    const preparedImages = await Promise.all(referenceImages.map(image => prepareBackendImageReference(image, preferArkAssetUrl, signal, ark, formats?.imageFormats)));
+    const preparedVideos = await Promise.all(referenceVideos.map(video => prepareBackendMediaReference(video, "video", signal, ark, formats?.videoFormats)));
+    const preparedAudios = await Promise.all(referenceAudios.map(audio => prepareBackendMediaReference(audio, "audio", signal, ark, formats?.audioFormats)));
     const preparedMask = mask ? await prepareBackendImageReference(mask, false, signal, ark) : undefined;
-    return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
+    return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask, arkVideoReferenceFormats: formats };
 }
 
 // 与后端 isArkPrivateAssetVideoConfig 对齐：方舟视频渠道允许参考图直接 asset:// 引用，
@@ -396,12 +402,13 @@ function usesArkTasks(config: AiConfig, mode: BackendGenerationMode) {
     return config.taskWorkflowProvider !== "runninghub" && !resolveGenerationWorkflowExecution(config, mode) && resolveModelChannel(config, config.model).provider_id === "ark";
 }
 
-function arkReference(media: ReferenceImage | ReferenceVideo | ReferenceAudio): ArkTaskReference {
+function arkReference(media: ReferenceImage | ReferenceVideo | ReferenceAudio, formats?: readonly string[]): ArkTaskReference {
     if (!media.url) throw new Error("参考素材缺少可访问的地址");
     return {
         id: media.id,
         name: media.name,
         url: media.url,
+        mime_type: formats?.length && media.type ? media.type : undefined,
         width: "width" in media ? media.width : undefined,
         height: "height" in media ? media.height : undefined,
         bytes: "bytes" in media ? media.bytes : undefined,
@@ -411,6 +418,7 @@ function arkReference(media: ReferenceImage | ReferenceVideo | ReferenceAudio): 
 
 function arkGenerationInput(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences, operationId: string): ArkGenerationRequest {
     const { config, mode, prompt, metadata } = options;
+    const formats = prepared.arkVideoReferenceFormats;
     if (mode === "audio") throw new Error("火山方舟连接支持文本、图片和视频生成");
     if (prepared.mask) throw new Error("当前方舟图片模型不支持蒙版");
     const channel = resolveModelChannel(config, config.model);
@@ -470,9 +478,9 @@ function arkGenerationInput(options: BackendGenerationTaskOptions, prepared: Pre
             artifact_type: contextText("artifactType"),
         },
         parameters,
-        reference_images: prepared.referenceImages.map(arkReference),
-        reference_videos: prepared.referenceVideos.map(arkReference),
-        reference_audios: prepared.referenceAudios.map(arkReference),
+        reference_images: prepared.referenceImages.map(image => arkReference(image, formats?.imageFormats)),
+        reference_videos: prepared.referenceVideos.map(video => arkReference(video, formats?.videoFormats)),
+        reference_audios: prepared.referenceAudios.map(audio => arkReference(audio, formats?.audioFormats)),
         text_history: options.textHistory,
         retry_of: options.retryOf,
         attempt_group_id: options.attemptGroupId,
@@ -539,17 +547,20 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     return { ...metadata, providerOptions: { [protocol]: values } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", signal?: AbortSignal, ark = false) {
-    media = await resolveReferenceMediaDuration(media);
+async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, kind: "video" | "audio", signal?: AbortSignal, ark = false, formats?: readonly string[]) {
     const storedURL = storageProviderURL(media.storageKey);
-    if (storedURL) return backendMediaReference(media, { url: storedURL });
     const resourceId = ownedResourceIdFromMediaRef(media.storageKey, media.url);
     const remote = ark ? publicArkMediaUrl(media.url, true) : /^https?:\/\//i.test(media.url) ? media.url : undefined;
-    if (!resourceId && remote) return backendMediaReference(media, { url: remote });
+    const finalUrl = storedURL || (!resourceId ? remote : undefined);
+    assertArkVideoReferenceFormat(kind, formats, { url: finalUrl, mimeType: media.type });
+    media = await resolveReferenceMediaDuration(media);
+    if (finalUrl) return backendMediaReference(media, { url: finalUrl });
     try {
         const provider = storageProviderForUpload();
         const blob = await readGenerationReferenceBlob(media, kind, signal);
-        const { url } = await storeProviderFile(blob, { kind, provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: media.name, signal });
+        assertArkVideoReferenceFormat(kind, formats, { mimeType: blob.type, originalFileName: formats?.length && blob instanceof File ? blob.name : undefined });
+        const { url } = await storeProviderFile(blob, { kind, provider, key: media.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: formats?.length ? undefined : media.name, signal });
+        assertArkVideoReferenceFormat(kind, formats, { url });
         return backendMediaReference(media, { url, type: blob.type || media.type });
     } catch (error) {
         signal?.throwIfAborted();
@@ -557,18 +568,21 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl: boolean, signal?: AbortSignal, ark = false) {
+async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl: boolean, signal?: AbortSignal, ark = false, formats?: readonly string[]) {
     if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
     const storedURL = storageProviderURL(image.storageKey);
-    if (storedURL) return backendImageReference(image, { url: storedURL });
     const source = image.url || image.dataUrl;
     const resourceId = ownedResourceIdFromMediaRef(image.storageKey, source);
     const remote = ark ? publicArkMediaUrl(source, preferArkAssetUrl) : /^https?:\/\//i.test(source) ? source : undefined;
-    if (!resourceId && remote) return backendImageReference(image, { url: remote });
+    const finalUrl = storedURL || (!resourceId ? remote : undefined);
+    assertArkVideoReferenceFormat("image", formats, { url: finalUrl, mimeType: image.type });
+    if (finalUrl) return backendImageReference(image, { url: finalUrl });
     try {
         const provider = storageProviderForUpload();
         const blob = await readGenerationReferenceBlob(image, "image", signal);
-        const { url } = await storeProviderFile(blob, { kind: "image", provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: image.name, signal });
+        assertArkVideoReferenceFormat("image", formats, { mimeType: blob.type, originalFileName: formats?.length && blob instanceof File ? blob.name : undefined });
+        const { url } = await storeProviderFile(blob, { kind: "image", provider, key: image.storageKey || (resourceId ? resourceStorageKey(resourceId) : undefined), filename: formats?.length ? undefined : image.name, signal });
+        assertArkVideoReferenceFormat("image", formats, { url });
         return backendImageReference(image, { url, type: blob.type || image.type });
     } catch (error) {
         signal?.throwIfAborted();

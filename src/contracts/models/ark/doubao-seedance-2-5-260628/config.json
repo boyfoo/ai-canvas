@@ -40,6 +40,9 @@
             "default": false
         },
         "references": {
+            "imageFormats": ["jpeg", "png", "webp", "bmp", "tiff", "gif", "heic", "heif"],
+            "videoFormats": ["mp4", "mov"],
+            "audioFormats": ["wav", "mp3"],
             "promptMaxChars": 0,
             "promptMaxUtf16Units": 0,
             "minImages": 0,
@@ -67,7 +70,7 @@
             "minVideoAspect": 0.4,
             "maxVideoAspect": 2.5,
             "minVideoPixels": 407696,
-            "maxVideoPixels": 8295044,
+            "maxVideoPixels": 8847360,
             "maxAudioTotalDurationSeconds": 30
         },
         "taskTypeConstraints": true,

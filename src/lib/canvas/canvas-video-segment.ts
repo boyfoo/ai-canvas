@@ -1,5 +1,5 @@
 import { getMediaBlob } from "@/services/file-storage";
-import { AUDIO_COPY_OUTPUT_NAME, AUDIO_OUTPUT_NAME, assertUsableSegmentOutput, buildCopyAudioArgs, buildExtractAudioArgs, buildRemoveAudioArgs, buildSegmentTrimArgs, buildVideoCropArgs, CROP_OUTPUT_NAME, isFullSourceRange, MUTED_VIDEO_OUTPUT_NAME, SEGMENT_INPUT_NAME, SEGMENT_OUTPUT_NAME, WAV_OUTPUT_NAME } from "./canvas-video-segment-args";
+import { AUDIO_OUTPUT_NAME, assertUsableSegmentOutput, buildExtractAudioArgs, buildRemoveAudioArgs, buildSegmentTrimArgs, buildVideoCropArgs, CROP_OUTPUT_NAME, isFullSourceRange, MUTED_VIDEO_OUTPUT_NAME, SEGMENT_INPUT_NAME, SEGMENT_OUTPUT_NAME, WAV_OUTPUT_NAME } from "./canvas-video-segment-args";
 import { withFFmpegLease } from "./canvas-ffmpeg-session";
 import { assertVideoAudioProbe } from "./canvas-video-segment-args";
 
@@ -99,7 +99,6 @@ export async function extractVideoAudio(source: VideoSegmentSource, range: Video
         const inputName = `${filePrefix}${INPUT_NAME}`;
         const audioName = `${filePrefix}${AUDIO_OUTPUT_NAME}`;
         const wavName = `${filePrefix}${WAV_OUTPUT_NAME}`;
-        const audioCopyName = `${filePrefix}${AUDIO_COPY_OUTPUT_NAME}`;
         const probeName = `${filePrefix}audio-probe.json`;
         const blob = await readVideoSourceBlob(source);
         onProgress?.({ phase: "reading", progress: 45 });
@@ -117,20 +116,9 @@ export async function extractVideoAudio(source: VideoSegmentSource, range: Video
             const args = (audioCodec: string, outputName = audioName) => buildExtractAudioArgs(audioCodec, startSec, durationSec, outputName, inputName);
             let outputName = audioName;
             let outputType = "audio/mpeg";
-            // 大多数 MP4 音轨本身就是 AAC；优先直接复制，避免无谓的整段重编码。
-            let exitCode = await ffmpeg.exec(["-y", ...buildCopyAudioArgs(startSec, durationSec, audioCopyName, inputName)]);
-            if (exitCode === 0) {
-                outputName = audioCopyName;
-                outputType = "audio/mp4";
-            }
-            if (exitCode !== 0) exitCode = await ffmpeg.exec(["-y", ...args("libmp3lame")]);
+            // 提取的音轨也用于视频生成引用，输出 MP3 或 PCM WAV。
+            let exitCode = await ffmpeg.exec(["-y", ...args("libmp3lame")]);
             if (exitCode !== 0) exitCode = await ffmpeg.exec(["-y", ...args("mp3")]);
-            if (exitCode !== 0) {
-                // 若内核缺少音频编码器，直接复制源音轨到 M4A，避免重编码依赖。
-                outputName = audioCopyName;
-                outputType = "audio/mp4";
-                exitCode = await ffmpeg.exec(["-y", ...buildCopyAudioArgs(startSec, durationSec, outputName, inputName)]);
-            }
             if (exitCode !== 0) {
                 // The bundled core may omit both MP3 encoders. PCM/WAV is broadly
                 // available and remains a valid audio node payload, so preserve
@@ -145,7 +133,7 @@ export async function extractVideoAudio(source: VideoSegmentSource, range: Video
             onProgress?.({ phase: "encoding", progress: 100 });
             return new Blob([output as BlobPart], { type: outputType });
         } finally {
-            await Promise.all([inputName, `${filePrefix}${OUTPUT_NAME}`, audioName, wavName, audioCopyName, probeName].map((file) => ffmpeg.deleteFile(file).catch(() => undefined)));
+            await Promise.all([inputName, audioName, wavName, probeName].map((file) => ffmpeg.deleteFile(file).catch(() => undefined)));
         }
     }, { onProgress: leaseProgress(onProgress) });
 }

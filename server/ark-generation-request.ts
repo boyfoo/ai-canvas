@@ -1,6 +1,7 @@
 import { projectGenerationParameters } from "@/lib/generation-parameter-validation";
 import { publicArkMediaUrl } from "@/lib/ark-media-url";
 import type { ReasoningEffortConfig } from "@/lib/ark-model-config";
+import { assertArkVideoReferenceFormat, type ArkReferenceMediaKind } from "@/lib/ark-video-reference-format";
 import type { ProviderParameterContext } from "@/lib/generation-parameter-types";
 import { arkVideoCapability, arkVideoModelDefinition } from "@/lib/providers/ark-video-capabilities";
 import { arkVideoGenerationParameters } from "@/lib/providers/ark-video-parameters";
@@ -22,6 +23,7 @@ export type ArkReference = {
     id?: string;
     url: string;
     name?: string;
+    mime_type?: string;
     width?: number;
     height?: number;
     duration_ms?: number;
@@ -77,15 +79,17 @@ function validMediaUrl(value: unknown, allowArkAsset: boolean) {
     return url;
 }
 
-function readMedia(value: unknown, allowArkAsset: boolean, max: number) {
+function readMedia(value: unknown, allowArkAsset: boolean, max: number, format?: { kind: ArkReferenceMediaKind; allowed?: readonly string[] }) {
     if (value === undefined) return [];
     if (!Array.isArray(value) || value.length > max) throw new HttpError(400, "参考素材数量超出当前模型限制");
     return value.map((item, index) => {
         const media = record(item);
+        const url = validMediaUrl(media.url, allowArkAsset);
+        if (format) assertArkVideoReferenceFormat(format.kind, format.allowed, { url, mimeType: optionalText(media.mime_type, "参考素材格式", 256) });
         return {
             id: optionalText(media.id, "素材 ID", 256) || `reference-${index}`,
             name: optionalText(media.name, "素材名称", 256) || "",
-            url: validMediaUrl(media.url, allowArkAsset),
+            url,
             width: optionalNumber(media.width, "素材宽度", 0, 100_000, true),
             height: optionalNumber(media.height, "素材高度", 0, 100_000, true),
             durationMs: optionalNumber(media.duration_ms, "素材时长", 0, 10_000_000),
@@ -114,9 +118,10 @@ function videoRequest(input: ArkTaskInput, profile: ProviderParameterContext["pr
     const capabilities = arkVideoCapability(input.model, definition.family);
     const settings = record(input.parameters);
     const options = record(settings.options);
-    const images = readMedia(input.reference_images, true, capabilities.references.maxImages);
-    const videos = readMedia(input.reference_videos, true, capabilities.references.maxVideos);
-    const audios = readMedia(input.reference_audios, true, capabilities.references.maxAudios);
+    const references = capabilities.references;
+    const images = readMedia(input.reference_images, true, references.maxImages, { kind: "image", allowed: references.imageFormats });
+    const videos = readMedia(input.reference_videos, true, references.maxVideos, { kind: "video", allowed: references.videoFormats });
+    const audios = readMedia(input.reference_audios, true, references.maxAudios, { kind: "audio", allowed: references.audioFormats });
     const operation = draftTaskId ? "draft_promotion" : optionalText(settings.operation, "视频生成模式", 64) || capabilities.defaultOperation;
     const context: ProviderParameterContext = {
         profile: { ...profile, provider_model_family: definition.family },

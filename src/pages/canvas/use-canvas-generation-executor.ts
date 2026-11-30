@@ -3,7 +3,7 @@ import { createClientId } from "@/lib/client-id";
 import { useCallback, useRef, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 
-import { compileNodeGenerationReferences, buildNodeGenerationContext, hydrateNodeGenerationContext } from "@/components/canvas/canvas-node-generation";
+import { compileNodeGenerationReferences, buildNodeGenerationContext, hydrateNodeGenerationContext, usesSeedanceMediaSlots } from "@/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import { buildVideoGenerationMetadata, isGenerationCanceled, MISSING_GENERATION_TASK_IDENTITY_DETAILS } from "@/lib/canvas/canvas-project-generation";
 import { buildConfirmedGenerationConfig } from "./canvas-assistant-proposal-execution";
@@ -259,7 +259,7 @@ export function useCanvasGenerationExecutor({
                                 editingTextNode ? buildTextRewritePrompt(sourceTextContent, prompt) : generationPrompt,
                                 inputAssets,
                                 promptOnly,
-                                { preserveMediaBindings: mode === "video" },
+                                { preserveMediaBindings: mode === "video", seedanceMediaSlots: mode === "video" && usesSeedanceMediaSlots(generationConfig) },
                             );
                             const requirements = generationModelRequirements(mode, baseContext, sourceNode, generationConfig, true);
                             if (requirements?.input) {
@@ -297,7 +297,8 @@ export function useCanvasGenerationExecutor({
                         }
                         let effectivePrompt = skillExecution.prompt.trim();
                         if (mode === "video") {
-                            rawGenerationContext = compileNodeGenerationReferences({ ...rawGenerationContext, prompt: effectivePrompt }, generationConfig, buildVideoGenerationMetadata(sourceNode, rawGenerationContext, generationConfig).videoEditOperation);
+                            const videoMetadata = buildVideoGenerationMetadata(sourceNode, rawGenerationContext, generationConfig);
+                            rawGenerationContext = compileNodeGenerationReferences({ ...rawGenerationContext, prompt: effectivePrompt }, generationConfig, videoMetadata);
                             effectivePrompt = rawGenerationContext.prompt;
                         }
                         stage = "parameters";

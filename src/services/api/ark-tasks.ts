@@ -8,6 +8,7 @@ export type ArkTaskReference = {
     id?: string;
     url: string;
     name?: string;
+    mime_type?: string;
     width?: number;
     height?: number;
     duration_ms?: number;

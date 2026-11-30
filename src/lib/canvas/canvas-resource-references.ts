@@ -83,10 +83,29 @@ export function referencedAssetIdsInPrompt(prompt: string): string[] {
     return [...new Set(Array.from(prompt.matchAll(/@\[asset:([^\]\s]+)\]/g), (match) => match[1]))];
 }
 
-/** The editor and submission checks recognize the same explicit reference syntax. */
-export function canvasGenerationMentionMatches(prompt: string) {
-    return [...prompt.matchAll(/@\[(node|asset):([^\]]+)\]|@(图片|视频|音频|文本|角色|绘图)(\d+)/g)]
-        .filter((match) => !match[3] || hasCanvasMentionBoundary(prompt, (match.index || 0) + match[0].length));
+const SEEDANCE_MEDIA_SLOT_LABELS = new Map([
+    ["图片", "图片"], ["图像", "图片"], ["image", "图片"],
+    ["视频", "视频"], ["video", "视频"],
+    ["音频", "音频"], ["audio", "音频"], ["绘图", "绘图"],
+]);
+
+export function seedanceMediaSlotToken(match: RegExpMatchArray) {
+    const label = SEEDANCE_MEDIA_SLOT_LABELS.get(match[3]?.toLowerCase());
+    return label ? `@${label}${match[4]}` : undefined;
+}
+
+export function canvasGenerationMentionMatches(prompt: string, seedanceMediaSlots = false) {
+    const pattern = seedanceMediaSlots
+        ? /@\[(node|asset):([^\]]+)\]|@(图片|图像|视频|音频|文本|角色|绘图|image|video|audio)(\d+)/giu
+        : /@\[(node|asset):([^\]]+)\]|@(图片|视频|音频|文本|角色|绘图)(\d+)/gu;
+    return [...prompt.matchAll(pattern)].filter((match) => {
+        if (!match[3]) return match[1] === "node" || match[1] === "asset";
+        const end = (match.index || 0) + match[0].length;
+        // Seedance 允许把引用接在中文句子里，例如「@视频1的构图」。
+        return seedanceMediaSlots && seedanceMediaSlotToken(match)
+            ? !/[\da-z_]/i.test(prompt[end] ?? "")
+            : hasCanvasMentionBoundary(prompt, end);
+    });
 }
 
 export function hasCanvasMentionBoundary(value: string, index: number) {

@@ -8,7 +8,6 @@ export const SEGMENT_INPUT_NAME = "segment-input.mp4";
 export const SEGMENT_OUTPUT_NAME = "segment-output.mp4";
 export const AUDIO_OUTPUT_NAME = "segment-output.mp3";
 export const WAV_OUTPUT_NAME = "segment-output.wav";
-export const AUDIO_COPY_OUTPUT_NAME = "segment-output.m4a";
 export const MUTED_VIDEO_OUTPUT_NAME = "segment-muted-output.mp4";
 export const CROP_OUTPUT_NAME = "segment-crop-output.mp4";
 
@@ -18,13 +17,9 @@ export function buildSegmentTrimArgs(startSec: string, durationSec: string, inpu
 }
 
 /** 从视频片段提取声音：同样使用输出 seek，保证起点与裁切路径一致。 */
-export function buildExtractAudioArgs(audioCodec: string, startSec: string, durationSec: string, outputName = SEGMENT_OUTPUT_NAME, inputName = SEGMENT_INPUT_NAME): string[] {
-    return ["-i", inputName, "-ss", startSec, "-t", durationSec, "-vn", "-c:a", audioCodec, "-q:a", "2", outputName];
-}
-
-/** 直接复制原音轨，绕过精简内核缺少 MP3/AAC 编码器的问题。 */
-export function buildCopyAudioArgs(startSec: string, durationSec: string, outputName = AUDIO_COPY_OUTPUT_NAME, inputName = SEGMENT_INPUT_NAME): string[] {
-    return ["-i", inputName, "-ss", startSec, "-t", durationSec, "-map", "0:a:0?", "-vn", "-c:a", "copy", "-movflags", "+faststart", outputName];
+export function buildExtractAudioArgs(audioCodec: string, startSec: string, durationSec: string, outputName = AUDIO_OUTPUT_NAME, inputName = SEGMENT_INPUT_NAME): string[] {
+    const quality = audioCodec === "pcm_s16le" ? [] : ["-q:a", "2"];
+    return ["-i", inputName, "-ss", startSec, "-t", durationSec, "-map", "0:a:0", "-vn", "-c:a", audioCodec, ...quality, outputName];
 }
 
 export function isFullSourceRange(startMs: number, endMs: number, durationMs?: number) {
@@ -40,10 +35,10 @@ function asBytes(output: Uint8Array | string) {
 export function assertUsableSegmentOutput(output: Uint8Array | string, kind: "video" | "audio") {
     const bytes = asBytes(output);
     if (kind === "audio") {
-        if (hasIsoBmffTrack(bytes, "soun") || isWaveAudio(bytes) || isMpegAudio(bytes)) return;
+        if (isWaveAudio(bytes) || isMpegAudio(bytes)) return;
         throw new Error("音频提取失败：输出没有可用的音轨");
     }
-    if (!hasIsoBmffTrack(bytes, "vide")) {
+    if (!hasIsoBmffVideoTrack(bytes)) {
         throw new Error("无声视频生成失败：输出没有可用的视频轨道");
     }
 }
@@ -62,7 +57,7 @@ export function buildVideoCropArgs(x: number, y: number, width: number, height: 
     return ["-i", inputName, "-vf", `crop=${Math.round(width)}:${Math.round(height)}:${Math.round(x)}:${Math.round(y)}`, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart", outputName];
 }
 
-// 可用性看容器结构：ftyp、mdat 载荷、trak 内 vide/soun 且 sample_count>0。
+// 视频可用性看容器结构：ftyp、mdat 载荷、trak 内 vide 且 sample_count>0。
 // 短片可以小于 4KiB；空壳仍带 ftyp/mdat 四字符，不能靠子串扫描。
 
 const ISO_NEST = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "mvex", "moof", "traf"]);
@@ -141,11 +136,11 @@ function inspectIsoBmff(bytes: Uint8Array) {
     return { hasFtyp, mdatPayload, tracks };
 }
 
-function hasIsoBmffTrack(bytes: Uint8Array, handler: "vide" | "soun") {
+function hasIsoBmffVideoTrack(bytes: Uint8Array) {
     const first = readIsoBox(bytes, 0, bytes.byteLength);
     if (!first || first.type !== "ftyp") return false;
     const info = inspectIsoBmff(bytes);
-    return info.hasFtyp && info.mdatPayload > 0 && info.tracks.some((track) => track.handler === handler && track.samples > 0);
+    return info.hasFtyp && info.mdatPayload > 0 && info.tracks.some((track) => track.handler === "vide" && track.samples > 0);
 }
 
 function isWaveAudio(bytes: Uint8Array) {

@@ -2,11 +2,11 @@ import type { AiTextMessage } from "@/services/api/image";
 import { providerVideoOperations } from "@/lib/generation-operations";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
-import { seedanceReferenceLabel } from "@/lib/seedance-video";
+import { isSeedanceVideoConfig, seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
-import { CanvasNodeType, type CanvasConnection, type CanvasGenerationMode, type CanvasNodeData } from "@/types/canvas";
-import { canvasGenerationMentionMatches, hasCanvasMentionBoundary as hasMentionBoundary, getGenerationResourceNodes, getContextResourceNodes, getMentionResourceNodes } from "@/lib/canvas/canvas-resource-references";
+import { CanvasNodeType, type CanvasConnection, type CanvasGenerationMode, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { canvasGenerationMentionMatches, getGenerationResourceNodes, getContextResourceNodes, getMentionResourceNodes, seedanceMediaSlotToken } from "@/lib/canvas/canvas-resource-references";
 import { canvasNodeVideoPreviewUrl, canvasVideoAssetPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { isNeutralColorGrade, resolveCanvasColorGradeReference } from "@/lib/canvas/canvas-color-grade";
 import { getNodeResourceKind } from "@/lib/canvas/node-registry";
@@ -23,6 +23,7 @@ import { assertCanvasImageReferenceTable, type CanvasImageTableReference } from 
 import { compileBoundMediaReferences, renderCharacterReferenceBindings, type BoundMediaMention, type CharacterReferenceBinding } from "@/lib/canvas/generation-reference-contract";
 import { type AiConfig } from "@/stores/use-config-store";
 import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { resolveVideoFrameIds } from "@/lib/video-frame-selection";
 
 export type CharacterGenerationReference = {
     nodeId: string;
@@ -74,7 +75,9 @@ export type NodeGenerationInput = {
     character?: CharacterGenerationReference;
 };
 
-export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, assets: Asset[], promptOnly = false, options: { preserveMediaBindings?: boolean } = {}): NodeGenerationContext {
+type MediaMentionOptions = { preserveMediaBindings?: boolean; seedanceMediaSlots?: boolean };
+
+export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, assets: Asset[], promptOnly = false, options: MediaMentionOptions = {}): NodeGenerationContext {
     const pendingConversion = findPendingMediaConversionInput(nodeId, nodes, connections);
     if (pendingConversion) {
         const status = pendingConversion.metadata?.mediaConversion?.status;
@@ -87,8 +90,8 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     // 避免已有图片在没有 @图片N 时被悄悄当作自身参考图。
     const mentionInputs = nodeGenerationMentionInputs(nodeId, nodes, connections, assets);
     const storyboardInputs = getConnectedStoryboardRows(nodeId, nodes, connections);
-    assertResolvableGenerationMentions(prompt, mentionInputs);
-    const hasExplicitResourceMention = hasResolvableGenerationMention(prompt, mentionInputs);
+    const { unresolved, hasResolved: hasExplicitResourceMention } = inspectGenerationMentions(prompt, mentionInputs, options.seedanceMediaSlots);
+    if (unresolved.length) throw new Error(`提示词中的 ${unresolved.join("、")} 没有对应的画布资源，请重新选择引用后再生成`);
     const isWorkflowSource = sourceNode?.type === CanvasNodeType.Config && isCanvasWorkflowProvider(sourceNode.metadata);
     const hasConnectedMedia = connectedInputs.some((input) => input.type === "image" || input.type === "video" || input.type === "audio" || input.type === "character");
     if ((promptOnly && hasConnectedMedia) || (Boolean(sourceNode?.metadata?.composerContent?.trim()) && (sourceNode?.type === CanvasNodeType.Config || isWorkflowSource)) || hasExplicitResourceMention) {
@@ -101,7 +104,7 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
             promptOnly,
             includeConnectedMedia,
             connectedInputs,
-            options.preserveMediaBindings,
+            options,
         );
         const tableReferences = generationImageTableReferences(context.referenceImages, mentionInputs);
         if (options.preserveMediaBindings) context.imageReferenceTableReferences = tableReferences;
@@ -199,7 +202,7 @@ function buildComposerGenerationContext(
     promptOnly = false,
     includeConnectedMedia = false,
     workflowMediaInputs: NodeGenerationInput[] = [],
-    preserveMediaBindings = false,
+    { preserveMediaBindings = false, seedanceMediaSlots = false }: MediaMentionOptions = {},
 ): NodeGenerationContext {
     const normalizedPrompt = preserveMediaBindings ? prompt : normalizeGenerationNodeMentionTokens(prompt, inputs);
     const slotInputByToken = new Map(generationSlotEntries(inputs).map(({ token, input }) => [token, input]));
@@ -224,10 +227,10 @@ function buildComposerGenerationContext(
         });
     }
 
-    for (const match of canvasGenerationMentionMatches(normalizedPrompt)) {
+    for (const match of canvasGenerationMentionMatches(normalizedPrompt, seedanceMediaSlots)) {
         if (match.index === undefined) continue;
         nextPrompt += normalizedPrompt.slice(lastIndex, match.index);
-        const input = resolveGenerationMention(normalizedPrompt, match, slotInputByToken, nodeInputById, assetInputById);
+        const input = resolveGenerationMention(match, slotInputByToken, nodeInputById, assetInputById);
         if (input) {
             hasToken = true;
             let label = labelByNodeId.get(input.nodeId);
@@ -238,11 +241,9 @@ function buildComposerGenerationContext(
                 if (input.type === "text") textBlocks.push(`【${label}】\n${input.text || ""}`);
                 else selectedInputs.push(input);
             }
-            const media = input.image || input.video || input.audio;
-            if (preserveMediaBindings && match[1] && media && (input.type === "image" || input.type === "video" || input.type === "audio")) {
-                boundMediaMentions.set(match[0], { token: match[0], kind: input.type, referenceId: media.id });
-                nextPrompt += match[0];
-            } else nextPrompt += input.type === "text" ? `【${label}】` : `@${label}`;
+            const bindMedia = preserveMediaBindings && (input.image || input.video || input.audio)
+                && (match[1] || (seedanceMediaSlots && seedanceMediaSlotToken(match)));
+            nextPrompt += bindMedia ? match[0] : input.type === "text" ? `【${label}】` : `@${label}`;
         } else nextPrompt += match[0];
         lastIndex = match.index + match[0].length;
     }
@@ -252,8 +253,9 @@ function buildComposerGenerationContext(
     if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
     if (preserveMediaBindings) {
         // Explicitly quoted text can itself contain selected media tokens.
-        for (const match of nextPrompt.matchAll(/@\[(node|asset):([^\]]+)\]/gu)) {
-            const input = match[1] === "node" ? nodeInputById.get(match[2]!) : assetInputById.get(match[2]!);
+        for (const match of canvasGenerationMentionMatches(nextPrompt, seedanceMediaSlots)) {
+            if (!match[1] && !(seedanceMediaSlots && seedanceMediaSlotToken(match))) continue;
+            const input = resolveGenerationMention(match, slotInputByToken, nodeInputById, assetInputById);
             const media = input?.image || input?.video || input?.audio;
             if (!input || !media || (input.type !== "image" && input.type !== "video" && input.type !== "audio")) continue;
             boundMediaMentions.set(match[0], { token: match[0], kind: input.type, referenceId: media.id });
@@ -338,10 +340,6 @@ export function normalizeGenerationNodeMentionTokens(prompt: string, inputs: Nod
     });
 }
 
-function hasResolvableGenerationMention(prompt: string, inputs: NodeGenerationInput[]) {
-    return inspectGenerationMentions(prompt, inputs).hasResolved;
-}
-
 /** The prompt UI and the submit path share resource eligibility, not preview availability. */
 export function inspectNodeGenerationMentions(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, assets: Asset[]) {
     return inspectGenerationMentions(prompt, nodeGenerationMentionInputs(nodeId, nodes, connections, assets));
@@ -358,25 +356,15 @@ function nodeGenerationMentionInputs(nodeId: string, nodes: CanvasNodeData[], co
     return withArkAssetReferenceInputs(mergeGenerationInputs(buildNodeMentionGenerationInputs(nodeId, nodes, connections), portraitTextureInput, buildAssetGenerationInputs(assets)), nodes, assets);
 }
 
-function assertResolvableGenerationMentions(prompt: string, inputs: NodeGenerationInput[]) {
-    const { unresolved } = inspectGenerationMentions(prompt, inputs);
-    if (!unresolved.length) return;
-    throw new Error(`提示词中的 ${unresolved.join("、")} 没有对应的画布资源，请重新选择引用后再生成`);
-}
-
-function inspectGenerationMentions(prompt: string, inputs: NodeGenerationInput[]) {
-    const normalizedPrompt = normalizeGenerationNodeMentionTokens(prompt, inputs);
+function inspectGenerationMentions(prompt: string, inputs: NodeGenerationInput[], seedanceMediaSlots = false) {
+    const normalizedPrompt = seedanceMediaSlots ? prompt : normalizeGenerationNodeMentionTokens(prompt, inputs);
     const slotInputByToken = new Map(generationSlotEntries(inputs).map(({ token, input }) => [token, input]));
     const nodeInputById = new Map(inputs.filter((input) => !input.nodeId.startsWith("asset:")).map((input) => [input.nodeId, input]));
     const assetInputById = new Map(inputs.filter((input) => input.nodeId.startsWith("asset:")).map((input) => [input.nodeId.slice("asset:".length), input]));
     const unresolved = new Set<string>();
     let hasResolved = false;
-    for (const match of canvasGenerationMentionMatches(normalizedPrompt)) {
-        if (match[3]) {
-            const end = (match.index || 0) + match[0].length;
-            if (!hasMentionBoundary(normalizedPrompt, end)) continue;
-        }
-        if (resolveGenerationMention(normalizedPrompt, match, slotInputByToken, nodeInputById, assetInputById)) hasResolved = true;
+    for (const match of canvasGenerationMentionMatches(normalizedPrompt, seedanceMediaSlots)) {
+        if (resolveGenerationMention(match, slotInputByToken, nodeInputById, assetInputById)) hasResolved = true;
         else unresolved.add(match[0]);
     }
     return { hasResolved, unresolved: [...unresolved] };
@@ -393,16 +381,12 @@ function generationSlotEntries(inputs: NodeGenerationInput[]) {
 }
 
 function resolveGenerationMention(
-    prompt: string,
     match: RegExpMatchArray,
     slotInputByToken: Map<string, NodeGenerationInput>,
     nodeInputById: Map<string, NodeGenerationInput>,
     assetInputById: Map<string, NodeGenerationInput>,
 ) {
-    if (match[3]) {
-        const end = (match.index || 0) + match[0].length;
-        return hasMentionBoundary(prompt, end) ? slotInputByToken.get(match[0]) : undefined;
-    }
+    if (match[3]) return slotInputByToken.get(seedanceMediaSlotToken(match) ?? match[0]);
     if (match[1] === "node") return nodeInputById.get(match[2]);
     if (match[1] === "asset") return assetInputById.get(match[2]);
     return undefined;
@@ -653,14 +637,26 @@ export async function hydrateNodeGenerationContext(context: NodeGenerationContex
     };
 }
 
+export function usesSeedanceMediaSlots(config: AiConfig) {
+    return config.taskWorkflowProvider !== "runninghub" && isSeedanceVideoConfig(config);
+}
+
 /** Resolve bound references after model selection; only omni video reference arrays use mention order. */
-export function compileNodeGenerationReferences<T extends NodeGenerationContext>(context: T, config: AiConfig, operation?: string): T {
+export function compileNodeGenerationReferences<T extends NodeGenerationContext>(context: T, config: AiConfig, metadata: Pick<CanvasNodeMetadata, "videoEditOperation" | "videoStartFrameNodeId" | "videoEndFrameNodeId">): T {
+    const operation = metadata.videoEditOperation;
     const videoCapability = modelCapabilityConfigFor(config, config.model).video;
     const mode = providerVideoOperations(config)?.find(item => item.value === operation);
     const omniVideoReferences = (mode ? mode.referenceMode === "all" : operation === "reference_to_video")
         && (!config.taskWorkflowProvider || config.taskWorkflowProvider === "model")
         && Boolean(videoCapability?.operations.includes("reference_to_video") && ((videoCapability.references.maxVideos ?? 0) > 0 || (videoCapability.references.maxAudios ?? 0) > 0));
-    const compiled = compileBoundMediaReferences(context, omniVideoReferences);
+    const seedanceMediaSlots = usesSeedanceMediaSlots(config);
+    if (seedanceMediaSlots && mode?.referenceMode === "frames") {
+        const { first, last } = resolveVideoFrameIds(context.referenceImages.map((image) => image.id), metadata, mode.frameCount === 2);
+        // 同图可担任首尾两帧，素材数组仍只需要提交这张图一次。
+        const referenceImages = [...new Set([first, last])].flatMap((id) => context.referenceImages.find((image) => image.id === id) ?? []);
+        context = { ...context, referenceImages, imageCount: referenceImages.length };
+    }
+    const compiled = compileBoundMediaReferences(context, omniVideoReferences, seedanceMediaSlots);
     return omniVideoReferences && context.characterReferenceBindings?.length
         ? { ...compiled, prompt: `${renderCharacterReferenceBindings(context.characterReferenceBindings, compiled)}\n\n${compiled.prompt}` }
         : compiled;

@@ -1,6 +1,7 @@
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { assertCanvasImageReferenceTable, type CanvasImageTableReference } from "@/lib/canvas/canvas-reference-table";
+import { canvasGenerationMentionMatches, seedanceMediaSlotToken } from "@/lib/canvas/canvas-resource-references";
 
 export type BoundMediaMention = {
     token: string;
@@ -24,15 +25,16 @@ type ReferenceContext = {
     imageReferenceTableReferences?: CanvasImageTableReference[];
 };
 
-/** Render only bound tokens. Free text and legacy positional references keep their original meaning. */
-export function compileBoundMediaReferences<T extends ReferenceContext>(context: T, firstMentionOrder: boolean): T {
+/** Resolve bound references against the submitted arrays and preserve positional input order. */
+export function compileBoundMediaReferences<T extends ReferenceContext>(context: T, firstMentionOrder: boolean, seedanceMediaSlots = false): T {
     const bindings = new Map((context.boundMediaMentions || []).map((binding) => [binding.token, binding]));
-    const hasLegacySlots = /@(图片|视频|音频|绘图)\d+/u.test(context.prompt);
-    const occurrences = Array.from(context.prompt.matchAll(/@\[(?:node|asset):[^\]]+\]/gu));
-    const mentions = occurrences.map((match) => {
+    const occurrences = canvasGenerationMentionMatches(context.prompt, seedanceMediaSlots);
+    const hasLegacySlots = seedanceMediaSlots ? occurrences.some(seedanceMediaSlotToken) : /@(图片|视频|音频|绘图)\d+/u.test(context.prompt);
+    const mentions = occurrences.flatMap((match) => {
         const binding = bindings.get(match[0]);
-        if (!binding) throw new Error(`引用 ${match[0]} 没有对应的素材，请重新选择后再生成`);
-        return binding;
+        if (binding) return [binding];
+        if (match[1]) throw new Error(`引用 ${match[0]} 没有对应的素材，请重新选择后再生成`);
+        return [];
     });
     const reorder = <R extends { id: string }>(items: R[], kind: BoundMediaMention["kind"]): R[] => {
         if (!firstMentionOrder || hasLegacySlots) return items;
@@ -63,11 +65,16 @@ export function compileBoundMediaReferences<T extends ReferenceContext>(context:
     assertCanvasImageReferenceTable(context.prompt, referenceImages.map((image, index) => tableReferencesById.get(image.id) || {
         title: image.name, label: `图片${index + 1}`,
     }), boundImageSlots);
-    return {
-        ...context,
-        prompt: context.prompt.replace(/@\[(?:node|asset):[^\]]+\]/gu, (token) => labels.get(token)!),
-        referenceImages, referenceVideos, referenceAudios,
-    };
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const match of occurrences) {
+        const label = labels.get(match[0]);
+        if (!label || match.index === undefined) continue;
+        parts.push(context.prompt.slice(cursor, match.index), label);
+        cursor = match.index + match[0].length;
+    }
+    parts.push(context.prompt.slice(cursor));
+    return { ...context, prompt: parts.join(""), referenceImages, referenceVideos, referenceAudios };
 }
 
 export function renderCharacterReferenceBindings(bindings: CharacterReferenceBinding[], context: ReferenceContext) {

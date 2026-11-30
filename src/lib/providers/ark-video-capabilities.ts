@@ -29,11 +29,19 @@ export type ArkVideoParameterConfig = Omit<GenerationParameterField, "read" | "w
     adapter?: "web_search" | "http_callback" | "safety_identifier" | "frames";
 };
 
+export type ArkVideoReferenceFormats = {
+    imageFormats?: string[];
+    videoFormats?: string[];
+    audioFormats?: string[];
+};
+
 export type ArkVideoModelConfig = VideoModelConfig & {
     family: string;
     name: string;
     order: number;
-    video: Omit<VideoCapabilityConfig, "operations" | "operationReferences">;
+    video: Omit<VideoCapabilityConfig, "operations" | "operationReferences" | "references"> & {
+        references: VideoCapabilityConfig["references"] & ArkVideoReferenceFormats;
+    };
     reference_mode: "none" | "all";
     frame_count: 1 | 2;
     parameters: ArkVideoParameterConfig[];
@@ -81,7 +89,7 @@ export function arkVideoModelDefinition(model: string, family?: string) {
 }
 
 /** 方舟原生视频能力由型号合同维护。 */
-export function arkVideoCapability(model: string, family?: string): VideoCapabilityConfig {
+export function arkVideoCapability(model: string, family?: string): VideoCapabilityConfig & { references: ArkVideoReferenceFormats } {
     const definition = arkVideoModelDefinition(model, family);
     return {
         ...structuredClone(definition.video),

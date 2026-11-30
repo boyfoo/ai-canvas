@@ -169,6 +169,7 @@ function referenceItems(value: unknown, label: string): Reference[] | undefined 
             url: arkAsset ? url : parsed!.href,
             id: ref.id === undefined ? undefined : boundedText(ref.id, 256, `${label}标识`) || undefined,
             name: ref.name === undefined ? undefined : boundedText(ref.name, 512, `${label}名称`),
+            mime_type: ref.mime_type === undefined ? undefined : boundedText(ref.mime_type, 256, `${label}格式`),
             width: optionalNumber(ref.width, `${label}宽度`),
             height: optionalNumber(ref.height, `${label}高度`),
             duration_ms: optionalNumber(ref.duration_ms, `${label}时长`),
